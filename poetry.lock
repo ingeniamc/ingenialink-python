@@ -5684,27 +5684,22 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 
 [[package]]
 name = "virtual-drive"
-version = "0.1.1.post345+develop.ce01ac3"
+version = "0.1.2"
 description = "Emulates a Summit drive for development and testing purposes."
 optional = false
 python-versions = ">=3.9"
 groups = ["tests"]
 files = [
-    {file = "virtual_drive-0.1.1.post345+develop.ce01ac3-py3-none-any.whl", hash = "sha256:c243604fd4a5bceef3c492a92bacd77852aa2c3a5d55d31b4c1070c985ce181e"},
+    {file = "virtual_drive-0.1.2-py3-none-any.whl", hash = "sha256:d64681c59e48401989ac0f831a29d100c1391ae1eef81be5804988e4f6e257eb"},
 ]
 
 [package.dependencies]
-ingenialink = ">=7.6.0"
+ingenialink = ">=7.6.3"
 numpy = ">=1.26.0"
 scipy = [
     {version = ">=1.12.0,<1.18.0", markers = "python_version < \"3.12\""},
     {version = ">=1.18.0,<1.19.0", markers = "python_version >= \"3.12\""},
 ]
-
-[package.source]
-type = "legacy"
-url = "http://pypi.novanta.com/simple"
-reference = "novanta"
 
 [[package]]
 name = "virtualenv"
@@ -6322,4 +6317,4 @@ cffi = ["cffi (>=1.17,<2.0) ; platform_python_implementation != \"PyPy\" and pyt
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.9"
-content-hash = "9cae567f64c06c75f3a13115c5e7918c3b6771814e3d039cd840d8a431834ce3"
+content-hash = "689abd036fd29dc8b7e9eefa3c124507ecb0f6c46dae1426966a158aafafea6d"
