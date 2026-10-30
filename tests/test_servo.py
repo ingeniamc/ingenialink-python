@@ -286,8 +286,8 @@ def test_load_configuration_to_subnode_zero(setup_descriptor, servo, tmp_path) -
 @pytest.mark.canopen
 @pytest.mark.ethernet
 @pytest.mark.ethercat
-@pytest.mark.valid_versions_for_standard_comocos(max="2.8.9")
-@pytest.mark.valid_versions_for_standard_cocomoco(max="2.8.9")
+@pytest.mark.valid_versions_for_standard_comocos(fw_ranges=[(None, "2.8.9")])
+@pytest.mark.valid_versions_for_standard_cocomoco(fw_ranges=[(None, "2.8.9")])
 def test_store_parameters_timed_recovery(servo, environment: "Environment", mocker) -> None:
     user_over_voltage_register = "DRV_PROT_USER_OVER_VOLT"
 
@@ -322,8 +322,8 @@ def test_store_parameters_timed_recovery(servo, environment: "Environment", mock
 
 
 @pytest.mark.ethercat
-@pytest.mark.valid_versions_for_standard_comocos(min="2.9.0")
-@pytest.mark.valid_versions_for_standard_cocomoco(min="2.9.0")
+@pytest.mark.valid_versions_for_standard_comocos(fw_ranges=[("2.9.0", None)])
+@pytest.mark.valid_versions_for_standard_cocomoco(fw_ranges=[("2.9.0", None)])
 def test_store_parameters_polling_status(servo, environment: "Environment", mocker) -> None:
     # Both registers exist in this dictionary
     servo.dictionary.get_register("DRV_STORE_STATUS_MOCO")
@@ -380,7 +380,7 @@ def test_store_safe_parameters(servo, environment: "Environment") -> None:
 @pytest.mark.ethernet
 @pytest.mark.ethercat
 @pytest.mark.valid_versions_for_standard_comocos(
-    max="2.8.0"
+    fw_ranges=[(None, "2.8.0")]
 )  # DRIVSUS-300: Stale SDO responses after power cycle on FW >=2.9.0
 def test_restore_parameters(servo, environment: "Environment") -> None:
     user_over_voltage_register = "DRV_PROT_USER_OVER_VOLT"
