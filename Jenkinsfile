@@ -1,4 +1,4 @@
-@Library('cicd-lib@bc76f39') _
+@Library('cicd-lib@ef936e7') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -76,7 +76,8 @@ TestSession TEST_SESSIONS = new TestSession(
     covFromSitePackages: false,
     startWiresharkTimeoutS: 10.0,
     importMode: "importlib",
-    setAttApiToken: true
+    setAttApiToken: true,
+    enableSetupCompatibilityCheck: true,
 )
 TestSession HW_TEST_SESSIONS = TEST_SESSIONS.override()
 TestGroup CAN_TESTS = testManager.createGroup("CAN_TEST_SESSIONS", HW_TEST_SESSIONS.override())
