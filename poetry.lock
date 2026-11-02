@@ -4433,13 +4433,13 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 
 [[package]]
 name = "virtual-drive"
-version = "0.1.2"
+version = "0.1.2.post64+develop.9fe9736"
 description = "Emulates a Summit drive for development and testing purposes."
 optional = false
 python-versions = ">=3.9"
 groups = ["tests"]
 files = [
-    {file = "virtual_drive-0.1.2-py3-none-any.whl", hash = "sha256:d64681c59e48401989ac0f831a29d100c1391ae1eef81be5804988e4f6e257eb"},
+    {file = "virtual_drive-0.1.2.post64+develop.9fe9736-py3-none-any.whl", hash = "sha256:9f141f90dc2078773803ccadd3ed4bccfbea1735fd27a897f5981e18704412c6"},
 ]
 
 [package.dependencies]
@@ -4449,6 +4449,11 @@ scipy = [
     {version = ">=1.12.0,<1.18.0", markers = "python_version < \"3.12\""},
     {version = ">=1.18.0,<1.19.0", markers = "python_version >= \"3.12\""},
 ]
+
+[package.source]
+type = "legacy"
+url = "http://pypi.novanta.com/simple"
+reference = "novanta"
 
 [[package]]
 name = "virtualenv"
@@ -4798,4 +4803,4 @@ testing = ["coverage[toml]", "zope.event", "zope.testing"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11"
-content-hash = "74c98503582197f66a685b85af5b1b84eb43eff092dba927c8a2d1eb0050b2a0"
+content-hash = "0ab44b61149a79867ba936cc1782c79406ff8d9a47c193ebf59c0c6ef9d0f0d3"
