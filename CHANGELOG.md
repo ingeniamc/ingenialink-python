@@ -1,8 +1,14 @@
 # Changelog
 
 ## [Unreleased]
+### Added
+- Added support for Python 3.13 and 3.14.
+
 ### Fixed
 - Ethernet `NetStatusListener` not detecting the drive reconnection on Windows when the socket was recreated while the drive was unreachable. The recreated socket now keeps its original source IP.
+
+### Removed
+- Removed support for Python 3.9 and 3.10.
 
 ## [7.6.3] - 2026-10-14
 ### Added
