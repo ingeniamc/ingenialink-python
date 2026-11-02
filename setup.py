@@ -8,6 +8,8 @@ extension = Extension(
         "ingenialink/tsn/tsn_backend.c",
     ],
     include_dirs=["ingenialink/tsn"],
+    define_macros=[("Py_LIMITED_API", "0x030B0000")],
+    py_limited_api=True,
     language="c",
 )
 
