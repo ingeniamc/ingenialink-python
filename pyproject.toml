@@ -77,6 +77,13 @@ include = ["ingenialink", "ingenialink.*"]
 [tool.setuptools.package-data]
 ingenialink = ["py.typed"]
 
+[tool.setuptools.exclude-package-data]
+"ingenialink.tsn" = [
+  "*.c",
+  "*.h",
+  "*.pyx",
+]
+
 # Dependencies to run poe tasks
 [tool.poetry.group.dev]
 optional = true
