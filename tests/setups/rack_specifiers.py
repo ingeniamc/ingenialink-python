@@ -1,3 +1,13 @@
+from summit_testing_framework.configuration.encoder_configurator import (
+    EncoderConfiguration,
+    EncoderProtocol,
+)
+from summit_testing_framework.configuration.feedback_configuration import FeedbackConfiguration
+from summit_testing_framework.configuration.feedback_constants import (
+    FeedbackSelectorRegisters,
+    FeedbackSensorType,
+)
+from summit_testing_framework.configuration.layered_config import LayeredConfig
 from summit_testing_framework.jenkins.pytest_config import PyTestConfig
 from summit_testing_framework.setups.specifier_container import SpecifierContainer
 from summit_testing_framework.setups.specifiers import (
@@ -21,7 +31,15 @@ ECAT_SETUP = SpecifierContainer({
         version_configs={
             "2.6.0": VersionConfig.from_version(
                 version="2.6.0",
-                config_file=config_files.EVE_XCR_E_2_1_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.EVE_XCR_E_2_1_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.HALLS,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.QEI,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "weekends",
@@ -36,7 +54,15 @@ ECAT_SETUP = SpecifierContainer({
             ),
             "2.8.1": VersionConfig.from_version(
                 version="2.8.1",
-                config_file=config_files.EVE_XCR_E_2_1_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.EVE_XCR_E_2_1_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.HALLS,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.QEI,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "always",
@@ -57,7 +83,15 @@ ECAT_SETUP = SpecifierContainer({
         version_configs={
             "2.6.0": VersionConfig.from_version(
                 version="2.6.0",
-                config_file=config_files.CAP_XCR_E_2_2_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.CAP_XCR_E_2_2_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.ABS1,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "weekends",
@@ -70,9 +104,17 @@ ECAT_SETUP = SpecifierContainer({
                     },
                 },
             ),
-            "2.10.0": VersionConfig.from_version(
-                version="2.10.0",
-                config_file=config_files.CAP_XCR_E_2_9_0_CONFIG,
+            "2.11.0": VersionConfig.from_version(
+                version="2.11.0",
+                config_file=LayeredConfig.from_xcf(
+                    config_files.CAP_XCR_E_2_9_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.ABS1,
+                }),
                 dictionary_type=DictionaryType.XDF_V3,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "always",
@@ -96,7 +138,15 @@ ETH_SETUP = SpecifierContainer({
         version_configs={
             "2.4.0": VersionConfig.from_version(
                 version="2.4.0",
-                config_file=config_files.EVE_XCR_C_2_1_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.EVE_XCR_C_2_1_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.HALLS,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.QEI,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "never",  # https://novantamotion.atlassian.net/browse/INGM-815
@@ -111,7 +161,15 @@ ETH_SETUP = SpecifierContainer({
             ),
             "2.8.1": VersionConfig.from_version(
                 version="2.8.1",
-                config_file=config_files.EVE_XCR_C_2_8_1_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.EVE_XCR_C_2_8_1_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.HALLS,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.QEI,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "never",  # https://novantamotion.atlassian.net/browse/INGM-815
@@ -132,7 +190,15 @@ ETH_SETUP = SpecifierContainer({
         version_configs={
             "2.4.0": VersionConfig.from_version(
                 version="2.4.0",
-                config_file=config_files.CAP_XCR_C_2_2_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.CAP_XCR_C_2_2_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.ABS1,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "weekends",
@@ -147,7 +213,15 @@ ETH_SETUP = SpecifierContainer({
             ),
             "2.10.0": VersionConfig.from_version(
                 version="2.10.0",
-                config_file=config_files.CAP_XCR_C_2_2_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.CAP_XCR_C_2_2_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.ABS1,
+                }),
                 dictionary_type=DictionaryType.XDF_V3,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "always",
@@ -171,7 +245,15 @@ CAN_SETUP = SpecifierContainer({
         version_configs={
             "2.4.0": VersionConfig.from_version(
                 version="2.4.0",
-                config_file=config_files.EVE_XCR_C_2_1_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.EVE_XCR_C_2_1_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.HALLS,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.QEI,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "never",  # https://novantamotion.atlassian.net/browse/INGM-815
@@ -186,7 +268,15 @@ CAN_SETUP = SpecifierContainer({
             ),
             "2.8.1": VersionConfig.from_version(
                 version="2.8.1",
-                config_file=config_files.EVE_XCR_C_2_8_1_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.EVE_XCR_C_2_8_1_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.HALLS,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.QEI,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.QEI,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "never",  # https://novantamotion.atlassian.net/browse/INGM-815
@@ -207,7 +297,15 @@ CAN_SETUP = SpecifierContainer({
         version_configs={
             "2.4.0": VersionConfig.from_version(
                 version="2.4.0",
-                config_file=config_files.CAP_XCR_C_2_2_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.CAP_XCR_C_2_2_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.ABS1,
+                }),
                 dictionary_type=DictionaryType.XDF_V2,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "weekends",
@@ -222,7 +320,15 @@ CAN_SETUP = SpecifierContainer({
             ),
             "2.10.0": VersionConfig.from_version(
                 version="2.10.0",
-                config_file=config_files.CAP_XCR_C_2_2_0_CONFIG,
+                config_file=LayeredConfig.from_xcf(
+                    config_files.CAP_XCR_C_2_2_0_CONFIG
+                ).assert_feedbacks({
+                    FeedbackSelectorRegisters.COMMUTATION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.REFERENCE: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.VELOCITY: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.POSITION: FeedbackSensorType.ABS1,
+                    FeedbackSelectorRegisters.AUXILIARY: FeedbackSensorType.ABS1,
+                }),
                 dictionary_type=DictionaryType.XDF_V3,
                 extra_data={
                     __EXECUTION_POLICY_KEY: "always",
@@ -284,7 +390,7 @@ ECAT_MULTISLAVE_SETUP = MultiRackServiceConfigSpecifier.create(
             identifier=PartNumber.EVE_XCR_E, version="2.8.1"
         ),
         ECAT_SETUP.get_specifier_by_identifier_with_version(
-            identifier=PartNumber.CAP_XCR_E, version="2.10.0"
+            identifier=PartNumber.CAP_XCR_E, version="2.11.0"
         ),
     ],
     extra_data={
