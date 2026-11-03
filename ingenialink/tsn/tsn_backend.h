@@ -1,7 +1,6 @@
 #ifndef INGENIALINK_TSN_BACKEND_H
 #define INGENIALINK_TSN_BACKEND_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -82,19 +81,22 @@ tsn_backend_error_t tsn_backend_write_command(
 );
 
 /*
- * Copies the latest unread feedback into feedback and marks it consumed. Valid in any state.
- * feedback_capacity must be at least the feedback size given at creation.
- * With no unread feedback, *available is false and *feedback_size is 0.
- * With unread feedback, *available is true and *feedback_size is the feedback size.
- * On error, the feedback stays unread and *available is not written.
- * An error after unread feedback is found still sets *feedback_size to the required size.
+ * Copies the latest unread feedback into feedback and marks it consumed.
+ * feedback_capacity must be at least the configured feedback size.
+ * On success, *available is set to 0U when no unread feedback exists,
+ * or to 1U when feedback is returned.
+ * With no unread feedback, *feedback_size is set to 0.
+ * With unread feedback, *feedback_size is set to the configured feedback size.
+ * On error, feedback remains unread and *available is not written.
+ * An error after unread feedback is found still sets *feedback_size to the
+ * required size.
  */
 tsn_backend_error_t tsn_backend_read_feedback(
     tsn_backend_t *backend,
     uint8_t *feedback,
     size_t feedback_capacity,
     size_t *feedback_size,
-    bool *available
+    uint8_t *available
 );
 
 tsn_backend_error_t tsn_backend_get_state(

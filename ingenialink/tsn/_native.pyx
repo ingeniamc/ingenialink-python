@@ -1,5 +1,4 @@
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
-from libc.stdbool cimport bool
 from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uint64_t
 
@@ -49,17 +48,17 @@ cdef extern from "tsn_backend.h":
         const uint8_t *command,
         size_t command_size
     )
+    tsn_backend_error_t tsn_backend_get_state(const tsn_backend_t *backend, tsn_backend_state_t *state)
+    tsn_backend_error_t tsn_backend_get_diagnostics(
+        const tsn_backend_t *backend,
+        tsn_backend_diagnostics_t *diagnostics
+    )
     tsn_backend_error_t tsn_backend_read_feedback(
         tsn_backend_t *backend,
         uint8_t *feedback,
         size_t feedback_capacity,
         size_t *feedback_size,
-        bool *available
-    )
-    tsn_backend_error_t tsn_backend_get_state(const tsn_backend_t *backend, tsn_backend_state_t *state)
-    tsn_backend_error_t tsn_backend_get_diagnostics(
-        const tsn_backend_t *backend,
-        tsn_backend_diagnostics_t *diagnostics
+        uint8_t *available
     )
     const char *tsn_backend_error_string(tsn_backend_error_t error)
 
@@ -153,7 +152,7 @@ cdef class _Backend:
     def read_feedback(self):
         cdef bytes feedback = PyBytes_FromStringAndSize(NULL, self._feedback_size)
         cdef size_t feedback_size = 0
-        cdef bool available = False
+        cdef uint8_t available = 0
         _raise_backend_error(
             tsn_backend_read_feedback(
                 self._handle,
@@ -163,10 +162,16 @@ cdef class _Backend:
                 &available
             )
         )
-        if not available:
+
+        if available == 0:
             return None
+
+        if available != 1:
+            raise RuntimeError("invalid feedback availability value")
+
         if feedback_size != self._feedback_size:
             raise RuntimeError("unexpected feedback size")
+
         return feedback
 
     def _publish_feedback_for_test(self, bytes feedback):

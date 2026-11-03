@@ -398,7 +398,7 @@ tsn_backend_error_t tsn_backend_read_feedback(
     uint8_t *feedback,
     size_t feedback_capacity,
     size_t *feedback_size,
-    bool *available
+    uint8_t *available
 )
 {
     tsn_backend_error_t result = TSN_BACKEND_OK;
@@ -413,7 +413,7 @@ tsn_backend_error_t tsn_backend_read_feedback(
 
     if (!backend->feedback_available) {
         *feedback_size = 0;
-        *available = false;
+        *available = 0U;
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_OK;
     }
@@ -427,7 +427,7 @@ tsn_backend_error_t tsn_backend_read_feedback(
         /* Unread feedback is consumed only after the complete payload is copied. */
         memcpy(feedback, backend->feedback_buffer, backend->feedback_size);
         backend->feedback_available = false;
-        *available = true;
+        *available = 1U;
     }
 
     pthread_mutex_unlock(&backend->mutex);
