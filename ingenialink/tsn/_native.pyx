@@ -1,4 +1,4 @@
-from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize
+from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
 from libc.stdbool cimport bool
 from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uint64_t
@@ -157,7 +157,7 @@ cdef class _Backend:
         _raise_backend_error(
             tsn_backend_read_feedback(
                 self._handle,
-                <uint8_t *>PyBytes_AS_STRING(feedback),
+                <uint8_t *>PyBytes_AsString(feedback),
                 self._feedback_size,
                 &feedback_size,
                 &available
@@ -165,6 +165,8 @@ cdef class _Backend:
         )
         if not available:
             return None
+        if feedback_size != self._feedback_size:
+            raise RuntimeError("unexpected feedback size")
         return feedback
 
     def _publish_feedback_for_test(self, bytes feedback):
@@ -179,9 +181,11 @@ cdef class _Backend:
         _raise_backend_error(
             tsn_backend_copy_command(
                 self._handle,
-                <uint8_t *>PyBytes_AS_STRING(command),
+                <uint8_t *>PyBytes_AsString(command),
                 self._command_size,
                 &command_size
             )
         )
+        if command_size != self._command_size:
+            raise RuntimeError("unexpected command size")
         return command

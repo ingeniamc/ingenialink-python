@@ -537,7 +537,7 @@ def test_running_instances_keep_command_and_feedback_separate(
     second.stop()
 
 
-def test_concurrent_command_writes_are_never_torn(backend_class: type[_Backend]) -> None:
+def test_threaded_command_writes_remain_consistent(backend_class: type[_Backend]) -> None:
     backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
     backend.start(bytes(COMMAND_SIZE))
     errors: list[Exception] = []
@@ -562,7 +562,7 @@ def test_concurrent_command_writes_are_never_torn(backend_class: type[_Backend])
     backend.stop()
 
 
-def test_concurrent_feedback_publish_and_read_are_never_torn(
+def test_threaded_feedback_exchange_remains_consistent(
     backend_class: type[_Backend],
 ) -> None:
     backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
