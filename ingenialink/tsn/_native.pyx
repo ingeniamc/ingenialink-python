@@ -36,7 +36,6 @@ cdef extern from "tsn_backend.h":
         tsn_backend_t **backend
     )
     void tsn_backend_destroy(tsn_backend_t *backend)
-    tsn_backend_error_t tsn_backend_set_cycle_period(tsn_backend_t *backend, uint64_t cycle_period_ns)
     tsn_backend_error_t tsn_backend_start(
         tsn_backend_t *backend,
         const uint8_t *initial_command,
@@ -130,9 +129,6 @@ cdef class _Backend:
             "missed_cycle_count": snapshot.missed_cycle_count,
             "last_error": snapshot.last_error,
         }
-
-    def set_cycle_period(self, uint64_t cycle_period_ns):
-        _raise_backend_error(tsn_backend_set_cycle_period(self._handle, cycle_period_ns))
 
     def start(self, bytes initial_command):
         cdef const char *data = initial_command

@@ -37,7 +37,8 @@ typedef struct {
 } tsn_backend_diagnostics_t;
 
 /*
- * Creates a stopped backend. Payload sizes are fixed capacities in bytes; cycle_period_ns is in nanoseconds.
+ * Creates a stopped backend. Payload sizes are fixed capacities in bytes.
+ * cycle_period_ns is the nonzero period in nanoseconds and stays fixed for the backend's lifetime.
  * On failure *backend is set to NULL. On success the caller releases it with tsn_backend_destroy().
  */
 tsn_backend_error_t tsn_backend_create(
@@ -63,12 +64,6 @@ tsn_backend_error_t tsn_backend_start(
 
 /* Requests the worker to stop, joins it, and returns once it has exited. */
 tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
-
-/* Sets the cycle period in nanoseconds. The value must be nonzero. */
-tsn_backend_error_t tsn_backend_set_cycle_period(
-    tsn_backend_t *backend,
-    uint64_t cycle_period_ns
-);
 
 /*
  * Replaces the complete latest command. command_size must equal the size given at creation.

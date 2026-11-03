@@ -31,10 +31,8 @@ THREAD_JOIN_TIMEOUT_S = 10.0
 POLL_INTERVAL_S = 0.001
 STOP_OBSERVE_S = 0.05
 RUNNING_DESTROY_ITERATIONS = 100
-PERIOD_CHANGE_ITERATIONS = 100
 INSTANCE_COUNT = 4
 INSTANCE_ROUNDS = 50
-ALTERNATE_CYCLE_PERIOD_NS = 2_000_000
 
 STATE_STOPPED = 0
 STATE_RUNNING = 1
@@ -104,29 +102,6 @@ def test_new_backend_is_stopped_with_initial_diagnostics(backend: _Backend) -> N
     }
 
 
-def test_set_cycle_period_updates_diagnostics(backend: _Backend) -> None:
-    """Verify that changing the cycle period updates diagnostics on a stopped backend."""
-    backend.set_cycle_period(5_000_000)
-
-    assert backend.diagnostics["cycle_period_ns"] == 5_000_000
-
-
-def test_set_cycle_period_rejects_zero(backend: _Backend) -> None:
-    """Verify that a zero cycle period is rejected and the previous period is kept."""
-    with pytest.raises(ValueError, match="invalid argument"):
-        backend.set_cycle_period(0)
-
-    assert backend.diagnostics["cycle_period_ns"] == CYCLE_PERIOD_NS
-
-
-def test_set_cycle_period_rejects_negative(backend: _Backend) -> None:
-    """Verify that a negative cycle period is rejected and the previous period is kept."""
-    with pytest.raises(OverflowError):
-        backend.set_cycle_period(-1)
-
-    assert backend.diagnostics["cycle_period_ns"] == CYCLE_PERIOD_NS
-
-
 @pytest.mark.parametrize(
     ("command_size", "feedback_size", "cycle_period_ns"),
     [
@@ -166,11 +141,9 @@ def test_create_rejects_negative_arguments(
 
 
 def test_multiple_instances_are_independent(backend_class: type[_Backend]) -> None:
-    """Verify that a cycle period change on one instance does not affect another."""
+    """Verify that instances created with different periods keep their own configured periods."""
     first = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, 1_000_000)
-    second = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, 2_000_000)
-
-    second.set_cycle_period(3_000_000)
+    second = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, 3_000_000)
 
     assert first.diagnostics["cycle_period_ns"] == 1_000_000
     assert second.diagnostics["cycle_period_ns"] == 3_000_000
@@ -314,49 +287,6 @@ def test_start_accepts_initial_command_before_worker_progress(
 
     assert backend.diagnostics["command_update_count"] == 1
     _wait_for_cycle_count(backend, 1)
-    backend.stop()
-
-
-def test_cycle_period_changes_while_running(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that the cycle period can change while the backend is running."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, LONG_CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-
-    backend.set_cycle_period(CYCLE_PERIOD_NS)
-
-    assert backend.state == STATE_RUNNING
-    assert backend.diagnostics["cycle_period_ns"] == CYCLE_PERIOD_NS
-    _wait_for_cycle_count(backend, 2)
-    backend.stop()
-
-
-def test_zero_cycle_period_rejected_while_running(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that a zero cycle period is rejected while running and the period is kept."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-
-    with pytest.raises(ValueError, match="invalid argument"):
-        backend.set_cycle_period(0)
-
-    assert backend.state == STATE_RUNNING
-    assert backend.diagnostics["cycle_period_ns"] == CYCLE_PERIOD_NS
-    backend.stop()
-
-
-def test_negative_cycle_period_rejected_while_running(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that a negative cycle period is rejected while running and the period is kept."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-
-    with pytest.raises(OverflowError):
-        backend.set_cycle_period(-1)
-
-    assert backend.state == STATE_RUNNING
-    assert backend.diagnostics["cycle_period_ns"] == CYCLE_PERIOD_NS
     backend.stop()
 
 
@@ -766,8 +696,6 @@ def test_synchronous_errors_do_not_change_last_error(
     """Verify that synchronous errors do not change the last asynchronous error."""
     backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
 
-    with pytest.raises(ValueError, match="invalid argument"):
-        backend.set_cycle_period(0)
     with pytest.raises(RuntimeError, match="invalid state"):
         backend.stop()
     with pytest.raises(RuntimeError, match="invalid state"):
@@ -874,27 +802,3 @@ def test_repeated_destruction_while_running(backend_class: type[_Backend]) -> No
             _wait_for_cycle_count(backend, 1)
         finally:
             del backend
-
-
-def test_period_changes_while_running_stay_consistent(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that repeated period changes while running keep diagnostics consistent."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    cycles_before = backend.diagnostics["cycle_count"]
-    periods = (CYCLE_PERIOD_NS, ALTERNATE_CYCLE_PERIOD_NS)
-
-    for iteration in range(PERIOD_CHANGE_ITERATIONS):
-        backend.set_cycle_period(periods[iteration % len(periods)])
-
-    expected_period = periods[(PERIOD_CHANGE_ITERATIONS - 1) % len(periods)]
-    diagnostics = backend.diagnostics
-    assert backend.state == STATE_RUNNING
-    assert diagnostics["cycle_period_ns"] == expected_period
-    assert diagnostics["last_error"] == ERROR_OK
-    _wait_for_cycle_count(backend, cycles_before + 1)
-
-    started = time.monotonic()
-    backend.stop()
-    assert time.monotonic() - started < STOP_TIMEOUT_S

@@ -20,9 +20,9 @@ struct tsn_backend {
     bool thread_created;
     bool stop_requested;
     bool joining;
-    bool period_changed;
 
     tsn_backend_state_t state;
+    /* Immutable after backend creation. */
     uint64_t cycle_period_ns;
 
     uint8_t *command_buffer;
@@ -122,8 +122,6 @@ static void *worker_main(void *argument)
         return NULL;
     }
 
-    /* A period change queued before the worker first locks is already in the deadline below. */
-    backend->period_changed = false;
     run_cycle_locked(backend);
     timespec_add_ns(&deadline, backend->cycle_period_ns);
 
@@ -133,16 +131,7 @@ static void *worker_main(void *argument)
             break;
         }
 
-        if (backend->period_changed) {
-            backend->period_changed = false;
-            if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
-                worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
-                break;
-            }
-            timespec_add_ns(&deadline, backend->cycle_period_ns);
-            continue;
-        }
-
+        /* Spurious wake-ups reach the loop head with the same deadline. */
         if (result == ETIMEDOUT) {
             run_cycle_locked(backend);
             timespec_add_ns(&deadline, backend->cycle_period_ns);
@@ -250,7 +239,6 @@ tsn_backend_error_t tsn_backend_create(
     instance->thread_created = false;
     instance->stop_requested = false;
     instance->joining = false;
-    instance->period_changed = false;
     instance->state = TSN_BACKEND_STATE_STOPPED;
     instance->cycle_period_ns = cycle_period_ns;
     instance->command_size = command_size;
@@ -310,7 +298,6 @@ tsn_backend_error_t tsn_backend_start(
 
     memcpy(backend->command_buffer, initial_command, command_size);
     backend->stop_requested = false;
-    backend->period_changed = false;
 
     /* The worker waits on the mutex, so it sees the complete command when it starts. */
     if (pthread_create(&backend->thread, NULL, worker_main, backend) != 0) {
@@ -332,32 +319,6 @@ tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend)
     }
 
     return stop_worker(backend);
-}
-
-tsn_backend_error_t tsn_backend_set_cycle_period(
-    tsn_backend_t *backend,
-    uint64_t cycle_period_ns
-)
-{
-    if (backend == NULL || cycle_period_ns == 0) {
-        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
-    }
-
-    if (pthread_mutex_lock(&backend->mutex) != 0) {
-        return TSN_BACKEND_ERROR_SYNC;
-    }
-
-    backend->cycle_period_ns = cycle_period_ns;
-    if (backend->state == TSN_BACKEND_STATE_RUNNING) {
-        backend->period_changed = true;
-        if (pthread_cond_broadcast(&backend->condition) != 0) {
-            pthread_mutex_unlock(&backend->mutex);
-            return TSN_BACKEND_ERROR_SYNC;
-        }
-    }
-
-    pthread_mutex_unlock(&backend->mutex);
-    return TSN_BACKEND_OK;
 }
 
 tsn_backend_error_t tsn_backend_write_command(
