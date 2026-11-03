@@ -28,8 +28,12 @@ if IS_LINUX_AARCH64:
             "ingenialink/tsn/tsn_backend.c",
         ],
         include_dirs=["ingenialink/tsn"],
-        define_macros=[("Py_LIMITED_API", "0x030B0000")], # Use Python 3.11 as the Stable ABI floor
+        define_macros=[
+            ("Py_LIMITED_API", "0x030B0000"),  # Use Python 3.11 as the Stable ABI floor
+        ],
         py_limited_api=True,
+        extra_compile_args=["-pthread"],
+        extra_link_args=["-pthread"],
         language="c",
     )
 

@@ -1,5 +1,5 @@
 from libc.stddef cimport size_t
-from libc.stdint cimport uint64_t
+from libc.stdint cimport uint8_t, uint64_t
 
 
 cdef extern from "tsn_backend.h":
@@ -36,6 +36,12 @@ cdef extern from "tsn_backend.h":
     )
     void tsn_backend_destroy(tsn_backend_t *backend)
     tsn_backend_error_t tsn_backend_set_cycle_period(tsn_backend_t *backend, uint64_t cycle_period_ns)
+    tsn_backend_error_t tsn_backend_start(
+        tsn_backend_t *backend,
+        const uint8_t *initial_command,
+        size_t command_size
+    )
+    tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend)
     tsn_backend_error_t tsn_backend_get_state(const tsn_backend_t *backend, tsn_backend_state_t *state)
     tsn_backend_error_t tsn_backend_get_diagnostics(
         const tsn_backend_t *backend,
@@ -96,3 +102,12 @@ cdef class _Backend:
 
     def set_cycle_period(self, uint64_t cycle_period_ns):
         _raise_backend_error(tsn_backend_set_cycle_period(self._handle, cycle_period_ns))
+
+    def start(self, bytes initial_command):
+        cdef const char *data = initial_command
+        _raise_backend_error(
+            tsn_backend_start(self._handle, <const uint8_t *>data, len(initial_command))
+        )
+
+    def stop(self):
+        _raise_backend_error(tsn_backend_stop(self._handle))

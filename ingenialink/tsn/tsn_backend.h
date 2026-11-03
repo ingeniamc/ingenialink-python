@@ -47,8 +47,22 @@ tsn_backend_error_t tsn_backend_create(
     tsn_backend_t **backend
 );
 
-/* Releases the backend and its buffers. NULL is a no-op. */
+/* Stops a running worker, then releases the backend. NULL is a no-op. */
 void tsn_backend_destroy(tsn_backend_t *backend);
+
+/*
+ * Copies initial_command into the backend and starts the cyclic worker.
+ * command_size must equal the size given at creation. On failure the backend stays STOPPED
+ * and its command buffer contents are unspecified until the next successful start.
+ */
+tsn_backend_error_t tsn_backend_start(
+    tsn_backend_t *backend,
+    const uint8_t *initial_command,
+    size_t command_size
+);
+
+/* Requests the worker to stop, joins it, and returns once it has exited. */
+tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
 
 /* Sets the cycle period in nanoseconds. The value must be nonzero. */
 tsn_backend_error_t tsn_backend_set_cycle_period(
