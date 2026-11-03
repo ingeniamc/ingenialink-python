@@ -25,7 +25,6 @@ struct tsn_backend {
     uint64_t cycle_period_ns;
 
     uint8_t *command_buffer;
-    uint8_t *command_snapshot_buffer;
     size_t command_size;
 
     uint8_t *feedback_buffer;
@@ -42,7 +41,6 @@ struct tsn_backend {
 static void free_instance(tsn_backend_t *backend)
 {
     free(backend->feedback_buffer);
-    free(backend->command_snapshot_buffer);
     free(backend->command_buffer);
     free(backend);
 }
@@ -100,8 +98,6 @@ static void worker_fail(tsn_backend_t *backend, tsn_backend_error_t error)
 
 static void run_cycle_locked(tsn_backend_t *backend)
 {
-    /* Caller holds the mutex. The snapshot is a fixed-size copy, so the cycle does not allocate. */
-    memcpy(backend->command_snapshot_buffer, backend->command_buffer, backend->command_size);
     backend->cycle_count += 1;
 }
 
@@ -175,7 +171,6 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
     backend->joining = false;
     if (join_result != 0) {
         /* The worker may still be alive, so the backend stays RUNNING and cannot be restarted. */
-        backend->last_error = TSN_BACKEND_ERROR_THREAD;
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_ERROR_THREAD;
     }
@@ -214,12 +209,6 @@ tsn_backend_error_t tsn_backend_create(
 
     instance->command_buffer = calloc(1, command_size);
     if (instance->command_buffer == NULL) {
-        free_instance(instance);
-        return TSN_BACKEND_ERROR_ALLOCATION;
-    }
-
-    instance->command_snapshot_buffer = calloc(1, command_size);
-    if (instance->command_snapshot_buffer == NULL) {
         free_instance(instance);
         return TSN_BACKEND_ERROR_ALLOCATION;
     }
