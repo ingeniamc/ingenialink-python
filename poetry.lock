@@ -6727,13 +6727,13 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 
 [[package]]
 name = "virtual-drive"
-version = "0.1.2.post64+develop.9fe9736"
+version = "0.1.2.post66+develop.b9903cf"
 description = "Emulates a Summit drive for development and testing purposes."
 optional = false
 python-versions = ">=3.9"
 groups = ["tests"]
 files = [
-    {file = "virtual_drive-0.1.2.post64+develop.9fe9736-py3-none-any.whl", hash = "sha256:9f141f90dc2078773803ccadd3ed4bccfbea1735fd27a897f5981e18704412c6"},
+    {file = "virtual_drive-0.1.2.post66+develop.b9903cf-py3-none-any.whl", hash = "sha256:305e7e390422f182bd6a6785dda87abc87b8b6837982112d6af2c91072c3c75f"},
 ]
 
 [package.dependencies]
@@ -7450,4 +7450,4 @@ cffi = ["cffi (>=1.17,<2.0) ; platform_python_implementation != \"PyPy\" and pyt
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.9"
-content-hash = "2992392ad839fa8377b79b1ce4775b795c1bfa442735466d3f4abca4cc0e7dcb"
+content-hash = "e69a68955378e3bb2dfc3f42ffbccb1f23239fd7abe8c5c74c1e4aa3c9df94f2"
