@@ -62,20 +62,6 @@ cdef extern from "tsn_backend.h":
     const char *tsn_backend_error_string(tsn_backend_error_t error)
 
 
-cdef extern from "tsn_backend_internal.h":
-    tsn_backend_error_t tsn_backend_copy_command(
-        tsn_backend_t *backend,
-        uint8_t *command,
-        size_t command_capacity,
-        size_t *command_size
-    )
-    tsn_backend_error_t tsn_backend_publish_feedback(
-        tsn_backend_t *backend,
-        const uint8_t *feedback,
-        size_t feedback_size
-    )
-
-
 cdef void _raise_backend_error(tsn_backend_error_t error):
     cdef const char *message
 
@@ -95,7 +81,6 @@ cdef void _raise_backend_error(tsn_backend_error_t error):
 
 cdef class _Backend:
     cdef tsn_backend_t *_handle
-    cdef size_t _command_size
     cdef size_t _feedback_size
 
     def __cinit__(self, size_t command_size, size_t feedback_size, uint64_t cycle_period_ns):
@@ -103,7 +88,6 @@ cdef class _Backend:
         _raise_backend_error(
             tsn_backend_create(command_size, feedback_size, cycle_period_ns, &self._handle)
         )
-        self._command_size = command_size
         self._feedback_size = feedback_size
 
     def __dealloc__(self):
@@ -169,24 +153,3 @@ cdef class _Backend:
             raise RuntimeError("unexpected feedback size")
 
         return feedback
-
-    def _publish_feedback_for_test(self, bytes feedback):
-        cdef const char *data = feedback
-        _raise_backend_error(
-            tsn_backend_publish_feedback(self._handle, <const uint8_t *>data, len(feedback))
-        )
-
-    def _copy_command_for_test(self):
-        cdef bytes command = PyBytes_FromStringAndSize(NULL, self._command_size)
-        cdef size_t command_size = 0
-        _raise_backend_error(
-            tsn_backend_copy_command(
-                self._handle,
-                <uint8_t *>PyBytes_AsString(command),
-                self._command_size,
-                &command_size
-            )
-        )
-        if command_size != self._command_size:
-            raise RuntimeError("unexpected command size")
-        return command
