@@ -1,7 +1,98 @@
+from libc.stddef cimport size_t
+from libc.stdint cimport uint64_t
+
+
 cdef extern from "tsn_backend.h":
-    int tsn_backend_add(int left, int right)
+    ctypedef struct tsn_backend_t:
+        pass
+
+    ctypedef enum tsn_backend_error_t:
+        TSN_BACKEND_OK
+        TSN_BACKEND_ERROR_INVALID_ARGUMENT
+        TSN_BACKEND_ERROR_INVALID_STATE
+        TSN_BACKEND_ERROR_ALLOCATION
+        TSN_BACKEND_ERROR_BUFFER_SIZE
+        TSN_BACKEND_ERROR_THREAD
+        TSN_BACKEND_ERROR_SYNC
+
+    ctypedef enum tsn_backend_state_t:
+        TSN_BACKEND_STATE_STOPPED
+        TSN_BACKEND_STATE_RUNNING
+
+    ctypedef struct tsn_backend_diagnostics_t:
+        tsn_backend_state_t state
+        uint64_t cycle_period_ns
+        uint64_t cycle_count
+        uint64_t command_update_count
+        uint64_t feedback_update_count
+        uint64_t missed_cycle_count
+        tsn_backend_error_t last_error
+
+    tsn_backend_error_t tsn_backend_create(
+        size_t command_size,
+        size_t feedback_size,
+        uint64_t cycle_period_ns,
+        tsn_backend_t **backend
+    )
+    void tsn_backend_destroy(tsn_backend_t *backend)
+    tsn_backend_error_t tsn_backend_set_cycle_period(tsn_backend_t *backend, uint64_t cycle_period_ns)
+    tsn_backend_error_t tsn_backend_get_state(const tsn_backend_t *backend, tsn_backend_state_t *state)
+    tsn_backend_error_t tsn_backend_get_diagnostics(
+        const tsn_backend_t *backend,
+        tsn_backend_diagnostics_t *diagnostics
+    )
+    const char *tsn_backend_error_string(tsn_backend_error_t error)
 
 
-def add(int left, int right):
-    """Return the sum calculated by the native TSN backend test function."""
-    return tsn_backend_add(left, right)
+cdef void _raise_backend_error(tsn_backend_error_t error):
+    cdef const char *message
+
+    if error == TSN_BACKEND_OK:
+        return
+
+    message = tsn_backend_error_string(error)
+
+    if error == TSN_BACKEND_ERROR_INVALID_ARGUMENT:
+        raise ValueError(message.decode("utf-8"))
+
+    if error == TSN_BACKEND_ERROR_ALLOCATION:
+        raise MemoryError(message.decode("utf-8"))
+
+    raise RuntimeError(message.decode("utf-8"))
+
+
+cdef class _Backend:
+    cdef tsn_backend_t *_handle
+
+    def __cinit__(self, size_t command_size, size_t feedback_size, uint64_t cycle_period_ns):
+        self._handle = NULL
+        _raise_backend_error(
+            tsn_backend_create(command_size, feedback_size, cycle_period_ns, &self._handle)
+        )
+
+    def __dealloc__(self):
+        tsn_backend_destroy(self._handle)
+        self._handle = NULL
+
+    @property
+    def state(self):
+        cdef tsn_backend_state_t current_state
+        _raise_backend_error(tsn_backend_get_state(self._handle, &current_state))
+        return current_state
+
+    @property
+    def diagnostics(self):
+        cdef tsn_backend_diagnostics_t snapshot
+        _raise_backend_error(tsn_backend_get_diagnostics(self._handle, &snapshot))
+        return {
+            "state": snapshot.state,
+            "cycle_period_ns": snapshot.cycle_period_ns,
+            "cycle_count": snapshot.cycle_count,
+            "command_update_count": snapshot.command_update_count,
+            "feedback_update_count": snapshot.feedback_update_count,
+            "missed_cycle_count": snapshot.missed_cycle_count,
+            "last_error": snapshot.last_error,
+        }
+
+    def set_cycle_period(self, uint64_t cycle_period_ns):
+        _raise_backend_error(tsn_backend_set_cycle_period(self._handle, cycle_period_ns))

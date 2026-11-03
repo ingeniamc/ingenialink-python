@@ -1,3 +1,1 @@
-from ._native import add
-
-__all__ = ["add"]
+"""Native TSN backend support."""

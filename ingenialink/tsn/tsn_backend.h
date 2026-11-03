@@ -1,6 +1,76 @@
 #ifndef INGENIALINK_TSN_BACKEND_H
 #define INGENIALINK_TSN_BACKEND_H
 
-int tsn_backend_add(int left, int right);
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct tsn_backend tsn_backend_t;
+
+typedef enum {
+    TSN_BACKEND_OK = 0,
+    TSN_BACKEND_ERROR_INVALID_ARGUMENT,
+    TSN_BACKEND_ERROR_INVALID_STATE,
+    TSN_BACKEND_ERROR_ALLOCATION,
+    TSN_BACKEND_ERROR_BUFFER_SIZE,
+    TSN_BACKEND_ERROR_THREAD,
+    TSN_BACKEND_ERROR_SYNC
+} tsn_backend_error_t;
+
+typedef enum {
+    TSN_BACKEND_STATE_STOPPED = 0,
+    TSN_BACKEND_STATE_RUNNING
+} tsn_backend_state_t;
+
+typedef struct {
+    tsn_backend_state_t state;
+    uint64_t cycle_period_ns;
+    uint64_t cycle_count;
+    uint64_t command_update_count;
+    uint64_t feedback_update_count;
+    uint64_t missed_cycle_count;
+    /* Last async or internal error; synchronous API errors do not update it. */
+    tsn_backend_error_t last_error;
+} tsn_backend_diagnostics_t;
+
+/*
+ * Creates a stopped backend. Payload sizes are fixed capacities in bytes; cycle_period_ns is in nanoseconds.
+ * On failure *backend is set to NULL. On success the caller releases it with tsn_backend_destroy().
+ */
+tsn_backend_error_t tsn_backend_create(
+    size_t command_size,
+    size_t feedback_size,
+    uint64_t cycle_period_ns,
+    tsn_backend_t **backend
+);
+
+/* Releases the backend and its buffers. NULL is a no-op. */
+void tsn_backend_destroy(tsn_backend_t *backend);
+
+/* Sets the cycle period in nanoseconds. The value must be nonzero. */
+tsn_backend_error_t tsn_backend_set_cycle_period(
+    tsn_backend_t *backend,
+    uint64_t cycle_period_ns
+);
+
+tsn_backend_error_t tsn_backend_get_state(
+    const tsn_backend_t *backend,
+    tsn_backend_state_t *state
+);
+
+tsn_backend_error_t tsn_backend_get_diagnostics(
+    const tsn_backend_t *backend,
+    tsn_backend_diagnostics_t *diagnostics
+);
+
+/* Returns a static string owned by the library. Do not free it. */
+const char *tsn_backend_error_string(tsn_backend_error_t error);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif
