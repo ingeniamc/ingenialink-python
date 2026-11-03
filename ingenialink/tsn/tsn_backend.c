@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tsn_backend.h"
-#include "tsn_backend_internal.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -393,74 +392,6 @@ tsn_backend_error_t tsn_backend_read_feedback(
 
     pthread_mutex_unlock(&backend->mutex);
     return result;
-}
-
-tsn_backend_error_t tsn_backend_copy_command(
-    tsn_backend_t *backend,
-    uint8_t *command,
-    size_t command_capacity,
-    size_t *command_size
-)
-{
-    if (backend == NULL || command_size == NULL) {
-        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
-    }
-
-    if (command_capacity < backend->command_size) {
-        return TSN_BACKEND_ERROR_BUFFER_SIZE;
-    }
-
-    if (command == NULL) {
-        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
-    }
-
-    if (pthread_mutex_lock(&backend->mutex) != 0) {
-        return TSN_BACKEND_ERROR_SYNC;
-    }
-
-    if (backend->state != TSN_BACKEND_STATE_RUNNING) {
-        pthread_mutex_unlock(&backend->mutex);
-        return TSN_BACKEND_ERROR_INVALID_STATE;
-    }
-
-    memcpy(command, backend->command_buffer, backend->command_size);
-    *command_size = backend->command_size;
-    pthread_mutex_unlock(&backend->mutex);
-    return TSN_BACKEND_OK;
-}
-
-tsn_backend_error_t tsn_backend_publish_feedback(
-    tsn_backend_t *backend,
-    const uint8_t *feedback,
-    size_t feedback_size
-)
-{
-    if (backend == NULL) {
-        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
-    }
-
-    if (feedback_size != backend->feedback_size) {
-        return TSN_BACKEND_ERROR_BUFFER_SIZE;
-    }
-
-    if (feedback == NULL) {
-        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
-    }
-
-    if (pthread_mutex_lock(&backend->mutex) != 0) {
-        return TSN_BACKEND_ERROR_SYNC;
-    }
-
-    if (backend->state != TSN_BACKEND_STATE_RUNNING) {
-        pthread_mutex_unlock(&backend->mutex);
-        return TSN_BACKEND_ERROR_INVALID_STATE;
-    }
-
-    memcpy(backend->feedback_buffer, feedback, feedback_size);
-    backend->feedback_available = true;
-    backend->feedback_update_count += 1;
-    pthread_mutex_unlock(&backend->mutex);
-    return TSN_BACKEND_OK;
 }
 
 tsn_backend_error_t tsn_backend_get_state(
