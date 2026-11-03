@@ -1,3 +1,5 @@
+from cpython.bytes cimport PyBytes_AS_STRING, PyBytes_FromStringAndSize
+from libc.stdbool cimport bool
 from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uint64_t
 
@@ -42,12 +44,38 @@ cdef extern from "tsn_backend.h":
         size_t command_size
     )
     tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend)
+    tsn_backend_error_t tsn_backend_write_command(
+        tsn_backend_t *backend,
+        const uint8_t *command,
+        size_t command_size
+    )
+    tsn_backend_error_t tsn_backend_read_feedback(
+        tsn_backend_t *backend,
+        uint8_t *feedback,
+        size_t feedback_capacity,
+        size_t *feedback_size,
+        bool *available
+    )
     tsn_backend_error_t tsn_backend_get_state(const tsn_backend_t *backend, tsn_backend_state_t *state)
     tsn_backend_error_t tsn_backend_get_diagnostics(
         const tsn_backend_t *backend,
         tsn_backend_diagnostics_t *diagnostics
     )
     const char *tsn_backend_error_string(tsn_backend_error_t error)
+
+
+cdef extern from "tsn_backend_internal.h":
+    tsn_backend_error_t tsn_backend_copy_command(
+        tsn_backend_t *backend,
+        uint8_t *command,
+        size_t command_capacity,
+        size_t *command_size
+    )
+    tsn_backend_error_t tsn_backend_publish_feedback(
+        tsn_backend_t *backend,
+        const uint8_t *feedback,
+        size_t feedback_size
+    )
 
 
 cdef void _raise_backend_error(tsn_backend_error_t error):
@@ -69,12 +97,16 @@ cdef void _raise_backend_error(tsn_backend_error_t error):
 
 cdef class _Backend:
     cdef tsn_backend_t *_handle
+    cdef size_t _command_size
+    cdef size_t _feedback_size
 
     def __cinit__(self, size_t command_size, size_t feedback_size, uint64_t cycle_period_ns):
         self._handle = NULL
         _raise_backend_error(
             tsn_backend_create(command_size, feedback_size, cycle_period_ns, &self._handle)
         )
+        self._command_size = command_size
+        self._feedback_size = feedback_size
 
     def __dealloc__(self):
         tsn_backend_destroy(self._handle)
@@ -111,3 +143,45 @@ cdef class _Backend:
 
     def stop(self):
         _raise_backend_error(tsn_backend_stop(self._handle))
+
+    def write_command(self, bytes command):
+        cdef const char *data = command
+        _raise_backend_error(
+            tsn_backend_write_command(self._handle, <const uint8_t *>data, len(command))
+        )
+
+    def read_feedback(self):
+        cdef bytes feedback = PyBytes_FromStringAndSize(NULL, self._feedback_size)
+        cdef size_t feedback_size = 0
+        cdef bool available = False
+        _raise_backend_error(
+            tsn_backend_read_feedback(
+                self._handle,
+                <uint8_t *>PyBytes_AS_STRING(feedback),
+                self._feedback_size,
+                &feedback_size,
+                &available
+            )
+        )
+        if not available:
+            return None
+        return feedback
+
+    def _publish_feedback_for_test(self, bytes feedback):
+        cdef const char *data = feedback
+        _raise_backend_error(
+            tsn_backend_publish_feedback(self._handle, <const uint8_t *>data, len(feedback))
+        )
+
+    def _copy_command_for_test(self):
+        cdef bytes command = PyBytes_FromStringAndSize(NULL, self._command_size)
+        cdef size_t command_size = 0
+        _raise_backend_error(
+            tsn_backend_copy_command(
+                self._handle,
+                <uint8_t *>PyBytes_AS_STRING(command),
+                self._command_size,
+                &command_size
+            )
+        )
+        return command

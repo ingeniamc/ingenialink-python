@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import platform
 import sys
+import threading
 import time
+from collections.abc import Callable
 from importlib import import_module
 from typing import TYPE_CHECKING, cast
 
@@ -19,9 +21,11 @@ FEEDBACK_SIZE = 64
 CYCLE_PERIOD_NS = 1_000_000
 LIFECYCLE_ITERATIONS = 1000
 START_STOP_ITERATIONS = 100
+STRESS_ITERATIONS = 2000
 LONG_CYCLE_PERIOD_NS = 5_000_000_000
 WAIT_TIMEOUT_S = 1.0
 STOP_TIMEOUT_S = 1.0
+THREAD_JOIN_TIMEOUT_S = 10.0
 
 STATE_STOPPED = 0
 STATE_RUNNING = 1
@@ -320,3 +324,272 @@ def test_running_instances_are_independent(backend_class: type[_Backend]) -> Non
     assert first.state == STATE_STOPPED
     assert second.state == STATE_RUNNING
     second.stop()
+
+
+def _uniform_payload(size: int, value: int) -> bytes:
+    return bytes([value]) * size
+
+
+def _is_uniform(payload: bytes) -> bool:
+    return len(set(payload)) == 1
+
+
+def _start_worker_thread(target: Callable[[], None], errors: list[Exception]) -> threading.Thread:
+    def run() -> None:
+        try:
+            target()
+        except Exception as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread
+
+
+def _join_worker_threads(threads: list[threading.Thread]) -> None:
+    for thread in threads:
+        thread.join(THREAD_JOIN_TIMEOUT_S)
+        assert not thread.is_alive()
+
+
+def test_write_command_while_stopped_is_invalid_state(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    with pytest.raises(RuntimeError, match="invalid state"):
+        backend.write_command(bytes(COMMAND_SIZE))
+
+    assert backend.diagnostics["command_update_count"] == 0
+
+
+def test_write_command_while_running_replaces_latest_command(
+    backend_class: type[_Backend],
+) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    command = bytes(range(COMMAND_SIZE))
+
+    backend.write_command(command)
+
+    assert backend._copy_command_for_test() == command
+    assert backend.diagnostics["command_update_count"] == 2
+    backend.stop()
+
+
+@pytest.mark.parametrize("command", [bytes(COMMAND_SIZE + 1), b""])
+def test_write_command_rejects_incorrect_size(
+    backend_class: type[_Backend],
+    command: bytes,
+) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+
+    with pytest.raises(RuntimeError, match="invalid buffer size"):
+        backend.write_command(command)
+
+    assert backend._copy_command_for_test() == bytes(COMMAND_SIZE)
+    assert backend.diagnostics["command_update_count"] == 1
+    backend.stop()
+
+
+def test_repeated_command_writes_keep_latest_payload(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+
+    for value in range(LIFECYCLE_ITERATIONS):
+        backend.write_command(_uniform_payload(COMMAND_SIZE, value % 256))
+
+    last_value = (LIFECYCLE_ITERATIONS - 1) % 256
+    assert backend._copy_command_for_test() == _uniform_payload(COMMAND_SIZE, last_value)
+    assert backend.diagnostics["command_update_count"] == 1 + LIFECYCLE_ITERATIONS
+    assert backend.state == STATE_RUNNING
+    backend.stop()
+
+
+def test_command_payload_preserves_zero_and_full_bytes(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    payload = bytes([0, 255] * (COMMAND_SIZE // 2))
+
+    backend.write_command(payload)
+
+    assert backend._copy_command_for_test() == payload
+    backend.stop()
+
+
+def test_start_command_is_visible_in_snapshot(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    initial = bytes(range(COMMAND_SIZE))
+
+    backend.start(initial)
+
+    assert backend._copy_command_for_test() == initial
+    backend.stop()
+
+
+def test_copy_command_while_stopped_is_invalid_state(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    with pytest.raises(RuntimeError, match="invalid state"):
+        backend._copy_command_for_test()
+
+
+def test_read_feedback_returns_none_without_publication(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    assert backend.read_feedback() is None
+    assert backend.diagnostics["feedback_update_count"] == 0
+
+
+def test_published_feedback_is_read_once_while_running(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    payload = bytes(range(FEEDBACK_SIZE))
+
+    backend._publish_feedback_for_test(payload)
+
+    assert backend.read_feedback() == payload
+    assert backend.read_feedback() is None
+    assert backend.diagnostics["feedback_update_count"] == 1
+    backend.stop()
+
+
+def test_read_feedback_is_valid_after_stop(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    payload = bytes([7]) * FEEDBACK_SIZE
+    backend._publish_feedback_for_test(payload)
+
+    backend.stop()
+
+    assert backend.read_feedback() == payload
+    assert backend.read_feedback() is None
+
+
+def test_latest_unread_feedback_replaces_older_payload(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    latest = _uniform_payload(FEEDBACK_SIZE, 2)
+
+    backend._publish_feedback_for_test(_uniform_payload(FEEDBACK_SIZE, 1))
+    backend._publish_feedback_for_test(latest)
+
+    assert backend.diagnostics["feedback_update_count"] == 2
+    assert backend.read_feedback() == latest
+    assert backend.read_feedback() is None
+    backend.stop()
+
+
+def test_feedback_preserves_zero_and_full_bytes(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    payload = bytes([0, 255] * (FEEDBACK_SIZE // 2))
+
+    backend._publish_feedback_for_test(payload)
+
+    assert backend.read_feedback() == payload
+    backend.stop()
+
+
+def test_publish_feedback_while_stopped_is_invalid_state(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    with pytest.raises(RuntimeError, match="invalid state"):
+        backend._publish_feedback_for_test(bytes(FEEDBACK_SIZE))
+
+    assert backend.read_feedback() is None
+    assert backend.diagnostics["feedback_update_count"] == 0
+
+
+@pytest.mark.parametrize("feedback", [bytes(FEEDBACK_SIZE + 1), b""])
+def test_publish_feedback_rejects_incorrect_size(
+    backend_class: type[_Backend],
+    feedback: bytes,
+) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+
+    with pytest.raises(RuntimeError, match="invalid buffer size"):
+        backend._publish_feedback_for_test(feedback)
+
+    assert backend.read_feedback() is None
+    assert backend.diagnostics["feedback_update_count"] == 0
+    backend.stop()
+
+
+def test_running_instances_keep_command_and_feedback_separate(
+    backend_class: type[_Backend],
+) -> None:
+    first = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    second = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    first.start(bytes(COMMAND_SIZE))
+    second.start(bytes(COMMAND_SIZE))
+
+    first.write_command(_uniform_payload(COMMAND_SIZE, 1))
+    second.write_command(_uniform_payload(COMMAND_SIZE, 2))
+    first._publish_feedback_for_test(_uniform_payload(FEEDBACK_SIZE, 3))
+    second._publish_feedback_for_test(_uniform_payload(FEEDBACK_SIZE, 4))
+
+    assert first._copy_command_for_test() == _uniform_payload(COMMAND_SIZE, 1)
+    assert second._copy_command_for_test() == _uniform_payload(COMMAND_SIZE, 2)
+    assert first.read_feedback() == _uniform_payload(FEEDBACK_SIZE, 3)
+    assert second.read_feedback() == _uniform_payload(FEEDBACK_SIZE, 4)
+    first.stop()
+    second.stop()
+
+
+def test_concurrent_command_writes_are_never_torn(backend_class: type[_Backend]) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    errors: list[Exception] = []
+
+    def writer() -> None:
+        for value in range(STRESS_ITERATIONS):
+            backend.write_command(_uniform_payload(COMMAND_SIZE, value % 256))
+
+    def reader() -> None:
+        for _ in range(STRESS_ITERATIONS):
+            if not _is_uniform(backend._copy_command_for_test()):
+                raise AssertionError("torn command snapshot")
+
+    threads = [
+        _start_worker_thread(writer, errors),
+        _start_worker_thread(reader, errors),
+    ]
+    _join_worker_threads(threads)
+
+    assert errors == []
+    assert backend.diagnostics["command_update_count"] == 1 + STRESS_ITERATIONS
+    backend.stop()
+
+
+def test_concurrent_feedback_publish_and_read_are_never_torn(
+    backend_class: type[_Backend],
+) -> None:
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    errors: list[Exception] = []
+    consumed: list[int] = []
+
+    def publisher() -> None:
+        for value in range(STRESS_ITERATIONS):
+            backend._publish_feedback_for_test(_uniform_payload(FEEDBACK_SIZE, value % 256))
+
+    def consumer() -> None:
+        for _ in range(STRESS_ITERATIONS):
+            payload = backend.read_feedback()
+            if payload is None:
+                continue
+            if not _is_uniform(payload):
+                raise AssertionError("torn feedback payload")
+            consumed.append(len(payload))
+
+    threads = [
+        _start_worker_thread(publisher, errors),
+        _start_worker_thread(consumer, errors),
+    ]
+    _join_worker_threads(threads)
+
+    assert errors == []
+    assert len(consumed) <= STRESS_ITERATIONS
+    assert backend.diagnostics["feedback_update_count"] == STRESS_ITERATIONS
+    backend.stop()

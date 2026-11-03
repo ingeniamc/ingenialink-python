@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tsn_backend.h"
+#include "tsn_backend_internal.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -25,6 +26,7 @@ struct tsn_backend {
     uint64_t cycle_period_ns;
 
     uint8_t *command_buffer;
+    uint8_t *command_snapshot_buffer;
     size_t command_size;
 
     uint8_t *feedback_buffer;
@@ -41,6 +43,7 @@ struct tsn_backend {
 static void free_instance(tsn_backend_t *backend)
 {
     free(backend->feedback_buffer);
+    free(backend->command_snapshot_buffer);
     free(backend->command_buffer);
     free(backend);
 }
@@ -96,6 +99,13 @@ static void worker_fail(tsn_backend_t *backend, tsn_backend_error_t error)
     backend->stop_requested = true;
 }
 
+static void run_cycle_locked(tsn_backend_t *backend)
+{
+    /* Caller holds the mutex. The snapshot is a fixed-size copy, so the cycle does not allocate. */
+    memcpy(backend->command_snapshot_buffer, backend->command_buffer, backend->command_size);
+    backend->cycle_count += 1;
+}
+
 static void *worker_main(void *argument)
 {
     tsn_backend_t *backend = argument;
@@ -114,7 +124,7 @@ static void *worker_main(void *argument)
 
     /* A period change queued before the worker first locks is already in the deadline below. */
     backend->period_changed = false;
-    backend->cycle_count += 1;
+    run_cycle_locked(backend);
     timespec_add_ns(&deadline, backend->cycle_period_ns);
 
     while (!backend->stop_requested) {
@@ -134,7 +144,7 @@ static void *worker_main(void *argument)
         }
 
         if (result == ETIMEDOUT) {
-            backend->cycle_count += 1;
+            run_cycle_locked(backend);
             timespec_add_ns(&deadline, backend->cycle_period_ns);
         } else if (result != 0) {
             worker_fail(backend, TSN_BACKEND_ERROR_SYNC);
@@ -216,6 +226,12 @@ tsn_backend_error_t tsn_backend_create(
 
     instance->command_buffer = calloc(1, command_size);
     if (instance->command_buffer == NULL) {
+        free_instance(instance);
+        return TSN_BACKEND_ERROR_ALLOCATION;
+    }
+
+    instance->command_snapshot_buffer = calloc(1, command_size);
+    if (instance->command_snapshot_buffer == NULL) {
         free_instance(instance);
         return TSN_BACKEND_ERROR_ALLOCATION;
     }
@@ -340,6 +356,148 @@ tsn_backend_error_t tsn_backend_set_cycle_period(
         }
     }
 
+    pthread_mutex_unlock(&backend->mutex);
+    return TSN_BACKEND_OK;
+}
+
+tsn_backend_error_t tsn_backend_write_command(
+    tsn_backend_t *backend,
+    const uint8_t *command,
+    size_t command_size
+)
+{
+    if (backend == NULL) {
+        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (command_size != backend->command_size) {
+        return TSN_BACKEND_ERROR_BUFFER_SIZE;
+    }
+
+    if (command == NULL) {
+        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (pthread_mutex_lock(&backend->mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+
+    if (backend->state != TSN_BACKEND_STATE_RUNNING) {
+        pthread_mutex_unlock(&backend->mutex);
+        return TSN_BACKEND_ERROR_INVALID_STATE;
+    }
+
+    memcpy(backend->command_buffer, command, command_size);
+    backend->command_update_count += 1;
+    pthread_mutex_unlock(&backend->mutex);
+    return TSN_BACKEND_OK;
+}
+
+tsn_backend_error_t tsn_backend_read_feedback(
+    tsn_backend_t *backend,
+    uint8_t *feedback,
+    size_t feedback_capacity,
+    size_t *feedback_size,
+    bool *available
+)
+{
+    tsn_backend_error_t result = TSN_BACKEND_OK;
+
+    if (backend == NULL || feedback_size == NULL || available == NULL) {
+        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (pthread_mutex_lock(&backend->mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+
+    if (!backend->feedback_available) {
+        *feedback_size = 0;
+        *available = false;
+        pthread_mutex_unlock(&backend->mutex);
+        return TSN_BACKEND_OK;
+    }
+
+    *feedback_size = backend->feedback_size;
+    if (feedback_capacity < backend->feedback_size) {
+        result = TSN_BACKEND_ERROR_BUFFER_SIZE;
+    } else if (feedback == NULL) {
+        result = TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    } else {
+        /* Unread feedback is consumed only after the complete payload is copied. */
+        memcpy(feedback, backend->feedback_buffer, backend->feedback_size);
+        backend->feedback_available = false;
+        *available = true;
+    }
+
+    pthread_mutex_unlock(&backend->mutex);
+    return result;
+}
+
+tsn_backend_error_t tsn_backend_copy_command(
+    tsn_backend_t *backend,
+    uint8_t *command,
+    size_t command_capacity,
+    size_t *command_size
+)
+{
+    if (backend == NULL || command_size == NULL) {
+        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (command_capacity < backend->command_size) {
+        return TSN_BACKEND_ERROR_BUFFER_SIZE;
+    }
+
+    if (command == NULL) {
+        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (pthread_mutex_lock(&backend->mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+
+    if (backend->state != TSN_BACKEND_STATE_RUNNING) {
+        pthread_mutex_unlock(&backend->mutex);
+        return TSN_BACKEND_ERROR_INVALID_STATE;
+    }
+
+    memcpy(command, backend->command_buffer, backend->command_size);
+    *command_size = backend->command_size;
+    pthread_mutex_unlock(&backend->mutex);
+    return TSN_BACKEND_OK;
+}
+
+tsn_backend_error_t tsn_backend_publish_feedback(
+    tsn_backend_t *backend,
+    const uint8_t *feedback,
+    size_t feedback_size
+)
+{
+    if (backend == NULL) {
+        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (feedback_size != backend->feedback_size) {
+        return TSN_BACKEND_ERROR_BUFFER_SIZE;
+    }
+
+    if (feedback == NULL) {
+        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (pthread_mutex_lock(&backend->mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+
+    if (backend->state != TSN_BACKEND_STATE_RUNNING) {
+        pthread_mutex_unlock(&backend->mutex);
+        return TSN_BACKEND_ERROR_INVALID_STATE;
+    }
+
+    memcpy(backend->feedback_buffer, feedback, feedback_size);
+    backend->feedback_available = true;
+    backend->feedback_update_count += 1;
     pthread_mutex_unlock(&backend->mutex);
     return TSN_BACKEND_OK;
 }

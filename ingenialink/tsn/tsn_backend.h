@@ -1,6 +1,7 @@
 #ifndef INGENIALINK_TSN_BACKEND_H
 #define INGENIALINK_TSN_BACKEND_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -68,6 +69,32 @@ tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
 tsn_backend_error_t tsn_backend_set_cycle_period(
     tsn_backend_t *backend,
     uint64_t cycle_period_ns
+);
+
+/*
+ * Replaces the complete latest command. command_size must equal the size given at creation.
+ * Valid only while RUNNING. The bytes are copied before the call returns.
+ */
+tsn_backend_error_t tsn_backend_write_command(
+    tsn_backend_t *backend,
+    const uint8_t *command,
+    size_t command_size
+);
+
+/*
+ * Copies the latest unread feedback into feedback and marks it consumed. Valid in any state.
+ * feedback_capacity must be at least the feedback size given at creation.
+ * With no unread feedback, *available is false and *feedback_size is 0.
+ * With unread feedback, *available is true and *feedback_size is the feedback size.
+ * On error, the feedback stays unread and *available is not written.
+ * An error after unread feedback is found still sets *feedback_size to the required size.
+ */
+tsn_backend_error_t tsn_backend_read_feedback(
+    tsn_backend_t *backend,
+    uint8_t *feedback,
+    size_t feedback_capacity,
+    size_t *feedback_size,
+    bool *available
 );
 
 tsn_backend_error_t tsn_backend_get_state(
