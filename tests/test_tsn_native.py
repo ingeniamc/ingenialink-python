@@ -207,16 +207,20 @@ def test_start_rejects_incorrect_command_size(
     assert backend.diagnostics["command_update_count"] == 0
 
 
-def test_start_rejects_second_start(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that a second start is rejected while the backend is running."""
+def test_second_start_preserves_running_state(backend_factory: Callable[..., _Backend]) -> None:
+    """Keep the active worker running when a second start is rejected."""
     backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
     backend.start(bytes(COMMAND_SIZE))
+    before = backend.diagnostics
 
     with pytest.raises(RuntimeError, match="invalid state"):
-        backend.start(bytes(COMMAND_SIZE))
+        backend.start(_uniform_payload(COMMAND_SIZE, 0xA5))
 
+    after = backend.diagnostics
     assert backend.state == STATE_RUNNING
-    assert backend.diagnostics["command_update_count"] == 1
+    assert after["state"] == STATE_RUNNING
+    assert after["command_update_count"] == before["command_update_count"]
+    _wait_for_cycle_count(backend, after["cycle_count"] + 1)
     backend.stop()
 
 
@@ -396,21 +400,6 @@ def test_failed_start_does_not_change_diagnostics(backend: _Backend) -> None:
         backend.start(bytes(COMMAND_SIZE - 1))
 
     assert backend.diagnostics == initial
-
-
-def test_repeated_start_does_not_increment_command_count(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that a rejected second start does not increment the command count."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    commands_after_start = backend.diagnostics["command_update_count"]
-
-    with pytest.raises(RuntimeError, match="invalid state"):
-        backend.start(bytes(COMMAND_SIZE))
-
-    assert backend.diagnostics["command_update_count"] == commands_after_start
-    backend.stop()
 
 
 def test_failed_writes_do_not_increment_command_count(

@@ -31,6 +31,7 @@ typedef struct {
     uint64_t cycle_count;
     uint64_t command_update_count;
     uint64_t feedback_update_count;
+    /* Scheduled ticks skipped after a late wake-up; skipped ticks are not replayed. */
     uint64_t missed_cycle_count;
     /* Last async or internal error; synchronous API errors do not update it. */
     tsn_backend_error_t last_error;
@@ -52,9 +53,16 @@ tsn_backend_error_t tsn_backend_create(
 void tsn_backend_destroy(tsn_backend_t *backend);
 
 /*
- * Copies initial_command into the backend and starts the cyclic worker.
- * command_size must equal the size given at creation. On failure the backend stays STOPPED
- * and its command buffer contents are unspecified until the next successful start.
+ * Copies initial_command into a stopped backend and starts the cyclic worker.
+ * command_size must equal the size given at creation.
+ *
+ * Validation and invalid-state failures preserve the current backend state.
+ * In particular, calling start on a RUNNING backend returns
+ * TSN_BACKEND_ERROR_INVALID_STATE and leaves the existing worker running.
+ *
+ * If worker creation fails after the initial command has been copied, the
+ * backend remains STOPPED and the command-buffer contents are unspecified
+ * until the next successful start.
  */
 tsn_backend_error_t tsn_backend_start(
     tsn_backend_t *backend,

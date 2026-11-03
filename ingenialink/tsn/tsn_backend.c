@@ -90,6 +90,74 @@ static void timespec_add_ns(struct timespec *time_point, uint64_t nanoseconds)
     }
 }
 
+static uint64_t add_saturating_u64(uint64_t value, uint64_t addend)
+{
+    if (addend > UINT64_MAX - value) {
+        return UINT64_MAX;
+    }
+    return value + addend;
+}
+
+static int timespec_compare(const struct timespec *left, const struct timespec *right)
+{
+    if (left->tv_sec != right->tv_sec) {
+        return left->tv_sec < right->tv_sec ? -1 : 1;
+    }
+    if (left->tv_nsec != right->tv_nsec) {
+        return left->tv_nsec < right->tv_nsec ? -1 : 1;
+    }
+    return 0;
+}
+
+static uint64_t timespec_difference_ns(const struct timespec *later, const struct timespec *earlier)
+{
+    /* Requires later >= earlier. Results beyond UINT64_MAX saturate. */
+    time_t seconds = later->tv_sec - earlier->tv_sec;
+    long nanoseconds = later->tv_nsec - earlier->tv_nsec;
+
+    if (nanoseconds < 0) {
+        seconds -= 1;
+        nanoseconds += NANOSECONDS_PER_SECOND;
+    }
+
+    if ((uint64_t)seconds > UINT64_MAX / NANOSECONDS_PER_SECOND) {
+        return UINT64_MAX;
+    }
+
+    return add_saturating_u64(
+        (uint64_t)seconds * NANOSECONDS_PER_SECOND,
+        (uint64_t)nanoseconds
+    );
+}
+
+/*
+ * Moves deadline to the first tick strictly after now and counts the stale ticks before it.
+ * The tick that expired is executed by the caller and is not counted as missed.
+ */
+static void schedule_next_deadline(
+    tsn_backend_t *backend,
+    struct timespec *deadline,
+    const struct timespec *now
+)
+{
+    uint64_t period_ns = backend->cycle_period_ns;
+    uint64_t lateness_ns;
+
+    if (timespec_compare(now, deadline) <= 0) {
+        timespec_add_ns(deadline, period_ns);
+        return;
+    }
+
+    lateness_ns = timespec_difference_ns(now, deadline);
+    backend->missed_cycle_count = add_saturating_u64(
+        backend->missed_cycle_count,
+        lateness_ns / period_ns
+    );
+
+    *deadline = *now;
+    timespec_add_ns(deadline, period_ns - (lateness_ns % period_ns));
+}
+
 static void worker_fail(tsn_backend_t *backend, tsn_backend_error_t error)
 {
     backend->last_error = error;
@@ -105,6 +173,7 @@ static void *worker_main(void *argument)
 {
     tsn_backend_t *backend = argument;
     struct timespec deadline;
+    struct timespec now;
     int result;
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
@@ -128,8 +197,12 @@ static void *worker_main(void *argument)
 
         /* Spurious wake-ups reach the loop head with the same deadline. */
         if (result == ETIMEDOUT) {
+            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
+                break;
+            }
+            schedule_next_deadline(backend, &deadline, &now);
             run_cycle_locked(backend);
-            timespec_add_ns(&deadline, backend->cycle_period_ns);
         } else if (result != 0) {
             worker_fail(backend, TSN_BACKEND_ERROR_SYNC);
             break;
