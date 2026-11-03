@@ -72,7 +72,7 @@ write_to = "ingenialink/_version.py"
 include-package-data = true
 
 [tool.setuptools.packages.find]
-include = ["ingenialink", "ingenialink.*"]
+include = ["ingenialink"]
 
 [tool.setuptools.package-data]
 ingenialink = ["py.typed"]
