@@ -53,14 +53,13 @@ sequenceDiagram
     Caller->>Backend: start(initial_command)
     Backend->>Worker: create worker thread
     Worker->>Backend: execute first cycle
-    Worker->>Backend: wait until next deadline
+    Worker->>Worker: wait until next deadline
     Note over Backend,Worker: Waiting releases the mutex
 
     Caller->>Backend: write_command(command)
     Backend-->>Caller: command updated
 
-    Backend-->>Worker: deadline reached
-    Note over Backend,Worker: Worker reacquires the mutex
+    Worker->>Worker: deadline reached<br/>reacquire mutex
     Worker->>Backend: execute next cycle
 
     Caller->>Backend: stop()
@@ -98,7 +97,7 @@ sequenceDiagram
     Worker->>Worker: Cycle 4<br/>cycle_count = 4<br/>missed_cycle_count = 1
 ```
 
-The worker executes normally at `0 ms` and `1 ms`. It cannot run at the `2 ms` deadline and remains delayed when the `3 ms` deadline passes. When it resumes at `3.5 ms`, it executes one cycle and records the additional `3 ms` deadline as missed. Normal execution continues at `4 ms`. Overdue cycles are not replayed.
+The worker executes normally at `0 ms` and `1 ms`. The worker cannot run at the `2 ms` deadline. The additional `3 ms` deadline passes while it is still delayed and is counted as missed. When the worker resumes at `3.5 ms`, it executes one cycle. Normal execution continues at `4 ms`. Overdue cycles are not replayed.
 
 ## Command and feedback
 

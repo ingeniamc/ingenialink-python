@@ -1,7 +1,4 @@
-"""Tests for the native TSN backend lifecycle, buffers, and diagnostics.
-
-Command payload readback and feedback injection are deferred to the UDP/IPv6 transport tests.
-"""
+"""Tests for the observable native TSN backend lifecycle, buffers, and diagnostics."""
 
 from __future__ import annotations
 

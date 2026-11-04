@@ -230,8 +230,9 @@ static void worker_fail(tsn_backend_t *backend, tsn_backend_error_t error)
 }
 
 /**
- * Records one executed cycle. Caller must hold the mutex. Network I/O is added by
- * the future UDP/IPv6 transport work.
+ * Records one executed cycle.
+ *
+ * The caller must hold the mutex.
  */
 static void run_cycle_locked(tsn_backend_t *backend)
 {
