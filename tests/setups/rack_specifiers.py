@@ -1,8 +1,3 @@
-from summit_testing_framework.configuration.encoder_configurator import (
-    EncoderConfiguration,
-    EncoderProtocol,
-)
-from summit_testing_framework.configuration.feedback_configuration import FeedbackConfiguration
 from summit_testing_framework.configuration.feedback_constants import (
     FeedbackSelectorRegisters,
     FeedbackSensorType,
