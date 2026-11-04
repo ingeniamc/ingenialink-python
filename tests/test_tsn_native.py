@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from ingenialink.tsn.diagnostics import BackendDiagnostics
+
 if TYPE_CHECKING:
     from ingenialink.tsn._native import _Backend
 
@@ -100,6 +102,11 @@ def test_new_backend_is_stopped_with_initial_diagnostics(backend: _Backend) -> N
         "missed_cycle_count": 0,
         "last_error": ERROR_OK,
     }
+
+
+def test_diagnostics_matches_typed_contract(backend: _Backend) -> None:
+    """Keep the native diagnostics mapping synchronized with its TypedDict."""
+    assert set(backend.diagnostics) == set(BackendDiagnostics.__annotations__)
 
 
 @pytest.mark.parametrize(

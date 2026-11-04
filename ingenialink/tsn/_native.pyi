@@ -1,13 +1,4 @@
-from typing import TypedDict
-
-class BackendDiagnostics(TypedDict):
-    state: int
-    cycle_period_ns: int
-    cycle_count: int
-    command_update_count: int
-    feedback_update_count: int
-    missed_cycle_count: int
-    last_error: int
+from .diagnostics import BackendDiagnostics
 
 class _Backend:
     def __init__(
