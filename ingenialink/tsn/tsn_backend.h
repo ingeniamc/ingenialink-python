@@ -8,39 +8,96 @@
 extern "C" {
 #endif
 
+/**
+ * @brief Opaque native TSN backend handle.
+ *
+ * Instances are created with tsn_backend_create() and released with
+ * tsn_backend_destroy(). The internal representation is private to the
+ * implementation.
+ */
 typedef struct tsn_backend tsn_backend_t;
 
+/** @brief Result codes returned by native backend operations. */
 typedef enum {
+    /** Operation completed successfully. */
     TSN_BACKEND_OK = 0,
+
+    /** One or more arguments are NULL, zero, or otherwise invalid. */
     TSN_BACKEND_ERROR_INVALID_ARGUMENT,
+
+    /** The requested operation is not valid in the current backend state. */
     TSN_BACKEND_ERROR_INVALID_STATE,
+
+    /** Memory allocation failed. */
     TSN_BACKEND_ERROR_ALLOCATION,
+
+    /** A fixed-size command or feedback buffer has an unexpected size. */
     TSN_BACKEND_ERROR_BUFFER_SIZE,
+
+    /** A worker-thread creation, join, clock, or related operation failed. */
     TSN_BACKEND_ERROR_THREAD,
+
+    /** A mutex, condition-variable, or synchronization operation failed. */
     TSN_BACKEND_ERROR_SYNC
 } tsn_backend_error_t;
 
+/** @brief Public lifecycle state of a backend instance. */
 typedef enum {
+    /** No cyclic worker is active. */
     TSN_BACKEND_STATE_STOPPED = 0,
+
+    /** A cyclic worker exists and has not been joined. */
     TSN_BACKEND_STATE_RUNNING
 } tsn_backend_state_t;
 
+/** @brief Snapshot of backend state and lifetime diagnostic counters. */
 typedef struct {
+    /** Current public lifecycle state. */
     tsn_backend_state_t state;
+
+    /** Immutable cycle period configured at creation, in nanoseconds. */
     uint64_t cycle_period_ns;
+
+    /** Number of cycles actually executed by the worker. */
     uint64_t cycle_count;
+
+    /** Number of accepted initial commands and command updates. */
     uint64_t command_update_count;
+
+    /** Number of complete feedback payloads published by the transport. */
     uint64_t feedback_update_count;
-    /* Scheduled ticks skipped after a late wake-up; skipped ticks are not replayed. */
+
+    /**
+     * Number of scheduled ticks skipped after late wake-ups.
+     * Skipped ticks are not replayed.
+     */
     uint64_t missed_cycle_count;
-    /* Last async or internal error; synchronous API errors do not update it. */
+
+    /**
+     * Latest asynchronous or internal worker error.
+     * Synchronous API errors do not update this field.
+     */
     tsn_backend_error_t last_error;
 } tsn_backend_diagnostics_t;
 
-/*
- * Creates a stopped backend. Payload sizes are fixed capacities in bytes.
- * cycle_period_ns is the nonzero period in nanoseconds and stays fixed for the backend's lifetime.
- * On failure *backend is set to NULL. On success the caller releases it with tsn_backend_destroy().
+/**
+ * @brief Create a stopped native backend instance.
+ *
+ * Allocates backend-owned command and feedback buffers and initializes the
+ * mutex and monotonic-clock condition variable. No worker thread is created
+ * until tsn_backend_start() succeeds. The handle must not be shared with other
+ * threads until this function returns successfully.
+ *
+ * @param command_size Fixed command payload size in bytes. Must be nonzero.
+ * @param feedback_size Fixed feedback payload size in bytes. Must be nonzero.
+ * @param cycle_period_ns Immutable cycle period in nanoseconds. Must be nonzero.
+ * @param backend Receives the newly allocated handle.
+ *
+ * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
+ *
+ * @note On failure, @p backend is set to NULL.
+ * @note The caller owns the returned handle and must release it with
+ *       tsn_backend_destroy().
  */
 tsn_backend_error_t tsn_backend_create(
     size_t command_size,
@@ -49,20 +106,39 @@ tsn_backend_error_t tsn_backend_create(
     tsn_backend_t **backend
 );
 
-/* Stops a running worker, then releases the backend. NULL is a no-op. */
+/**
+ * @brief Stop the worker if necessary and release a backend instance.
+ *
+ * If a worker was created, it is stopped and joined before the memory is
+ * released. Resources are released only after a successful join.
+ *
+ * @param backend Backend handle, or NULL for a no-op.
+ *
+ * @warning No other thread may access @p backend concurrently with or after
+ *          this call starts.
+ * @note If the worker cannot be joined, resources are intentionally retained
+ *       because the worker may still access them.
+ */
 void tsn_backend_destroy(tsn_backend_t *backend);
 
-/*
- * Copies initial_command into a stopped backend and starts the cyclic worker.
- * command_size must equal the size given at creation.
+/**
+ * @brief Copy the initial command and start the single cyclic worker.
  *
- * Validation and invalid-state failures preserve the current backend state.
- * In particular, calling start on a RUNNING backend returns
- * TSN_BACKEND_ERROR_INVALID_STATE and leaves the existing worker running.
+ * Valid only from the STOPPED state. The command is copied under the mutex
+ * before the worker is created, so the worker cannot observe a partial command.
+ * A second start on a RUNNING backend returns TSN_BACKEND_ERROR_INVALID_STATE
+ * and leaves the active worker and command unchanged.
  *
- * If worker creation fails after the initial command has been copied, the
- * backend remains STOPPED and the command-buffer contents are unspecified
- * until the next successful start.
+ * @param backend Backend handle in the STOPPED state.
+ * @param initial_command Source payload. Must not be NULL. Copied before return.
+ * @param command_size Must equal the command size given to tsn_backend_create().
+ *
+ * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
+ *
+ * @note On success, exactly one worker is created and command_update_count is
+ *       incremented.
+ * @note If worker creation fails, the backend remains STOPPED and the command
+ *       buffer contents are unspecified until the next successful start.
  */
 tsn_backend_error_t tsn_backend_start(
     tsn_backend_t *backend,
@@ -70,12 +146,37 @@ tsn_backend_error_t tsn_backend_start(
     size_t command_size
 );
 
-/* Requests the worker to stop, joins it, and returns once it has exited. */
+/**
+ * @brief Request worker termination and wait until the worker has exited.
+ *
+ * Valid only while RUNNING. Requests the stop, wakes the worker's timed wait,
+ * and joins the worker thread.
+ *
+ * @param backend Backend handle in the RUNNING state.
+ * @return TSN_BACKEND_OK on success. TSN_BACKEND_ERROR_INVALID_STATE when no
+ *         worker can be stopped, including repeated or concurrent stops.
+ *         Synchronization or join failures return their explicit error codes.
+ *
+ * @note A successful call returns with the backend in the STOPPED state.
+ * @note If the join fails, the backend stays RUNNING and cannot be restarted.
+ * @note Synchronous errors do not update last_error.
+ */
 tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
 
-/*
- * Replaces the complete latest command. command_size must equal the size given at creation.
- * Valid only while RUNNING. The bytes are copied before the call returns.
+/**
+ * @brief Replace the complete latest command payload.
+ *
+ * Valid only while RUNNING. The bytes are copied before the call returns, so
+ * the caller keeps ownership of @p command.
+ *
+ * @param backend Backend handle in the RUNNING state.
+ * @param command Source payload. Must not be NULL.
+ * @param command_size Must equal the command size given to tsn_backend_create().
+ *
+ * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
+ *
+ * @note A successful call increments command_update_count. A failed call leaves
+ *       the command buffer and counter unchanged.
  */
 tsn_backend_error_t tsn_backend_write_command(
     tsn_backend_t *backend,
@@ -83,16 +184,27 @@ tsn_backend_error_t tsn_backend_write_command(
     size_t command_size
 );
 
-/*
- * Copies the latest unread feedback into feedback and marks it consumed.
- * feedback_capacity must be at least the configured feedback size.
- * On success, *available is set to 0U when no unread feedback exists,
- * or to 1U when feedback is returned.
- * With no unread feedback, *feedback_size is set to 0.
- * With unread feedback, *feedback_size is set to the configured feedback size.
- * On error, feedback remains unread and *available is not written.
- * An error after unread feedback is found still sets *feedback_size to the
- * required size.
+/**
+ * @brief Copy the latest unread feedback and mark it consumed.
+ *
+ * No transport currently produces feedback, so *available is always 0U until
+ * one is added. A successful call with unread feedback consumes it; errors never do.
+ *
+ * @param backend Backend handle.
+ * @param feedback Caller-owned destination buffer. May be NULL only when no
+ *                 unread feedback exists.
+ * @param feedback_capacity Capacity of @p feedback in bytes. Must be at least
+ *                          the configured feedback size when feedback is returned.
+ * @param feedback_size Receives 0 when no unread feedback exists, otherwise the
+ *                      configured feedback size. Also written when an error is
+ *                      returned after unread feedback is found.
+ * @param available Receives 0U when no unread feedback exists or 1U when feedback
+ *                  is copied. Not written on error.
+ *
+ * @return TSN_BACKEND_OK on success, TSN_BACKEND_ERROR_BUFFER_SIZE when
+ *         feedback_capacity is too small, TSN_BACKEND_ERROR_INVALID_ARGUMENT when
+ *         @p feedback is NULL but unread feedback exists, or another explicit
+ *         error code.
  */
 tsn_backend_error_t tsn_backend_read_feedback(
     tsn_backend_t *backend,
@@ -102,17 +214,40 @@ tsn_backend_error_t tsn_backend_read_feedback(
     uint8_t *available
 );
 
+/**
+ * @brief Copy the current public lifecycle state.
+ *
+ * @param backend Backend handle.
+ * @param state Receives the current state.
+ * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
+ *
+ * @note The returned value is captured under the backend mutex.
+ */
 tsn_backend_error_t tsn_backend_get_state(
     const tsn_backend_t *backend,
     tsn_backend_state_t *state
 );
 
+/**
+ * @brief Copy a consistent snapshot of backend diagnostics.
+ *
+ * @param backend Backend handle.
+ * @param diagnostics Receives the diagnostic snapshot.
+ * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
+ *
+ * @note All fields are copied while holding the backend mutex.
+ */
 tsn_backend_error_t tsn_backend_get_diagnostics(
     const tsn_backend_t *backend,
     tsn_backend_diagnostics_t *diagnostics
 );
 
-/* Returns a static string owned by the library. Do not free it. */
+/**
+ * @brief Return a static human-readable description of an error code.
+ *
+ * @param error Backend result code. Unknown values yield a generic description.
+ * @return Library-owned static string. The caller must not free it.
+ */
 const char *tsn_backend_error_string(tsn_backend_error_t error);
 
 #ifdef __cplusplus

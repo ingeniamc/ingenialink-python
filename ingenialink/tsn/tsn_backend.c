@@ -11,33 +11,76 @@
 
 #define NANOSECONDS_PER_SECOND 1000000000L
 
+/** @brief Private state owned by one native backend instance. */
 struct tsn_backend {
+    /** Worker identifier, valid while thread_created is true. */
     pthread_t thread;
+
+    /** Protects lifecycle flags, payload buffers, and diagnostic counters. */
     pthread_mutex_t mutex;
+
+    /**
+     * Lets the worker wait for an absolute deadline and lets stop() wake it
+     * before that deadline.
+     */
     pthread_cond_t condition;
 
+    /**
+     * True after pthread_create() succeeds and until pthread_join() succeeds.
+     * The worker may already have exited while this remains true.
+     */
     bool thread_created;
+
+    /**
+     * Requests worker termination. Set by stop_worker() or worker_fail();
+     * cleared when a worker is started or joined.
+     */
     bool stop_requested;
+
+    /** Prevents multiple callers from joining the same worker concurrently. */
     bool joining;
 
+    /** Public STOPPED or RUNNING state, protected by mutex. */
     tsn_backend_state_t state;
-    /* Immutable after backend creation. */
+
+    /** Immutable cycle period in nanoseconds, set at creation. */
     uint64_t cycle_period_ns;
 
+    /** Latest complete command payload owned by the backend, protected by mutex. */
     uint8_t *command_buffer;
+
+    /** Fixed command payload size in bytes. */
     size_t command_size;
 
+    /** Latest feedback payload owned by the backend, protected by mutex. */
     uint8_t *feedback_buffer;
+
+    /** Fixed feedback payload size in bytes. */
     size_t feedback_size;
+
+    /** True when feedback_buffer contains an unread payload. */
     bool feedback_available;
 
+    /** Number of cycles executed by the worker. */
     uint64_t cycle_count;
+
+    /** Number of accepted initial commands and command updates. */
     uint64_t command_update_count;
+
+    /** Number of complete feedback payloads published by the transport. */
     uint64_t feedback_update_count;
+
+    /** Number of scheduled cycle ticks skipped after late wake-ups. */
     uint64_t missed_cycle_count;
+
+    /** Latest asynchronous or internal worker error. */
     tsn_backend_error_t last_error;
 };
 
+/**
+ * Frees the buffers and the instance. Does not destroy pthread objects, so it is
+ * also used before synchronization is initialized.
+ */
 static void free_instance(tsn_backend_t *backend)
 {
     free(backend->feedback_buffer);
@@ -45,6 +88,10 @@ static void free_instance(tsn_backend_t *backend)
     free(backend);
 }
 
+/**
+ * Initializes the mutex and a CLOCK_MONOTONIC condition variable. On failure, any
+ * mutex already initialized is destroyed. Heap memory remains caller-owned.
+ */
 static tsn_backend_error_t init_synchronization(tsn_backend_t *backend)
 {
     pthread_condattr_t attributes;
@@ -73,15 +120,22 @@ static tsn_backend_error_t init_synchronization(tsn_backend_t *backend)
     return TSN_BACKEND_OK;
 }
 
+/**
+ * Returns the mutex for use by const getters.
+ *
+ * Locking changes synchronization state, not the logical backend value exposed
+ * through the const handle.
+ */
 static pthread_mutex_t *backend_mutex(const tsn_backend_t *backend)
 {
-    /* Locking the mutex does not change the logical state of a const backend. */
     return (pthread_mutex_t *)&backend->mutex;
 }
 
+/**
+ * Adds nanoseconds to a normalized timespec and normalizes tv_nsec.
+ */
 static void timespec_add_ns(struct timespec *time_point, uint64_t nanoseconds)
 {
-    /* A uint64_t nanosecond count spans about 1.8e10 seconds, so tv_sec cannot overflow. */
     time_point->tv_sec += (time_t)(nanoseconds / NANOSECONDS_PER_SECOND);
     time_point->tv_nsec += (long)(nanoseconds % NANOSECONDS_PER_SECOND);
     if (time_point->tv_nsec >= NANOSECONDS_PER_SECOND) {
@@ -90,6 +144,7 @@ static void timespec_add_ns(struct timespec *time_point, uint64_t nanoseconds)
     }
 }
 
+/** Returns value + addend, clamped to UINT64_MAX on overflow. */
 static uint64_t add_saturating_u64(uint64_t value, uint64_t addend)
 {
     if (addend > UINT64_MAX - value) {
@@ -98,6 +153,10 @@ static uint64_t add_saturating_u64(uint64_t value, uint64_t addend)
     return value + addend;
 }
 
+/**
+ * Returns a negative value, zero, or a positive value when left is before, equal
+ * to, or after right. The implementation returns -1, 0, or 1.
+ */
 static int timespec_compare(const struct timespec *left, const struct timespec *right)
 {
     if (left->tv_sec != right->tv_sec) {
@@ -109,9 +168,13 @@ static int timespec_compare(const struct timespec *left, const struct timespec *
     return 0;
 }
 
+/**
+ * Returns later - earlier in nanoseconds. Requires later >= earlier. Borrows from
+ * the seconds field when needed, and saturates to UINT64_MAX when the result does
+ * not fit in uint64_t.
+ */
 static uint64_t timespec_difference_ns(const struct timespec *later, const struct timespec *earlier)
 {
-    /* Requires later >= earlier. Results beyond UINT64_MAX saturate. */
     time_t seconds = later->tv_sec - earlier->tv_sec;
     long nanoseconds = later->tv_nsec - earlier->tv_nsec;
 
@@ -130,9 +193,10 @@ static uint64_t timespec_difference_ns(const struct timespec *later, const struc
     );
 }
 
-/*
- * Moves deadline to the first tick strictly after now and counts the stale ticks before it.
- * The tick that expired is executed by the caller and is not counted as missed.
+/**
+ * Advances deadline to the first tick on its period grid strictly after now. The
+ * expired tick is executed by the caller. Further stale ticks are counted as
+ * missed and never replayed in a burst.
  */
 static void schedule_next_deadline(
     tsn_backend_t *backend,
@@ -158,17 +222,28 @@ static void schedule_next_deadline(
     timespec_add_ns(deadline, period_ns - (lateness_ns % period_ns));
 }
 
+/** Records an asynchronous error and requests worker termination. Caller must hold the mutex. */
 static void worker_fail(tsn_backend_t *backend, tsn_backend_error_t error)
 {
     backend->last_error = error;
     backend->stop_requested = true;
 }
 
+/**
+ * Records one executed cycle. Caller must hold the mutex. Network I/O is added by
+ * the future UDP/IPv6 transport work.
+ */
 static void run_cycle_locked(tsn_backend_t *backend)
 {
     backend->cycle_count += 1;
 }
 
+/**
+ * Worker entry point. Holds the mutex except while waiting. Runs the first cycle
+ * immediately, then runs later cycles on absolute CLOCK_MONOTONIC deadlines. Late
+ * wake-ups skip stale ticks, which are counted but not replayed. Exits after a
+ * stop request or an internal failure.
+ */
 static void *worker_main(void *argument)
 {
     tsn_backend_t *backend = argument;
@@ -190,6 +265,7 @@ static void *worker_main(void *argument)
     timespec_add_ns(&deadline, backend->cycle_period_ns);
 
     while (!backend->stop_requested) {
+        /* Atomically releases the mutex while sleeping and reacquires it before returning. */
         result = pthread_cond_timedwait(&backend->condition, &backend->mutex, &deadline);
         if (backend->stop_requested) {
             break;
@@ -213,6 +289,11 @@ static void *worker_main(void *argument)
     return NULL;
 }
 
+/**
+ * Performs the RUNNING-to-STOPPED transition. Sets joining to block concurrent
+ * joins, wakes the timed wait, and joins without holding the mutex. On join
+ * failure the backend stays RUNNING, because the worker may still be alive.
+ */
 static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
 {
     pthread_t thread;
@@ -235,6 +316,7 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
     pthread_mutex_unlock(&backend->mutex);
 
     /* Join even if the broadcast failed, because the worker exits at its next wake-up. */
+    /* Joined without the mutex because the worker must acquire it to observe stop_requested. */
     join_result = pthread_join(thread, NULL);
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
@@ -357,10 +439,10 @@ tsn_backend_error_t tsn_backend_start(
         return TSN_BACKEND_ERROR_INVALID_STATE;
     }
 
+    /* Copied under the mutex before pthread_create, so the worker never sees a partial command. */
     memcpy(backend->command_buffer, initial_command, command_size);
     backend->stop_requested = false;
 
-    /* The worker waits on the mutex, so it sees the complete command when it starts. */
     if (pthread_create(&backend->thread, NULL, worker_main, backend) != 0) {
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_ERROR_THREAD;
