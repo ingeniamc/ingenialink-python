@@ -23,7 +23,8 @@ def LIN_DOCKER_TMP_PATH = "/tmp/ingenialink_python"
 def ARM64_NODE = 'arm64-worker'
 def ARM64_MANYLINUX_IMAGE = 'quay.io/pypa/manylinux_2_28_aarch64'
 def ARM64_DOCKER_TMP_PATH = '/tmp/ingenialink_python_arm64'
-def ARM64_PYTHON_EXECUTABLE = '/opt/python/cp311-cp311/bin/python'
+def ARM64_PYTHON_BIN = '/opt/python/cp311-cp311/bin'
+def ARM64_PYTHON_EXECUTABLE = "${ARM64_PYTHON_BIN}/python"
 
 def DEFAULT_PYTHON_VERSION = "3.11"
 def ALL_PYTHON_VERSIONS = ["3.11", "3.12", "3.13", "3.14"] as Set
@@ -484,7 +485,6 @@ pipeline {
                             }
                             environment {
                                 VENV_WORKING_FOLDER = "${ARM64_DOCKER_TMP_PATH}"
-                                PATH = "/opt/python/cp311-cp311/bin:${env.PATH}"
                             }
                             stages {
                                 stage('Move workspace') {
@@ -497,6 +497,7 @@ pipeline {
                                 stage('Install Poetry') {
                                     steps {
                                         sh "${ARM64_PYTHON_EXECUTABLE} -m pip install poetry==2.5.1"
+                                        sh "test -x ${ARM64_PYTHON_BIN}/poetry && ln -sf ${ARM64_PYTHON_BIN}/poetry /usr/local/bin/poetry"
                                     }
                                 }
                                 stage('Create virtual environments') {
