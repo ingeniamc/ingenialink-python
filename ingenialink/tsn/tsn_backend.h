@@ -50,12 +50,13 @@ typedef enum {
  * - pthread_create() succeeds -> RUNNING
  * - pthread_create() fails -> STOPPED
  * - stop accepted, or worker internal failure -> STOPPING
- * - worker termination and cleanup bookkeeping complete -> STOPPED
- * - pthread_join() fails -> STOPPING
- * - pthread_join() succeeds but cleanup bookkeeping fails
- *   -> STOPPING, irrecoverable
+ * - worker termination and join bookkeeping complete -> STOPPED
+ * - pthread_join() fails -> STOPPING, worker still registered, stop() may retry
+ * - pthread_join() succeeds, then post-join bookkeeping fails -> STOPPING, thread
+ *   ownership cleared; destroy() releases the backend without joining again
  *
- * STOPPING is observable while cleanup is incomplete. STARTING is set only
+ * STOPPING is observable until the worker is joined, and after a post-join
+ * bookkeeping failure. STARTING is set only
  * while start() creates the worker under the mutex, so other threads do not
  * observe it. Command writes and new starts are rejected in both.
  */
@@ -118,7 +119,10 @@ typedef struct {
  *
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
  *
- * @note On failure, @p backend is set to NULL.
+ * @note On failure, @p backend is set to NULL, except when a synchronization
+ *       object could not be released. In that case, @p backend receives a
+ *       retained handle that may only be passed to tsn_backend_destroy(). It must
+ *       not be started or queried.
  * @note The caller owns the returned handle and must release it with
  *       tsn_backend_destroy().
  */
@@ -132,20 +136,29 @@ tsn_backend_error_t tsn_backend_create(
 /**
  * @brief Stop the worker if necessary and release a backend instance.
  *
- * If a worker was created, it is stopped and joined before the memory is
- * released. Resources are released only after a successful join.
+ * If a worker is still registered, it is stopped and joined first. Once the
+ * worker is joined, the remaining synchronization objects are destroyed and the
+ * memory is freed, even if the stop reported a secondary error.
  *
  * @param backend Backend handle, or NULL for a no-op.
  *
- * @return TSN_BACKEND_OK when the handle was released. Otherwise the cleanup
- *         error, and the handle is retained. Retry is not possible after an
- *         unrecoverable post-join mutex failure.
+ * @return TSN_BACKEND_OK only when the backend and all owned resources were
+ *         released, and the handle must not be used again. On error, ownership
+ *         stays with the caller and the retained handle may only be passed to
+ *         tsn_backend_destroy() again.
  *
- * @warning No other thread may access @p backend concurrently with or after
- *          this call starts.
- * @note If the worker cannot be joined, or a synchronization object cannot be
- *       destroyed, resources are intentionally retained because the worker or
- *       the objects may still be in use.
+ * @warning The caller must ensure that no other backend operation runs
+ *          concurrently with stop or destroy.
+ * @note A failed join keeps the worker registered, so a C owner may call this
+ *       again to join it. Resources are retained while the worker may still run.
+ * @note After a successful join, a later destroy releases the backend without
+ *       joining the worker again, even if an earlier stop reported an error.
+ * @note The handle is also retained when a synchronization object cannot be
+ *       destroyed, because that object is stored inside the handle. A retained
+ *       handle must not be used for start, stop, diagnostics, command writes, or
+ *       feedback reads.
+ * @note Worker runtime errors are not returned here. Read them with
+ *       tsn_backend_get_diagnostics() before destroying the backend.
  */
 tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
 
@@ -185,6 +198,9 @@ tsn_backend_error_t tsn_backend_start(
  * Only one caller may join a worker at a time.
  *
  * @param backend Backend handle.
+ *
+ * @warning The caller must ensure that no other backend operation runs
+ *          concurrently with stop or destroy.
  * @return TSN_BACKEND_OK on success. TSN_BACKEND_ERROR_INVALID_STATE when no
  *         worker can be stopped, including repeated or concurrent stops.
  *         Synchronization or join failures return their explicit error codes.
@@ -192,8 +208,9 @@ tsn_backend_error_t tsn_backend_start(
  * @note A successful call returns with the backend in the STOPPED state.
  * @note If the join fails, the backend stays STOPPING with the worker still
  *       registered, and stop() may be called again.
- * @note If the join succeeds but the mutex cannot be reacquired, the backend
- *       stays STOPPING and later stop() and destroy() calls fail.
+ * @note A successful join permanently clears thread ownership. If post-join
+ *       bookkeeping then fails, the mutex error is returned, the backend may stay
+ *       STOPPING, and a later tsn_backend_destroy() releases it without joining.
  * @note A worker failure recorded before the join is reported through last_error.
  * @note Synchronous errors do not update last_error.
  */

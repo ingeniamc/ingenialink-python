@@ -95,37 +95,60 @@ static void free_instance(tsn_backend_t *backend)
 }
 
 /**
- * Initializes the mutex and a CLOCK_MONOTONIC condition variable. On failure, any
- * mutex already initialized is destroyed. Heap memory remains caller-owned.
+ * Destroys each synchronization object that is still live. A live flag is cleared
+ * only after its object is destroyed, so a retry skips objects already released.
+ */
+static tsn_backend_error_t release_synchronization(tsn_backend_t *backend)
+{
+    if (backend->condition_live) {
+        if (pthread_cond_destroy(&backend->condition) != 0) {
+            return TSN_BACKEND_ERROR_SYNC;
+        }
+        backend->condition_live = false;
+    }
+
+    if (backend->mutex_live) {
+        if (pthread_mutex_destroy(&backend->mutex) != 0) {
+            return TSN_BACKEND_ERROR_SYNC;
+        }
+        backend->mutex_live = false;
+    }
+
+    return TSN_BACKEND_OK;
+}
+
+/**
+ * Initializes the mutex and a CLOCK_MONOTONIC condition variable. Failure leaves
+ * the live flags set for every object created, so the caller releases exactly those.
  */
 static tsn_backend_error_t init_synchronization(tsn_backend_t *backend)
 {
     pthread_condattr_t attributes;
     int result;
+    int attributes_result;
 
     if (pthread_mutex_init(&backend->mutex, NULL) != 0) {
         return TSN_BACKEND_ERROR_SYNC;
     }
+    backend->mutex_live = true;
 
-    if (pthread_condattr_init(&attributes) != 0) {
-        pthread_mutex_destroy(&backend->mutex);
+    result = pthread_condattr_init(&attributes);
+    if (result != 0) {
         return TSN_BACKEND_ERROR_SYNC;
     }
 
     result = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
     if (result == 0) {
         result = pthread_cond_init(&backend->condition, &attributes);
-    }
-    pthread_condattr_destroy(&attributes);
-
-    if (result != 0) {
-        pthread_mutex_destroy(&backend->mutex);
-        return TSN_BACKEND_ERROR_SYNC;
+        backend->condition_live = (result == 0);
     }
 
-    backend->mutex_live = true;
-    backend->condition_live = true;
-    return TSN_BACKEND_OK;
+    attributes_result = pthread_condattr_destroy(&attributes);
+    if (result == 0) {
+        result = attributes_result;
+    }
+
+    return result == 0 ? TSN_BACKEND_OK : TSN_BACKEND_ERROR_SYNC;
 }
 
 /**
@@ -234,14 +257,31 @@ static void *worker_main(void *argument)
 }
 
 /**
- * Joins the worker and moves RUNNING or STOPPING to STOPPED. A failed join keeps
- * STOPPING for retry; a post-join bookkeeping failure leaves an irrecoverable STOPPING.
+ * Records a joined worker's result and returns the backend to STOPPED. The caller
+ * must hold the mutex.
+ */
+static void record_worker_result(tsn_backend_t *backend, void *worker_result)
+{
+    tsn_backend_error_t worker_error = (tsn_backend_error_t)(uintptr_t)worker_result;
+
+    if (worker_error != TSN_BACKEND_OK && backend->last_error == TSN_BACKEND_OK) {
+        backend->last_error = worker_error;
+    }
+
+    backend->stop_requested = false;
+    backend->state = TSN_BACKEND_STATE_STOPPED;
+}
+
+/**
+ * Requests worker termination and joins the worker. A successful join permanently
+ * clears thread ownership, so the worker is never joined again, even if the
+ * post-join bookkeeping below reports an error. A failed join keeps ownership for
+ * a retry. Lifecycle operations must not run concurrently with each other.
  */
 static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
 {
     pthread_t thread;
     void *worker_result = NULL;
-    tsn_backend_error_t worker_error;
     int broadcast_result;
     int join_result;
 
@@ -264,29 +304,23 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
 
     /* Joined without the mutex because the worker must acquire it to observe stop_requested. */
     join_result = pthread_join(thread, &worker_result);
-
-    /* Unrecoverable: the join result cannot be recorded, so joining stays set. */
-    if (pthread_mutex_lock(&backend->mutex) != 0) {
-        return TSN_BACKEND_ERROR_SYNC;
-    }
-
-    backend->joining = false;
     if (join_result != 0) {
-        /* The worker may still be alive, so the backend stays STOPPING with the worker registered. */
-        pthread_mutex_unlock(&backend->mutex);
+        /* The worker may still be alive, so ownership stays set. Only lifecycle operations read joining. */
+        backend->joining = false;
         return TSN_BACKEND_ERROR_THREAD;
     }
 
-    worker_error = (tsn_backend_error_t)(uintptr_t)worker_result;
-    if (worker_error != TSN_BACKEND_OK && backend->last_error == TSN_BACKEND_OK) {
-        backend->last_error = worker_error;
+    /* The worker has exited; no later operation may join this thread again. */
+    backend->thread_created = false;
+    backend->joining = false;
+
+    if (pthread_mutex_lock(&backend->mutex) != 0) {
+        /* Ownership is already cleared, so destroy() releases without joining. */
+        return TSN_BACKEND_ERROR_SYNC;
     }
 
-    backend->thread_created = false;
-    backend->stop_requested = false;
-    backend->state = TSN_BACKEND_STATE_STOPPED;
+    record_worker_result(backend, worker_result);
     pthread_mutex_unlock(&backend->mutex);
-
     return broadcast_result != 0 ? TSN_BACKEND_ERROR_SYNC : TSN_BACKEND_OK;
 }
 
@@ -298,6 +332,8 @@ tsn_backend_error_t tsn_backend_create(
 )
 {
     tsn_backend_t *instance;
+    tsn_backend_error_t error;
+    tsn_backend_error_t cleanup_error;
 
     if (backend == NULL) {
         return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
@@ -326,11 +362,6 @@ tsn_backend_error_t tsn_backend_create(
         return TSN_BACKEND_ERROR_ALLOCATION;
     }
 
-    if (init_synchronization(instance) != TSN_BACKEND_OK) {
-        free_instance(instance);
-        return TSN_BACKEND_ERROR_SYNC;
-    }
-
     instance->thread_created = false;
     instance->stop_requested = false;
     instance->joining = false;
@@ -341,12 +372,26 @@ tsn_backend_error_t tsn_backend_create(
     instance->feedback_available = false;
     instance->last_error = TSN_BACKEND_OK;
 
+    error = init_synchronization(instance);
+    if (error != TSN_BACKEND_OK) {
+        cleanup_error = release_synchronization(instance);
+        if (cleanup_error != TSN_BACKEND_OK) {
+            /* A live synchronization object remains, so the handle is returned for the caller. */
+            *backend = instance;
+            return cleanup_error;
+        }
+
+        free_instance(instance);
+        return error;
+    }
+
     *backend = instance;
     return TSN_BACKEND_OK;
 }
 
 tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend)
 {
+    tsn_backend_error_t stop_error = TSN_BACKEND_OK;
     tsn_backend_error_t error;
 
     if (backend == NULL) {
@@ -354,26 +399,17 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend)
     }
 
     if (backend->thread_created) {
-        error = stop_worker(backend);
-        if (error != TSN_BACKEND_OK) {
-            /* The worker or its synchronization objects may still be in use, so nothing is released. */
-            return error;
+        stop_error = stop_worker(backend);
+        if (backend->thread_created) {
+            /* The worker may still use the backend, so it must not be freed. */
+            return stop_error;
         }
     }
 
-    /* The live flags let a retry skip synchronization objects that were already destroyed. */
-    if (backend->condition_live) {
-        if (pthread_cond_destroy(&backend->condition) != 0) {
-            return TSN_BACKEND_ERROR_SYNC;
-        }
-        backend->condition_live = false;
-    }
-
-    if (backend->mutex_live) {
-        if (pthread_mutex_destroy(&backend->mutex) != 0) {
-            return TSN_BACKEND_ERROR_SYNC;
-        }
-        backend->mutex_live = false;
+    /* A joined worker no longer uses the backend, so a bookkeeping error does not block release. */
+    error = release_synchronization(backend);
+    if (error != TSN_BACKEND_OK) {
+        return error;
     }
 
     free_instance(backend);

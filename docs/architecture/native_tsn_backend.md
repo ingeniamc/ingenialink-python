@@ -27,7 +27,7 @@ create -> start -> stop -> destroy
 - `create()` allocates the command and feedback buffers and initializes the mutex and condition variable. No worker exists yet.
 - `start()` stores the initial command and creates the worker while holding the mutex, so the worker is recorded with its creation. Calling `start()` while the backend is already running returns an error and leaves the running instance unchanged.
 - `stop()` requests termination, wakes the worker, and joins it. On success the backend returns to `STOPPED`.
-- `destroy()` completes any pending stop, destroys the synchronization objects, and frees the memory.
+- `destroy()` completes any pending stop, destroys the synchronization objects, and frees the memory. It succeeds only when the handle is fully released. On failure, ownership remains with the caller and the retained handle may only be passed to `destroy()` again.
 - Python callers use `running(initial_command)`. See the Python execution context section below.
 
 ### Lifecycle states
@@ -46,17 +46,20 @@ The backend uses four lifecycle states:
 | `STARTING` | Worker creation fails | `STOPPED` |
 | `RUNNING` | `stop()` requested | `STOPPING` |
 | `RUNNING` | Worker failure | `STOPPING` |
-| `STOPPING` | Worker termination and cleanup bookkeeping complete | `STOPPED` |
-| `STOPPING` | `pthread_join()` fails | `STOPPING` |
-| `STOPPING` | Worker joined but cleanup bookkeeping fails | `STOPPING` (irrecoverable) |
+| `STOPPING` | Worker termination and join bookkeeping complete | `STOPPED` |
+| `STOPPING` | `pthread_join()` fails | `STOPPING` (retryable) |
+| `STOPPING` | `pthread_join()` succeeds, post-join bookkeeping fails | `STOPPING` (thread ownership cleared; `destroy()` releases without joining) |
 
 ### Cleanup and failure handling
 
 - Asynchronous worker failures move the backend to `STOPPING` when the worker can safely update shared state. The joining caller also collects the worker result and preserves an error that could not be recorded directly. An example is a deadline calculation that cannot be represented. Worker failures are reported through `last_error`. Call `stop()` or `destroy()` to join the worker.
 - If `pthread_join()` fails, the backend stays in `STOPPING` with the worker still recorded. The call can be retried.
-- If `pthread_join()` succeeds but the mutex cannot be reacquired to record the join, the failure is unrecoverable. The backend stays in `STOPPING` with the join marked in progress. Later `stop()` and `destroy()` calls return an error, and `destroy()` keeps the handle allocated.
-- `destroy()` releases the synchronization objects only after a successful join. Live flags record which synchronization objects were already destroyed, so a retry skips them. A partial destruction failure keeps the handle so the caller can retry.
-- From Python, leaving `running()` reports cleanup errors and keeps the native handle when destruction fails. A later `running()` is rejected while that handle exists.
+- A successful `pthread_join()` permanently transfers ownership back to the caller. Even if post-join bookkeeping reports a synchronization error, a later `destroy()` must not join the same thread again and must remain able to release the backend.
+- A failed post-join stop does not block release. Once the worker is joined, `destroy()` continues and releases the backend, then returns success only if release completes.
+- `destroy()` releases the synchronization objects only after the worker is joined. Live flags record which synchronization objects were already destroyed, so a retry skips them. A partial destruction failure keeps ownership with the caller, and the retained handle may only be passed to `destroy()` again.
+- If the mutex cannot be locked before the join, `destroy()` returns the error. Ownership remains with the caller because the worker may still be running, and the retained handle may only be passed to `destroy()` again.
+- Worker runtime errors are not raised when the context exits. Read them from `diagnostics` before leaving `running()`.
+- If creation fails and the partly created handle cannot be released, ownership remains with the caller, the retained handle may only be passed to `destroy()`, and later `running()` calls on that backend are rejected.
 - Python deallocation performs no native call. It never acquires the mutex or joins the worker.
 
 ### Python execution context
@@ -65,10 +68,12 @@ The private Cython `_Backend` stores backend configuration but does not allocate
 
 Leaving the context calls `tsn_backend_destroy()`, which requests worker termination, performs the join, and releases native resources. This cleanup is explicit and may block. Python deallocation performs no native call.
 
-- `running()` is the only supported execution entry point. Direct start, stop, and close methods are not exposed.
+- `running(initial_command)` is the only lifecycle entry point. `_Backend` exposes no start, stop, or close methods.
+- If entry fails, the partly created handle is destroyed before the error propagates.
+- An exception raised in the context body is propagated after cleanup.
 - The same configuration can run in multiple sequential contexts. Each context uses a fresh native handle, so counters start from zero.
 - Nested contexts on the same backend are rejected.
-- A failed native destroy keeps the handle, so later contexts on that backend are rejected.
+- A failed native destroy on context exit keeps ownership with the caller, so later contexts on that backend are rejected. Python deallocation does not retry the release.
 - The PDO manager remains independent. A later TSN-specific coordinator can own the context around its process-data loop.
 
 ### Thread interaction

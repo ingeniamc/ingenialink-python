@@ -108,30 +108,33 @@ cdef class _Backend:
     cdef void _open(self, bytes initial_command) except *:
         cdef const char *data = initial_command
         cdef tsn_backend_error_t error
-        cdef object start_error
 
         if self._handle != NULL:
             raise RuntimeError("backend already has an active native handle")
 
-        _raise_on_error(
-            tsn_backend_create(self._command_size, self._feedback_size, self._cycle_period_ns, &self._handle)
-        )
+        error = tsn_backend_create(self._command_size, self._feedback_size, self._cycle_period_ns, &self._handle)
+        if error != TSN_BACKEND_OK:
+            self._discard_failed_entry(_error_for(error))
 
         error = tsn_backend_start(self._handle, <const uint8_t *>data, len(initial_command))
-        if error == TSN_BACKEND_OK:
-            return
+        if error != TSN_BACKEND_OK:
+            self._discard_failed_entry(_error_for(error))
 
-        start_error = _error_for(error)
+    cdef void _discard_failed_entry(self, object entry_error) except *:
+        cdef tsn_backend_error_t error
+
+        if self._handle == NULL:
+            raise entry_error
+
         error = tsn_backend_destroy(self._handle)
         if error != TSN_BACKEND_OK:
-            raise _error_for(error) from start_error
+            # The handle is retained because the worker or a synchronization object may still be live.
+            raise _error_for(error) from entry_error
+
         self._handle = NULL
-        raise start_error
+        raise entry_error
 
     cdef void _close(self) except *:
-        if self._handle == NULL:
-            return
-
         _raise_on_error(tsn_backend_destroy(self._handle))
         self._handle = NULL
 
