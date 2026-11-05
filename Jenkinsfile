@@ -16,7 +16,6 @@ def CAN_NODE_LOCK = "test_execution_lock_can"
 
 def LIN_DOCKER_IMAGE = "ingeniacontainers.azurecr.io/docker-python:1.8"
 def WIN_DOCKER_IMAGE = "ingeniacontainers.azurecr.io/win-python-builder:1.9"
-def PUBLISHER_DOCKER_IMAGE = 'ingeniacontainers.azurecr.io/publisher:1.8'
 
 def WIN_DOCKER_TMP_PATH = "C:\\Users\\ContainerAdministrator\\ingenialink_python"
 def LIN_DOCKER_TMP_PATH = "/tmp/ingenialink_python"
@@ -577,7 +576,8 @@ pipeline {
                             agent {
                                 docker {
                                     label 'lin-worker'
-                                    image PUBLISHER_DOCKER_IMAGE
+                                    image LIN_DOCKER_IMAGE
+                                    args '-u root:root'
                                 }
                             }
                             steps {
