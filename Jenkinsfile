@@ -484,7 +484,7 @@ pipeline {
                             }
                             environment {
                                 VENV_WORKING_FOLDER = "${ARM64_DOCKER_TMP_PATH}"
-                                PATH+ARM64_PYTHON = '/opt/python/cp311-cp311/bin'
+                                PATH = "/opt/python/cp311-cp311/bin:${env.PATH}"
                             }
                             stages {
                                 stage('Move workspace') {
