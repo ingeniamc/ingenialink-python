@@ -1,4 +1,4 @@
-@Library('cicd-lib@bc76f39') _
+@Library('cicd-lib@d1aacf6a263da0e5d6dfcd84a14e7855ba40e101') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -498,7 +498,8 @@ pipeline {
                                                 venvManager.createPoetryEnvironments(
                                                     pythonVersions: venvManager.defaultVenvNamesToVersion(
                                                         ARM64_TESTS.baseTestSession.runInVirtualEnvs
-                                                    )
+                                                    ),
+                                                    pythonExecutable: '/opt/python/cp311-cp311/bin/python'
                                                 )
                                             }
                                         }
