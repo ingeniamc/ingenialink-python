@@ -16,6 +16,8 @@ _deps
 _install
 _build
 *.c
+!ingenialink/tsn/tsn_backend.c
+!ingenialink/tsn/tsn_timespec.c
 *.o
 *.pyd
 *.so
