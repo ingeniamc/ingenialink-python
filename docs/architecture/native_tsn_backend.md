@@ -1,6 +1,6 @@
 # Native TSN backend
 
-## Overview
+### Overview
 
 The native TSN backend manages a cyclic worker and stores fixed-size command and feedback payloads.
 
@@ -16,22 +16,50 @@ Cython _Backend
 Native TSN backend
 ```
 
-## Lifecycle
+### Lifecycle
 
-The backend follows this lifecycle:
+The supported operation sequence is:
 
 ```text
 create -> start -> stop -> destroy
 ```
 
-- `create()` initializes the backend in the `STOPPED` state.
-- `start()` starts the worker thread and changes the state to `RUNNING`.
-- `stop()` requests the worker to stop, waits for it to finish, and returns the backend to `STOPPED`.
-- `destroy()` stops the worker when necessary and releases the backend resources.
+- `create()` allocates the command and feedback buffers and initializes the mutex and condition variable. No worker exists yet.
+- `start()` stores the initial command and creates the worker while holding the mutex, so the worker is recorded with its creation. Calling `start()` while the backend is already running returns an error and leaves the running instance unchanged.
+- `stop()` requests termination, wakes the worker, and joins it. On success the backend returns to `STOPPED`.
+- `destroy()` completes any pending stop, destroys the synchronization objects, and frees the memory.
+- `close()` and `with` are the supported Python cleanup paths.
 
-Calling `start()` while the backend is already running returns an error and leaves the running instance unchanged.
+### Lifecycle states
 
-## Thread interaction
+The backend uses four lifecycle states:
+
+- `STOPPED`: No worker is active. `start()` is accepted.
+- `STARTING`: Internal startup transition while `start()` creates the worker. The mutex is held during this transition, so other callers do not observe it.
+- `RUNNING`: The worker has been created and command updates are accepted.
+- `STOPPING`: A stop was requested or the worker failed. New starts and command updates are rejected. If the worker is still recorded, `stop()` or `destroy()` completes the join.
+
+| Current state | Operation or event | Next state |
+|---|---|---|
+| `STOPPED` | `start()` accepted | `STARTING` |
+| `STARTING` | Worker creation succeeds | `RUNNING` |
+| `STARTING` | Worker creation fails | `STOPPED` |
+| `RUNNING` | `stop()` requested | `STOPPING` |
+| `RUNNING` | Worker failure | `STOPPING` |
+| `STOPPING` | Worker termination and cleanup bookkeeping complete | `STOPPED` |
+| `STOPPING` | `pthread_join()` fails | `STOPPING` |
+| `STOPPING` | Worker joined but cleanup bookkeeping fails | `STOPPING` (irrecoverable) |
+
+### Cleanup and failure handling
+
+- Asynchronous worker failures move the backend to `STOPPING` when the worker can safely update shared state. The joining caller also collects the worker result and preserves an error that could not be recorded directly. An example is a deadline calculation that cannot be represented. Worker failures are reported through `last_error`. Call `stop()` or `destroy()` to join the worker.
+- If `pthread_join()` fails, the backend stays in `STOPPING` with the worker still recorded. The call can be retried.
+- If `pthread_join()` succeeds but the mutex cannot be reacquired to record the join, the failure is unrecoverable. The backend stays in `STOPPING` with the join marked in progress. Later `stop()` and `destroy()` calls return an error, and `destroy()` keeps the handle allocated.
+- `destroy()` releases the synchronization objects only after a successful join. Live flags record which synchronization objects were already destroyed, so a retry skips them. A partial destruction failure keeps the handle so the caller can retry.
+- From Python, `close()` reports cleanup errors and keeps the handle when destruction fails. `close()` is idempotent: a second call after a successful close does nothing. Retry is possible after a failed join or a partial synchronization-object failure, but not after the unrecoverable post-join failure.
+- `__dealloc__()` is a non-raising last resort. It may block while joining a running worker, and a failed destroy keeps the native handle allocated.
+
+### Thread interaction
 
 Two threads interact with the backend while it is running:
 
@@ -68,7 +96,7 @@ sequenceDiagram
     Backend-->>Caller: stopped after worker finishes
 ```
 
-## Cyclic timing
+### Cyclic timing
 
 The cycle period is configured in `create()` and remains fixed for the lifetime of the backend.
 
@@ -99,19 +127,19 @@ sequenceDiagram
 
 The worker executes normally at `0 ms` and `1 ms`. The worker cannot run at the `2 ms` deadline. The additional `3 ms` deadline passes while it is still delayed and is counted as missed. When the worker resumes at `3.5 ms`, it executes one cycle. Normal execution continues at `4 ms`. Overdue cycles are not replayed.
 
-## Command and feedback
+### Command and feedback
 
 Command and feedback payloads are opaque fixed-size byte buffers. The backend does not interpret their contents.
 
-### Command
+#### Command
 
 The command size is fixed when the backend is created. `start(initial_command)` stores the first complete command before the worker begins cyclic execution. While the backend is running, `write_command(command)` atomically replaces the stored command. Commands with an invalid size are rejected without changing the stored command.
 
-### Feedback
+#### Feedback
 
 The feedback size is fixed when the backend is created. The backend stores a feedback buffer, but the current worker does not update it. Therefore, `read_feedback()` returns `None`.
 
-## Diagnostics
+### Diagnostics
 
 The `diagnostics` property returns a consistent snapshot with:
 

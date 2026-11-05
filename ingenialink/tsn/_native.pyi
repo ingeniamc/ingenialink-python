@@ -1,4 +1,12 @@
+from types import TracebackType
+from typing import Final, Self
+
 from .diagnostics import BackendDiagnostics
+
+STATE_STOPPED: Final = 0
+STATE_STARTING: Final = 1
+STATE_RUNNING: Final = 2
+STATE_STOPPING: Final = 3
 
 class _Backend:
     def __init__(
@@ -7,6 +15,14 @@ class _Backend:
         feedback_size: int,
         cycle_period_ns: int,
     ) -> None: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> Self: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> bool: ...
     @property
     def state(self) -> int: ...
     @property

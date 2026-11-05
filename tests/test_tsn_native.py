@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import platform
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from importlib import import_module
@@ -34,7 +35,9 @@ INSTANCE_COUNT = 4
 INSTANCE_ROUNDS = 50
 
 STATE_STOPPED = 0
-STATE_RUNNING = 1
+STATE_STARTING = 1
+STATE_RUNNING = 2
+STATE_STOPPING = 3
 ERROR_OK = 0
 
 
@@ -60,8 +63,15 @@ def backend_factory(backend_class: type[_Backend]) -> Iterator[Callable[..., _Ba
 
     yield create
 
+    errors: list[Exception] = []
     for backend in created:
-        _stop_if_running(backend)
+        try:
+            backend.close()
+        except Exception as error:
+            errors.append(error)
+
+    if errors:
+        raise errors[0]
 
 
 @pytest.fixture
@@ -77,14 +87,10 @@ def backend(
 
 
 @pytest.fixture
-def running_backend(backend: _Backend) -> Iterator[_Backend]:
+def running_backend(backend: _Backend) -> _Backend:
     """Create a backend running with a zero-filled initial command."""
     backend.start(bytes(COMMAND_SIZE))
-
-    try:
-        yield backend
-    finally:
-        _stop_if_running(backend)
+    return backend
 
 
 def test_new_backend_is_stopped_with_initial_diagnostics(backend: _Backend) -> None:
@@ -144,10 +150,12 @@ def test_create_rejects_negative_arguments(
         backend_class(command_size, feedback_size, cycle_period_ns)
 
 
-def test_multiple_instances_are_independent(backend_class: type[_Backend]) -> None:
+def test_multiple_instances_are_independent(
+    backend_factory: Callable[..., _Backend],
+) -> None:
     """Verify that instances created with different periods keep their own configured periods."""
-    first = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, 1_000_000)
-    second = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, 3_000_000)
+    first = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, 1_000_000)
+    second = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, 3_000_000)
 
     assert first.diagnostics["cycle_period_ns"] == 1_000_000
     assert second.diagnostics["cycle_period_ns"] == 3_000_000
@@ -158,7 +166,7 @@ def test_repeated_create_and_destroy(backend_class: type[_Backend]) -> None:
     for _ in range(LIFECYCLE_ITERATIONS):
         backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
         assert backend.state == STATE_STOPPED
-        del backend
+        backend.close()
 
 
 def _wait_for_cycle_count(backend: _Backend, minimum: int) -> None:
@@ -168,12 +176,6 @@ def _wait_for_cycle_count(backend: _Backend, minimum: int) -> None:
         if time.monotonic() >= deadline:
             pytest.fail(f"cycle_count did not reach {minimum}")
         time.sleep(POLL_INTERVAL_S)
-
-
-def _stop_if_running(backend: _Backend) -> None:
-    """Stop a backend only when its native worker is running."""
-    if backend.state == STATE_RUNNING:
-        backend.stop()
 
 
 def test_start_changes_state_to_running(backend_factory: Callable[..., _Backend]) -> None:
@@ -198,11 +200,11 @@ def test_stop_changes_state_to_stopped(backend_factory: Callable[..., _Backend])
 
 @pytest.mark.parametrize("command", [bytes(COMMAND_SIZE + 1), b""])
 def test_start_rejects_incorrect_command_size(
-    backend_class: type[_Backend],
+    backend_factory: Callable[..., _Backend],
     command: bytes,
 ) -> None:
     """Verify that start rejects command payloads with an incorrect size."""
-    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
 
     with pytest.raises(RuntimeError, match="invalid buffer size"):
         backend.start(command)
@@ -310,8 +312,8 @@ def test_stop_wakes_promptly_with_long_period(backend_factory: Callable[..., _Ba
     assert elapsed < STOP_TIMEOUT_S
 
 
-def test_deleting_running_backend_stops_worker(backend_class: type[_Backend]) -> None:
-    """Verify that deleting a running backend stops its worker promptly."""
+def test_dealloc_defensively_releases_running_backend(backend_class: type[_Backend]) -> None:
+    """Verify that __dealloc__ stops a running worker promptly without raising."""
     backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, LONG_CYCLE_PERIOD_NS)
     backend.start(bytes(COMMAND_SIZE))
 
@@ -526,11 +528,103 @@ def test_independent_instances_keep_own_counters_under_stress(
 
 
 def test_repeated_destruction_while_running(backend_class: type[_Backend]) -> None:
-    """Verify that repeatedly destroying running backends completes without errors."""
+    """Verify that repeatedly closing running backends completes without errors."""
     for _ in range(RUNNING_DESTROY_ITERATIONS):
         backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
         backend.start(bytes(COMMAND_SIZE))
         try:
             _wait_for_cycle_count(backend, 1)
         finally:
-            del backend
+            backend.close()
+
+
+def test_close_stops_running_backend_and_is_idempotent(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that close() stops a running worker and a second close() is a no-op."""
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    _wait_for_cycle_count(backend, 1)
+
+    backend.close()
+    backend.close()
+
+
+def test_close_after_explicit_stop_is_idempotent(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that close() succeeds after stop() has joined the worker."""
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    backend.stop()
+
+    backend.close()
+    backend.close()
+
+
+def test_state_access_after_close_is_rejected(backend_class: type[_Backend]) -> None:
+    """Verify that querying a closed backend raises instead of touching freed memory."""
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.close()
+
+    with pytest.raises(ValueError):
+        _ = backend.state
+
+
+def test_context_manager_stops_worker_on_exit(backend_class: type[_Backend]) -> None:
+    """Verify that leaving a with-block stops the worker and releases the backend."""
+    with backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS) as backend:
+        backend.start(bytes(COMMAND_SIZE))
+        _wait_for_cycle_count(backend, 1)
+
+    with pytest.raises(ValueError):
+        _ = backend.state
+
+
+def test_context_manager_does_not_suppress_exceptions(backend_class: type[_Backend]) -> None:
+    """Verify that an exception raised inside the with-block propagates after cleanup."""
+    with pytest.raises(RuntimeError, match="application failure"):
+        with backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS) as backend:
+            backend.start(bytes(COMMAND_SIZE))
+            raise RuntimeError("application failure")
+
+
+def test_stop_from_two_python_threads_allows_one_success(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that two Python threads calling stop() produce one success and one rejection.
+
+    This checks the Python-visible stop contract only. It does not claim coverage of
+    concurrent native joins.
+    """
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    backend.start(bytes(COMMAND_SIZE))
+    _wait_for_cycle_count(backend, 1)
+
+    barrier = threading.Barrier(2)
+    outcomes: list[str] = []
+    outcome_lock = threading.Lock()
+
+    def stop_once() -> None:
+        """Wait at the barrier, call stop(), and record the outcome."""
+        try:
+            barrier.wait(timeout=STOP_TIMEOUT_S)
+            backend.stop()
+            result = "ok"
+        except threading.BrokenBarrierError:
+            result = "barrier_timeout"
+        except RuntimeError:
+            result = "rejected"
+        with outcome_lock:
+            outcomes.append(result)
+
+    threads = [threading.Thread(target=stop_once) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=STOP_TIMEOUT_S)
+
+    assert all(not thread.is_alive() for thread in threads)
+    backend.close()
+    assert "barrier_timeout" not in outcomes
+    assert sorted(outcomes) == ["ok", "rejected"]

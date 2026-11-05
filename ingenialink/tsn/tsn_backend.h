@@ -41,13 +41,36 @@ typedef enum {
     TSN_BACKEND_ERROR_SYNC
 } tsn_backend_error_t;
 
-/** @brief Public lifecycle state of a backend instance. */
+/**
+ * @brief Public lifecycle state of a backend instance.
+ *
+ * Transitions:
+ * - create -> STOPPED
+ * - start accepted -> STARTING
+ * - pthread_create() succeeds -> RUNNING
+ * - pthread_create() fails -> STOPPED
+ * - stop accepted, or worker internal failure -> STOPPING
+ * - worker termination and cleanup bookkeeping complete -> STOPPED
+ * - pthread_join() fails -> STOPPING
+ * - pthread_join() succeeds but cleanup bookkeeping fails
+ *   -> STOPPING, irrecoverable
+ *
+ * STOPPING is observable while cleanup is incomplete. STARTING is set only
+ * while start() creates the worker under the mutex, so other threads do not
+ * observe it. Command writes and new starts are rejected in both.
+ */
 typedef enum {
     /** No cyclic worker is active. */
     TSN_BACKEND_STATE_STOPPED = 0,
 
-    /** A cyclic worker exists and has not been joined. */
-    TSN_BACKEND_STATE_RUNNING
+    /** A start is in progress and the worker has not been published yet. */
+    TSN_BACKEND_STATE_STARTING,
+
+    /** A cyclic worker is active and accepts command writes. */
+    TSN_BACKEND_STATE_RUNNING,
+
+    /** A stop was requested or the worker failed; cleanup has not completed. */
+    TSN_BACKEND_STATE_STOPPING
 } tsn_backend_state_t;
 
 /** @brief Snapshot of backend state and lifetime diagnostic counters. */
@@ -114,20 +137,26 @@ tsn_backend_error_t tsn_backend_create(
  *
  * @param backend Backend handle, or NULL for a no-op.
  *
+ * @return TSN_BACKEND_OK when the handle was released. Otherwise the cleanup
+ *         error, and the handle is retained. Retry is not possible after an
+ *         unrecoverable post-join mutex failure.
+ *
  * @warning No other thread may access @p backend concurrently with or after
  *          this call starts.
- * @note If the worker cannot be joined, resources are intentionally retained
- *       because the worker may still access them.
+ * @note If the worker cannot be joined, or a synchronization object cannot be
+ *       destroyed, resources are intentionally retained because the worker or
+ *       the objects may still be in use.
  */
-void tsn_backend_destroy(tsn_backend_t *backend);
+tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
 
 /**
  * @brief Copy the initial command and start the single cyclic worker.
  *
  * Valid only from the STOPPED state. The command is copied under the mutex
  * before the worker is created, so the worker cannot observe a partial command.
- * A second start on a RUNNING backend returns TSN_BACKEND_ERROR_INVALID_STATE
- * and leaves the active worker and command unchanged.
+ * Any other state, including STARTING and STOPPING, returns
+ * TSN_BACKEND_ERROR_INVALID_STATE and leaves the active worker and command
+ * unchanged.
  *
  * @param backend Backend handle in the STOPPED state.
  * @param initial_command Source payload. Must not be NULL. Copied before return.
@@ -135,10 +164,12 @@ void tsn_backend_destroy(tsn_backend_t *backend);
  *
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
  *
- * @note On success, exactly one worker is created and command_update_count is
- *       incremented.
- * @note If worker creation fails, the backend remains STOPPED and the command
- *       buffer contents are unspecified until the next successful start.
+ * @note On success, exactly one worker is created, the state becomes RUNNING,
+ *       and command_update_count is incremented.
+ * @note Diagnostic counters are cumulative across runs. last_error and unread
+ *       feedback are reset at the start of each run.
+ * @note If worker creation fails, the backend returns to STOPPED and
+ *       command_update_count is unchanged.
  */
 tsn_backend_error_t tsn_backend_start(
     tsn_backend_t *backend,
@@ -149,16 +180,21 @@ tsn_backend_error_t tsn_backend_start(
 /**
  * @brief Request worker termination and wait until the worker has exited.
  *
- * Valid only while RUNNING. Requests the stop, wakes the worker's timed wait,
- * and joins the worker thread.
+ * Valid in RUNNING, and in STOPPING while the worker still needs to be joined.
+ * Requests the stop, wakes the worker's timed wait, and joins the worker thread.
+ * Only one caller may join a worker at a time.
  *
- * @param backend Backend handle in the RUNNING state.
+ * @param backend Backend handle.
  * @return TSN_BACKEND_OK on success. TSN_BACKEND_ERROR_INVALID_STATE when no
  *         worker can be stopped, including repeated or concurrent stops.
  *         Synchronization or join failures return their explicit error codes.
  *
  * @note A successful call returns with the backend in the STOPPED state.
- * @note If the join fails, the backend stays RUNNING and cannot be restarted.
+ * @note If the join fails, the backend stays STOPPING with the worker still
+ *       registered, and stop() may be called again.
+ * @note If the join succeeds but the mutex cannot be reacquired, the backend
+ *       stays STOPPING and later stop() and destroy() calls fail.
+ * @note A worker failure recorded before the join is reported through last_error.
  * @note Synchronous errors do not update last_error.
  */
 tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
@@ -174,6 +210,9 @@ tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
  * @param command_size Must equal the command size given to tsn_backend_create().
  *
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
+ *
+ * Valid only in RUNNING while no stop has been requested. STARTING, STOPPING,
+ * and STOPPED reject the write with TSN_BACKEND_ERROR_INVALID_STATE.
  *
  * @note A successful call increments command_update_count. A failed call leaves
  *       the command buffer and counter unchanged.

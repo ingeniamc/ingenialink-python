@@ -26,6 +26,7 @@ if IS_LINUX_AARCH64:
         sources=[
             "ingenialink/tsn/_native.pyx",
             "ingenialink/tsn/tsn_backend.c",
+            "ingenialink/tsn/tsn_timespec.c",
         ],
         include_dirs=["ingenialink/tsn"],
         define_macros=[
