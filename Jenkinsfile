@@ -80,7 +80,8 @@ TestSession TEST_SESSIONS = new TestSession(
     covFromSitePackages: false,
     startWiresharkTimeoutS: 10.0,
     importMode: "importlib",
-    setAttApiToken: true
+    setAttApiToken: true,
+    enableSetupCompatibilityCheck: false
 )
 TestSession HW_TEST_SESSIONS = TEST_SESSIONS.override()
 TestGroup CAN_TESTS = testManager.createGroup("CAN_TEST_SESSIONS", HW_TEST_SESSIONS.override())
