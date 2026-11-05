@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import platform
 import sys
-import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from importlib import import_module
 from typing import TYPE_CHECKING, cast
 
@@ -29,7 +29,6 @@ LONG_CYCLE_PERIOD_NS = 5_000_000_000
 WAIT_TIMEOUT_S = 1.0
 STOP_TIMEOUT_S = 1.0
 POLL_INTERVAL_S = 0.001
-STOP_OBSERVE_S = 0.05
 RUNNING_DESTROY_ITERATIONS = 100
 INSTANCE_COUNT = 4
 INSTANCE_ROUNDS = 50
@@ -52,26 +51,13 @@ def backend_class() -> type[_Backend]:
 
 
 @pytest.fixture
-def backend_factory(backend_class: type[_Backend]) -> Iterator[Callable[..., _Backend]]:
-    """Create backends and stop workers left running after a test."""
-    created: list[_Backend] = []
+def backend_factory(backend_class: type[_Backend]) -> Callable[..., _Backend]:
+    """Create unentered backends; native resources exist only inside running()."""
 
     def create(command_size: int, feedback_size: int, cycle_period_ns: int) -> _Backend:
-        backend = backend_class(command_size, feedback_size, cycle_period_ns)
-        created.append(backend)
-        return backend
+        return backend_class(command_size, feedback_size, cycle_period_ns)
 
-    yield create
-
-    errors: list[Exception] = []
-    for backend in created:
-        try:
-            backend.close()
-        except Exception as error:
-            errors.append(error)
-
-    if errors:
-        raise errors[0]
+    return create
 
 
 @pytest.fixture
@@ -87,29 +73,38 @@ def backend(
 
 
 @pytest.fixture
-def running_backend(backend: _Backend) -> _Backend:
-    """Create a backend running with a zero-filled initial command."""
-    backend.start(bytes(COMMAND_SIZE))
-    return backend
+def running_backend(backend: _Backend) -> Iterator[_Backend]:
+    """Yield a backend inside a running context with a zero-filled initial command."""
+    with backend.running(bytes(COMMAND_SIZE)) as active:
+        yield active
 
 
-def test_new_backend_is_stopped_with_initial_diagnostics(backend: _Backend) -> None:
-    """Verify that a new backend is stopped with zeroed diagnostics."""
-    assert backend.state == STATE_STOPPED
-    assert backend.diagnostics == {
-        "state": STATE_STOPPED,
-        "cycle_period_ns": CYCLE_PERIOD_NS,
-        "cycle_count": 0,
-        "command_update_count": 0,
-        "feedback_update_count": 0,
-        "missed_cycle_count": 0,
-        "last_error": ERROR_OK,
-    }
+def test_new_backend_rejects_active_methods(backend: _Backend) -> None:
+    """Verify that a new backend exposes no native operation before entering the context."""
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.state
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.diagnostics
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        backend.write_command(bytes(COMMAND_SIZE))
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        backend.read_feedback()
 
 
-def test_diagnostics_matches_typed_contract(backend: _Backend) -> None:
+def test_running_context_exposes_initial_diagnostics(backend: _Backend) -> None:
+    """Verify that the running context reports the configured period and initial command."""
+    with backend.running(bytes(COMMAND_SIZE)):
+        diagnostics = backend.diagnostics
+
+    assert diagnostics["state"] == STATE_RUNNING
+    assert diagnostics["cycle_period_ns"] == CYCLE_PERIOD_NS
+    assert diagnostics["command_update_count"] == 1
+    assert diagnostics["last_error"] == ERROR_OK
+
+
+def test_diagnostics_matches_typed_contract(running_backend: _Backend) -> None:
     """Keep the native diagnostics mapping synchronized with its TypedDict."""
-    assert set(backend.diagnostics) == set(BackendDiagnostics.__annotations__)
+    assert set(running_backend.diagnostics) == set(BackendDiagnostics.__annotations__)
 
 
 @pytest.mark.parametrize(
@@ -120,15 +115,21 @@ def test_diagnostics_matches_typed_contract(backend: _Backend) -> None:
         (COMMAND_SIZE, FEEDBACK_SIZE, 0),
     ],
 )
-def test_create_rejects_invalid_arguments(
+def test_running_rejects_invalid_creation_arguments(
     backend_class: type[_Backend],
     command_size: int,
     feedback_size: int,
     cycle_period_ns: int,
 ) -> None:
-    """Verify that zero-valued creation arguments are rejected."""
+    """Verify that zero-valued creation arguments fail on context entry without a handle."""
+    backend = backend_class(command_size, feedback_size, cycle_period_ns)
+
     with pytest.raises(ValueError, match="invalid argument"):
-        backend_class(command_size, feedback_size, cycle_period_ns)
+        with backend.running(bytes(command_size)):
+            pass
+
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.state
 
 
 @pytest.mark.parametrize(
@@ -157,16 +158,19 @@ def test_multiple_instances_are_independent(
     first = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, 1_000_000)
     second = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, 3_000_000)
 
-    assert first.diagnostics["cycle_period_ns"] == 1_000_000
-    assert second.diagnostics["cycle_period_ns"] == 3_000_000
+    with first.running(bytes(COMMAND_SIZE)), second.running(bytes(COMMAND_SIZE)):
+        assert first.diagnostics["cycle_period_ns"] == 1_000_000
+        assert second.diagnostics["cycle_period_ns"] == 3_000_000
 
 
-def test_repeated_create_and_destroy(backend_class: type[_Backend]) -> None:
-    """Verify that repeated creation and destruction keeps new backends stopped."""
+def test_repeated_backend_creation_and_running_context(backend_class: type[_Backend]) -> None:
+    """Verify that repeated context entry and exit leaves each new backend released."""
     for _ in range(LIFECYCLE_ITERATIONS):
         backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-        assert backend.state == STATE_STOPPED
-        backend.close()
+        with backend.running(bytes(COMMAND_SIZE)):
+            assert backend.state == STATE_RUNNING
+        with pytest.raises(RuntimeError, match="backend is not running"):
+            _ = backend.state
 
 
 def _wait_for_cycle_count(backend: _Backend, minimum: int) -> None:
@@ -178,144 +182,93 @@ def _wait_for_cycle_count(backend: _Backend, minimum: int) -> None:
         time.sleep(POLL_INTERVAL_S)
 
 
-def test_start_changes_state_to_running(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that starting a backend moves it to the running state."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+def test_running_context_enters_and_exits_running_state(backend: _Backend) -> None:
+    """Verify that the context runs the worker inside the block and releases it on exit."""
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
 
-    backend.start(bytes(COMMAND_SIZE))
-
-    assert backend.state == STATE_RUNNING
-    backend.stop()
-
-
-def test_stop_changes_state_to_stopped(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that stopping a running backend moves it to the stopped state."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-
-    backend.stop()
-
-    assert backend.state == STATE_STOPPED
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.state
 
 
 @pytest.mark.parametrize("command", [bytes(COMMAND_SIZE + 1), b""])
-def test_start_rejects_incorrect_command_size(
-    backend_factory: Callable[..., _Backend],
+def test_running_rejects_incorrect_command_size(
+    backend: _Backend,
     command: bytes,
 ) -> None:
-    """Verify that start rejects command payloads with an incorrect size."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-
+    """Verify that entering the context rejects initial commands with an incorrect size."""
     with pytest.raises(RuntimeError, match="invalid buffer size"):
-        backend.start(command)
+        with backend.running(command):
+            pass
 
-    assert backend.state == STATE_STOPPED
-    assert backend.diagnostics["command_update_count"] == 0
-
-
-def test_second_start_preserves_running_state(backend_factory: Callable[..., _Backend]) -> None:
-    """Keep the active worker running when a second start is rejected."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    before = backend.diagnostics
-
-    with pytest.raises(RuntimeError, match="invalid state"):
-        backend.start(_uniform_payload(COMMAND_SIZE, 0xA5))
-
-    after = backend.diagnostics
-    assert backend.state == STATE_RUNNING
-    assert after["state"] == STATE_RUNNING
-    assert after["command_update_count"] == before["command_update_count"]
-    _wait_for_cycle_count(backend, after["cycle_count"] + 1)
-    backend.stop()
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.state
 
 
-def test_stop_rejects_when_stopped(backend: _Backend) -> None:
-    """Verify that stopping a stopped backend is rejected with an invalid state error."""
-    with pytest.raises(RuntimeError, match="invalid state"):
-        backend.stop()
+def test_backend_can_run_after_failed_context_entry(backend: _Backend) -> None:
+    """Verify that a recoverable entry failure does not poison later sessions."""
+    with pytest.raises(RuntimeError, match="invalid buffer size"):
+        with backend.running(b""):
+            pass
 
-    assert backend.state == STATE_STOPPED
-
-
-def test_repeated_start_stop(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that repeated start and stop cycles keep state and counters consistent."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-
-    for _ in range(START_STOP_ITERATIONS):
-        backend.start(bytes(COMMAND_SIZE))
+    with backend.running(bytes(COMMAND_SIZE)):
         assert backend.state == STATE_RUNNING
-        backend.stop()
-        assert backend.state == STATE_STOPPED
-
-    diagnostics = backend.diagnostics
-    assert diagnostics["command_update_count"] == START_STOP_ITERATIONS
-    assert diagnostics["last_error"] == ERROR_OK
 
 
-def test_cycle_count_increases_while_running(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that the cycle count advances while the backend is running."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
+def test_nested_running_context_is_rejected(running_backend: _Backend) -> None:
+    """Keep the active worker running when a nested context is rejected."""
+    before = running_backend.diagnostics
 
-    _wait_for_cycle_count(backend, 2)
-    backend.stop()
+    with pytest.raises(RuntimeError, match="active native handle"):
+        with running_backend.running(_uniform_payload(COMMAND_SIZE, 0xA5)):
+            pass
 
-
-def test_cycle_count_stops_after_stop_returns(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that the cycle count does not advance after stop returns."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    _wait_for_cycle_count(backend, 1)
-    backend.stop()
-    cycles_at_stop = backend.diagnostics["cycle_count"]
-
-    time.sleep(0.05)
-
-    assert backend.diagnostics["cycle_count"] == cycles_at_stop
+    after = running_backend.diagnostics
+    assert running_backend.state == STATE_RUNNING
+    assert after["command_update_count"] == before["command_update_count"]
+    _wait_for_cycle_count(running_backend, after["cycle_count"] + 1)
 
 
-def test_command_update_count_increases_per_start(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that each start increments the command update count."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+def test_repeated_running_sessions(backend: _Backend) -> None:
+    """Verify that repeated sessions on one configuration run and release the worker each time."""
+    for _ in range(START_STOP_ITERATIONS):
+        with backend.running(bytes(COMMAND_SIZE)):
+            assert backend.state == STATE_RUNNING
+            assert backend.diagnostics["command_update_count"] == 1
+            assert backend.diagnostics["last_error"] == ERROR_OK
 
-    for expected in (1, 2):
-        backend.start(bytes(COMMAND_SIZE))
-        assert backend.diagnostics["command_update_count"] == expected
-        backend.stop()
+        with pytest.raises(RuntimeError, match="backend is not running"):
+            _ = backend.state
 
 
-def test_start_accepts_initial_command_before_worker_progress(
-    backend_factory: Callable[..., _Backend],
-) -> None:
+def test_cycle_count_increases_while_running(backend: _Backend) -> None:
+    """Verify that the cycle count advances while the context is active."""
+    with backend.running(bytes(COMMAND_SIZE)):
+        _wait_for_cycle_count(backend, 2)
+
+
+def test_running_context_accepts_initial_command_before_worker_progress(backend: _Backend) -> None:
     """Verify that the initial command is counted before the worker completes a cycle."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-
-    backend.start(bytes(range(COMMAND_SIZE)))
-
-    assert backend.diagnostics["command_update_count"] == 1
-    _wait_for_cycle_count(backend, 1)
-    backend.stop()
+    with backend.running(bytes(range(COMMAND_SIZE))):
+        assert backend.diagnostics["command_update_count"] == 1
+        _wait_for_cycle_count(backend, 1)
 
 
-def test_stop_wakes_promptly_with_long_period(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that stop returns promptly even with a long cycle period."""
+def test_exit_wakes_promptly_with_long_period(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that leaving the context returns promptly even with a long cycle period."""
     backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, LONG_CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
 
-    started = time.monotonic()
-    backend.stop()
+    with backend.running(bytes(COMMAND_SIZE)):
+        started = time.monotonic()
+
     elapsed = time.monotonic() - started
 
     assert elapsed < STOP_TIMEOUT_S
 
 
-def test_dealloc_defensively_releases_running_backend(backend_class: type[_Backend]) -> None:
-    """Verify that __dealloc__ stops a running worker promptly without raising."""
+def test_dropping_unentered_backend_is_non_blocking(backend_class: type[_Backend]) -> None:
+    """Verify that dropping a backend that was never entered performs no native cleanup."""
     backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, LONG_CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
 
     started = time.monotonic()
     del backend
@@ -325,34 +278,26 @@ def test_dealloc_defensively_releases_running_backend(backend_class: type[_Backe
 
 
 def test_running_instances_are_independent(backend_factory: Callable[..., _Backend]) -> None:
-    """Verify that stopping one running instance leaves another instance running."""
+    """Verify that leaving one running context leaves another instance running."""
     first = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
     second = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    first.start(bytes(COMMAND_SIZE))
-    second.start(bytes(COMMAND_SIZE))
-    _wait_for_cycle_count(first, 2)
-    _wait_for_cycle_count(second, 2)
 
-    first.stop()
-    second_cycles = second.diagnostics["cycle_count"]
-    _wait_for_cycle_count(second, second_cycles + 1)
+    with second.running(bytes(COMMAND_SIZE)):
+        with first.running(bytes(COMMAND_SIZE)):
+            _wait_for_cycle_count(first, 2)
+            _wait_for_cycle_count(second, 2)
 
-    assert first.state == STATE_STOPPED
-    assert second.state == STATE_RUNNING
-    second.stop()
+        with pytest.raises(RuntimeError, match="backend is not running"):
+            _ = first.state
+
+        second_cycles = second.diagnostics["cycle_count"]
+        _wait_for_cycle_count(second, second_cycles + 1)
+        assert second.state == STATE_RUNNING
 
 
 def _uniform_payload(size: int, value: int) -> bytes:
     """Create a fixed-size payload filled with one byte value."""
     return bytes([value]) * size
-
-
-def test_write_command_while_stopped_is_invalid_state(backend: _Backend) -> None:
-    """Verify that writing a command to a stopped backend is rejected."""
-    with pytest.raises(RuntimeError, match="invalid state"):
-        backend.write_command(bytes(COMMAND_SIZE))
-
-    assert backend.diagnostics["command_update_count"] == 0
 
 
 def test_write_command_while_running_increments_update_count(
@@ -387,10 +332,10 @@ def test_repeated_command_writes_count_each_update(
     assert running_backend.state == STATE_RUNNING
 
 
-def test_read_feedback_returns_none_without_publication(backend: _Backend) -> None:
+def test_read_feedback_returns_none_without_publication(running_backend: _Backend) -> None:
     """Verify that reading feedback before any publication returns no payload."""
-    assert backend.read_feedback() is None
-    assert backend.diagnostics["feedback_update_count"] == 0
+    assert running_backend.read_feedback() is None
+    assert running_backend.diagnostics["feedback_update_count"] == 0
 
 
 def _instance_value(index: int, round_index: int) -> int:
@@ -398,233 +343,81 @@ def _instance_value(index: int, round_index: int) -> int:
     return (index * 61 + round_index) % 256
 
 
-def test_failed_start_does_not_change_diagnostics(backend: _Backend) -> None:
-    """Verify that a rejected start leaves diagnostics unchanged."""
-    initial = backend.diagnostics
+def test_command_update_count_is_per_running_context(backend: _Backend) -> None:
+    """Verify that each running context starts with a fresh command update count."""
+    with backend.running(bytes(COMMAND_SIZE)):
+        backend.write_command(_uniform_payload(COMMAND_SIZE, 1))
+        backend.write_command(_uniform_payload(COMMAND_SIZE, 2))
+        assert backend.diagnostics["command_update_count"] == 3
 
-    with pytest.raises(RuntimeError, match="invalid buffer size"):
-        backend.start(bytes(COMMAND_SIZE - 1))
-
-    assert backend.diagnostics == initial
-
-
-def test_failed_writes_do_not_increment_command_count(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that rejected command writes do not increment the command count."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-
-    with pytest.raises(RuntimeError, match="invalid state"):
-        backend.write_command(bytes(COMMAND_SIZE))
-    assert backend.diagnostics["command_update_count"] == 0
-
-    backend.start(bytes(COMMAND_SIZE))
-    with pytest.raises(RuntimeError, match="invalid buffer size"):
-        backend.write_command(bytes(COMMAND_SIZE + 1))
-
-    assert backend.diagnostics["command_update_count"] == 1
-    backend.stop()
+    with backend.running(_uniform_payload(COMMAND_SIZE, 3)):
+        assert backend.diagnostics["command_update_count"] == 1
 
 
-def test_command_update_count_is_cumulative_across_restarts(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that the command update count accumulates across restarts."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    backend.write_command(_uniform_payload(COMMAND_SIZE, 1))
-    backend.write_command(_uniform_payload(COMMAND_SIZE, 2))
-    assert backend.diagnostics["command_update_count"] == 3
-    backend.stop()
-
-    backend.start(_uniform_payload(COMMAND_SIZE, 3))
-
-    assert backend.diagnostics["command_update_count"] == 4
-    backend.stop()
-
-
-def test_synchronous_errors_do_not_change_last_error(
-    backend_factory: Callable[..., _Backend],
-) -> None:
+def test_synchronous_errors_do_not_change_last_error(running_backend: _Backend) -> None:
     """Verify that synchronous errors do not change the last asynchronous error."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-
-    with pytest.raises(RuntimeError, match="invalid state"):
-        backend.stop()
-    with pytest.raises(RuntimeError, match="invalid state"):
-        backend.write_command(bytes(COMMAND_SIZE))
+    with pytest.raises(RuntimeError, match="active native handle"):
+        with running_backend.running(bytes(COMMAND_SIZE)):
+            pass
     with pytest.raises(RuntimeError, match="invalid buffer size"):
-        backend.start(bytes(COMMAND_SIZE + 1))
+        running_backend.write_command(bytes(COMMAND_SIZE + 1))
 
-    backend.start(bytes(COMMAND_SIZE))
-    with pytest.raises(RuntimeError, match="invalid state"):
-        backend.start(bytes(COMMAND_SIZE))
-    with pytest.raises(RuntimeError, match="invalid buffer size"):
-        backend.write_command(bytes(COMMAND_SIZE + 1))
-
-    assert backend.diagnostics["last_error"] == ERROR_OK
-    backend.stop()
+    assert running_backend.diagnostics["last_error"] == ERROR_OK
 
 
-def test_counters_stop_changing_after_stop(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that diagnostics stop changing once the backend is stopped."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    _wait_for_cycle_count(backend, 2)
-    backend.write_command(_uniform_payload(COMMAND_SIZE, 1))
-    backend.stop()
-    stopped = backend.diagnostics
-
-    time.sleep(STOP_OBSERVE_S)
-
-    assert backend.state == STATE_STOPPED
-    assert backend.diagnostics == stopped
-
-
-def test_repeated_start_stop_with_buffer_activity(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Exercise repeated start, command write, and stop cycles on one backend."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-
+def test_repeated_sessions_with_buffer_activity(backend: _Backend) -> None:
+    """Exercise repeated context sessions with command writes and feedback reads."""
     for iteration in range(START_STOP_ITERATIONS):
-        cycles_before = backend.diagnostics["cycle_count"]
-        backend.start(_uniform_payload(COMMAND_SIZE, iteration % 256))
-        _wait_for_cycle_count(backend, cycles_before + 1)
+        with backend.running(_uniform_payload(COMMAND_SIZE, iteration % 256)):
+            _wait_for_cycle_count(backend, 1)
 
-        backend.write_command(_uniform_payload(COMMAND_SIZE, (iteration + 1) % 256))
-        assert backend.read_feedback() is None
+            backend.write_command(_uniform_payload(COMMAND_SIZE, (iteration + 1) % 256))
+            assert backend.read_feedback() is None
 
-        backend.stop()
-        assert backend.state == STATE_STOPPED
-
-    diagnostics = backend.diagnostics
-    assert diagnostics["command_update_count"] == 2 * START_STOP_ITERATIONS
-    assert diagnostics["cycle_count"] >= START_STOP_ITERATIONS
-    assert diagnostics["last_error"] == ERROR_OK
-    assert backend.read_feedback() is None
+            diagnostics = backend.diagnostics
+            assert diagnostics["command_update_count"] == 2
+            assert diagnostics["last_error"] == ERROR_OK
 
 
 def test_independent_instances_keep_own_counters_under_stress(
     backend_factory: Callable[..., _Backend],
 ) -> None:
-    """Verify that many instances keep their own command update counts across rounds."""
-    backends = [
-        backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS) for _ in range(INSTANCE_COUNT)
-    ]
-    for index, backend in enumerate(backends):
-        backend.start(_uniform_payload(COMMAND_SIZE, index))
+    """Verify that many running instances keep their own command update counts across rounds."""
+    with ExitStack() as stack:
+        backends = [
+            stack.enter_context(
+                backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS).running(
+                    _uniform_payload(COMMAND_SIZE, index)
+                )
+            )
+            for index in range(INSTANCE_COUNT)
+        ]
 
-    for round_index in range(INSTANCE_ROUNDS):
-        for index, backend in enumerate(backends):
-            value = _instance_value(index, round_index)
-            backend.write_command(_uniform_payload(COMMAND_SIZE, value))
+        for round_index in range(INSTANCE_ROUNDS):
+            for index, backend in enumerate(backends):
+                value = _instance_value(index, round_index)
+                backend.write_command(_uniform_payload(COMMAND_SIZE, value))
 
-    for backend in backends:
-        assert backend.diagnostics["command_update_count"] == 1 + INSTANCE_ROUNDS
-        backend.stop()
+        for backend in backends:
+            assert backend.diagnostics["command_update_count"] == 1 + INSTANCE_ROUNDS
 
 
-def test_repeated_destruction_while_running(backend_class: type[_Backend]) -> None:
-    """Verify that repeatedly closing running backends completes without errors."""
+def test_repeated_running_sessions_with_cycle_activity(backend_class: type[_Backend]) -> None:
+    """Verify that repeatedly leaving running contexts completes without errors."""
     for _ in range(RUNNING_DESTROY_ITERATIONS):
         backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-        backend.start(bytes(COMMAND_SIZE))
-        try:
+        with backend.running(bytes(COMMAND_SIZE)):
             _wait_for_cycle_count(backend, 1)
-        finally:
-            backend.close()
 
 
-def test_close_stops_running_backend_and_is_idempotent(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that close() stops a running worker and a second close() is a no-op."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    _wait_for_cycle_count(backend, 1)
-
-    backend.close()
-    backend.close()
-
-
-def test_close_after_explicit_stop_is_idempotent(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that close() succeeds after stop() has joined the worker."""
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    backend.stop()
-
-    backend.close()
-    backend.close()
-
-
-def test_state_access_after_close_is_rejected(backend_class: type[_Backend]) -> None:
-    """Verify that querying a closed backend raises instead of touching freed memory."""
-    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.close()
-
-    with pytest.raises(ValueError):
-        _ = backend.state
-
-
-def test_context_manager_stops_worker_on_exit(backend_class: type[_Backend]) -> None:
-    """Verify that leaving a with-block stops the worker and releases the backend."""
-    with backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS) as backend:
-        backend.start(bytes(COMMAND_SIZE))
-        _wait_for_cycle_count(backend, 1)
-
-    with pytest.raises(ValueError):
-        _ = backend.state
-
-
-def test_context_manager_does_not_suppress_exceptions(backend_class: type[_Backend]) -> None:
-    """Verify that an exception raised inside the with-block propagates after cleanup."""
+def test_running_context_cleans_up_after_body_exception(backend: _Backend) -> None:
+    """Verify that body exceptions propagate after cleanup and allow reuse."""
     with pytest.raises(RuntimeError, match="application failure"):
-        with backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS) as backend:
-            backend.start(bytes(COMMAND_SIZE))
+        with backend.running(bytes(COMMAND_SIZE)):
             raise RuntimeError("application failure")
 
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.state
 
-def test_stop_from_two_python_threads_allows_one_success(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that two Python threads calling stop() produce one success and one rejection.
-
-    This checks the Python-visible stop contract only. It does not claim coverage of
-    concurrent native joins.
-    """
-    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
-    backend.start(bytes(COMMAND_SIZE))
-    _wait_for_cycle_count(backend, 1)
-
-    barrier = threading.Barrier(2)
-    outcomes: list[str] = []
-    outcome_lock = threading.Lock()
-
-    def stop_once() -> None:
-        """Wait at the barrier, call stop(), and record the outcome."""
-        try:
-            barrier.wait(timeout=STOP_TIMEOUT_S)
-            backend.stop()
-            result = "ok"
-        except threading.BrokenBarrierError:
-            result = "barrier_timeout"
-        except RuntimeError:
-            result = "rejected"
-        with outcome_lock:
-            outcomes.append(result)
-
-    threads = [threading.Thread(target=stop_once) for _ in range(2)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=STOP_TIMEOUT_S)
-
-    assert all(not thread.is_alive() for thread in threads)
-    backend.close()
-    assert "barrier_timeout" not in outcomes
-    assert sorted(outcomes) == ["ok", "rejected"]
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING

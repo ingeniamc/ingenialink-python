@@ -28,7 +28,7 @@ create -> start -> stop -> destroy
 - `start()` stores the initial command and creates the worker while holding the mutex, so the worker is recorded with its creation. Calling `start()` while the backend is already running returns an error and leaves the running instance unchanged.
 - `stop()` requests termination, wakes the worker, and joins it. On success the backend returns to `STOPPED`.
 - `destroy()` completes any pending stop, destroys the synchronization objects, and frees the memory.
-- `close()` and `with` are the supported Python cleanup paths.
+- Python callers use `running(initial_command)`. See the Python execution context section below.
 
 ### Lifecycle states
 
@@ -56,14 +56,26 @@ The backend uses four lifecycle states:
 - If `pthread_join()` fails, the backend stays in `STOPPING` with the worker still recorded. The call can be retried.
 - If `pthread_join()` succeeds but the mutex cannot be reacquired to record the join, the failure is unrecoverable. The backend stays in `STOPPING` with the join marked in progress. Later `stop()` and `destroy()` calls return an error, and `destroy()` keeps the handle allocated.
 - `destroy()` releases the synchronization objects only after a successful join. Live flags record which synchronization objects were already destroyed, so a retry skips them. A partial destruction failure keeps the handle so the caller can retry.
-- From Python, `close()` reports cleanup errors and keeps the handle when destruction fails. `close()` is idempotent: a second call after a successful close does nothing. Retry is possible after a failed join or a partial synchronization-object failure, but not after the unrecoverable post-join failure.
-- `__dealloc__()` is a non-raising last resort. It may block while joining a running worker, and a failed destroy keeps the native handle allocated.
+- From Python, leaving `running()` reports cleanup errors and keeps the native handle when destruction fails. A later `running()` is rejected while that handle exists.
+- Python deallocation performs no native call. It never acquires the mutex or joins the worker.
+
+### Python execution context
+
+The private Cython `_Backend` stores backend configuration but does not allocate native resources when constructed. `running(initial_command)` returns a context that creates the native backend and starts the worker on entry.
+
+Leaving the context calls `tsn_backend_destroy()`, which requests worker termination, performs the join, and releases native resources. This cleanup is explicit and may block. Python deallocation performs no native call.
+
+- `running()` is the only supported execution entry point. Direct start, stop, and close methods are not exposed.
+- The same configuration can run in multiple sequential contexts. Each context uses a fresh native handle, so counters start from zero.
+- Nested contexts on the same backend are rejected.
+- A failed native destroy keeps the handle, so later contexts on that backend are rejected.
+- The PDO manager remains independent. A later TSN-specific coordinator can own the context around its process-data loop.
 
 ### Thread interaction
 
 Two threads interact with the backend while it is running:
 
-- **Caller thread**: invokes `start()`, `write_command()`, `read_feedback()`, and `stop()`.
+- **Caller thread**: enters `running()`, invokes `write_command()` and `read_feedback()`, and leaves the context to stop the worker.
 - **Worker thread**: executes the cyclic schedule independently of the caller.
 
 The mutex prevents the caller and worker threads from modifying shared state at the same time. It protects lifecycle state, command and feedback buffers, and diagnostic counters.
@@ -78,7 +90,7 @@ sequenceDiagram
     participant Backend as Native backend
     participant Worker as Worker thread
 
-    Caller->>Backend: start(initial_command)
+    Caller->>Backend: enter running(initial_command)
     Backend->>Worker: create worker thread
     Worker->>Backend: execute first cycle
     Worker->>Worker: wait until next deadline
@@ -90,10 +102,10 @@ sequenceDiagram
     Worker->>Worker: deadline reached<br/>reacquire mutex
     Worker->>Backend: execute next cycle
 
-    Caller->>Backend: stop()
+    Caller->>Backend: leave running() (destroy)
     Backend->>Worker: wake and request stop
     Worker-->>Backend: exit
-    Backend-->>Caller: stopped after worker finishes
+    Backend-->>Caller: released after worker finishes
 ```
 
 ### Cyclic timing
@@ -133,7 +145,7 @@ Command and feedback payloads are opaque fixed-size byte buffers. The backend do
 
 #### Command
 
-The command size is fixed when the backend is created. `start(initial_command)` stores the first complete command before the worker begins cyclic execution. While the backend is running, `write_command(command)` atomically replaces the stored command. Commands with an invalid size are rejected without changing the stored command.
+The command size is fixed when the backend is created. Entering `running(initial_command)` stores the first complete command before the worker begins cyclic execution. While the backend is running, `write_command(command)` atomically replaces the stored command. Commands with an invalid size are rejected without changing the stored command.
 
 #### Feedback
 

@@ -43,7 +43,6 @@ cdef extern from "tsn_backend.h":
         const uint8_t *initial_command,
         size_t command_size
     )
-    tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend)
     tsn_backend_error_t tsn_backend_write_command(
         tsn_backend_t *backend,
         const uint8_t *command,
@@ -64,21 +63,21 @@ cdef extern from "tsn_backend.h":
     const char *tsn_backend_error_string(tsn_backend_error_t error)
 
 
-cdef void _raise_on_error(tsn_backend_error_t error):
-    cdef const char *message
-
-    if error == TSN_BACKEND_OK:
-        return
-
-    message = tsn_backend_error_string(error)
+cdef object _error_for(tsn_backend_error_t error):
+    cdef const char *message = tsn_backend_error_string(error)
 
     if error == TSN_BACKEND_ERROR_INVALID_ARGUMENT:
-        raise ValueError(message.decode("utf-8"))
+        return ValueError(message.decode("utf-8"))
 
     if error == TSN_BACKEND_ERROR_ALLOCATION:
-        raise MemoryError(message.decode("utf-8"))
+        return MemoryError(message.decode("utf-8"))
 
-    raise RuntimeError(message.decode("utf-8"))
+    return RuntimeError(message.decode("utf-8"))
+
+
+cdef void _raise_on_error(tsn_backend_error_t error) except *:
+    if error != TSN_BACKEND_OK:
+        raise _error_for(error)
 
 
 STATE_STOPPED = TSN_BACKEND_STATE_STOPPED
@@ -89,42 +88,64 @@ STATE_STOPPING = TSN_BACKEND_STATE_STOPPING
 
 cdef class _Backend:
     cdef tsn_backend_t *_handle
+    cdef size_t _command_size
     cdef size_t _feedback_size
+    cdef uint64_t _cycle_period_ns
 
     def __cinit__(self, size_t command_size, size_t feedback_size, uint64_t cycle_period_ns):
         self._handle = NULL
-        _raise_on_error(
-            tsn_backend_create(command_size, feedback_size, cycle_period_ns, &self._handle)
-        )
+        self._command_size = command_size
         self._feedback_size = feedback_size
+        self._cycle_period_ns = cycle_period_ns
 
-    def __dealloc__(self):
-        # Non-raising fallback: may block joining a worker; a failed destroy keeps the handle allocated.
+    def running(self, bytes initial_command):
+        return _BackendRunningContext(self, initial_command)
+
+    cdef void _ensure_running(self) except *:
+        if self._handle == NULL:
+            raise RuntimeError("backend is not running")
+
+    cdef void _open(self, bytes initial_command) except *:
+        cdef const char *data = initial_command
+        cdef tsn_backend_error_t error
+        cdef object start_error
+
         if self._handle != NULL:
-            tsn_backend_destroy(self._handle)
-            self._handle = NULL
+            raise RuntimeError("backend already has an active native handle")
 
-    def close(self):
-        if self._handle != NULL:
-            _raise_on_error(tsn_backend_destroy(self._handle))
-            self._handle = NULL
+        _raise_on_error(
+            tsn_backend_create(self._command_size, self._feedback_size, self._cycle_period_ns, &self._handle)
+        )
 
-    def __enter__(self):
-        return self
+        error = tsn_backend_start(self._handle, <const uint8_t *>data, len(initial_command))
+        if error == TSN_BACKEND_OK:
+            return
 
-    def __exit__(self, exc_type, exc_value, traceback):
-        self.close()
-        return False
+        start_error = _error_for(error)
+        error = tsn_backend_destroy(self._handle)
+        if error != TSN_BACKEND_OK:
+            raise _error_for(error) from start_error
+        self._handle = NULL
+        raise start_error
+
+    cdef void _close(self) except *:
+        if self._handle == NULL:
+            return
+
+        _raise_on_error(tsn_backend_destroy(self._handle))
+        self._handle = NULL
 
     @property
     def state(self):
         cdef tsn_backend_state_t current_state
+        self._ensure_running()
         _raise_on_error(tsn_backend_get_state(self._handle, &current_state))
         return current_state
 
     @property
     def diagnostics(self):
         cdef tsn_backend_diagnostics_t snapshot
+        self._ensure_running()
         _raise_on_error(tsn_backend_get_diagnostics(self._handle, &snapshot))
         return {
             "state": snapshot.state,
@@ -136,17 +157,9 @@ cdef class _Backend:
             "last_error": snapshot.last_error,
         }
 
-    def start(self, bytes initial_command):
-        cdef const char *data = initial_command
-        _raise_on_error(
-            tsn_backend_start(self._handle, <const uint8_t *>data, len(initial_command))
-        )
-
-    def stop(self):
-        _raise_on_error(tsn_backend_stop(self._handle))
-
     def write_command(self, bytes command):
         cdef const char *data = command
+        self._ensure_running()
         _raise_on_error(
             tsn_backend_write_command(self._handle, <const uint8_t *>data, len(command))
         )
@@ -155,6 +168,7 @@ cdef class _Backend:
         cdef bytes feedback = PyBytes_FromStringAndSize(NULL, self._feedback_size)
         cdef size_t feedback_size = 0
         cdef uint8_t available = 0
+        self._ensure_running()
         _raise_on_error(
             tsn_backend_read_feedback(
                 self._handle,
@@ -175,3 +189,26 @@ cdef class _Backend:
             raise RuntimeError("unexpected feedback size")
 
         return feedback
+
+
+cdef class _BackendRunningContext:
+    cdef _Backend _backend
+    cdef bytes _initial_command
+
+    def __cinit__(self, _Backend backend, bytes initial_command):
+        self._backend = backend
+        self._initial_command = initial_command
+
+    def __enter__(self):
+        self._backend._open(self._initial_command)
+        return self._backend
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            self._backend._close()
+        except BaseException as cleanup_error:
+            if exc_value is not None:
+                raise cleanup_error from exc_value
+            raise
+
+        return False
