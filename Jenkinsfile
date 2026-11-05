@@ -477,6 +477,7 @@ pipeline {
                                 docker {
                                     label ARM64_NODE
                                     image ARM64_MANYLINUX_IMAGE
+                                    args '-u root:root'
                                 }
                             }
                             environment {
