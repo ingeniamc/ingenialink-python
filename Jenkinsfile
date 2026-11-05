@@ -23,6 +23,7 @@ def LIN_DOCKER_TMP_PATH = "/tmp/ingenialink_python"
 def ARM64_NODE = 'arm64-worker'
 def ARM64_MANYLINUX_IMAGE = 'quay.io/pypa/manylinux_2_28_aarch64'
 def ARM64_DOCKER_TMP_PATH = '/tmp/ingenialink_python_arm64'
+def ARM64_PYTHON_EXECUTABLE = '/opt/python/cp311-cp311/bin/python'
 
 def DEFAULT_PYTHON_VERSION = "3.11"
 def ALL_PYTHON_VERSIONS = ["3.11", "3.12", "3.13", "3.14"] as Set
@@ -483,6 +484,7 @@ pipeline {
                             }
                             environment {
                                 VENV_WORKING_FOLDER = "${ARM64_DOCKER_TMP_PATH}"
+                                PATH+ARM64_PYTHON = '/opt/python/cp311-cp311/bin'
                             }
                             stages {
                                 stage('Move workspace') {
@@ -490,6 +492,11 @@ pipeline {
                                         script {
                                             venvManager.copyToWorkingFolder()
                                         }
+                                    }
+                                }
+                                stage('Install Poetry') {
+                                    steps {
+                                        sh "${ARM64_PYTHON_EXECUTABLE} -m pip install poetry==2.5.1"
                                     }
                                 }
                                 stage('Create virtual environments') {
@@ -500,7 +507,7 @@ pipeline {
                                                     pythonVersions: venvManager.defaultVenvNamesToVersion(
                                                         ARM64_TESTS.baseTestSession.runInVirtualEnvs
                                                     ),
-                                                    pythonExecutable: '/opt/python/cp311-cp311/bin/python'
+                                                    pythonExecutable: ARM64_PYTHON_EXECUTABLE
                                                 )
                                             }
                                         }
