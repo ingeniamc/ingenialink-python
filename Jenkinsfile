@@ -489,7 +489,6 @@ pipeline {
                             }
                             environment {
                                 VENV_WORKING_FOLDER = "${ARM64_DOCKER_TMP_PATH}"
-                                PATH = "${ARM64_PYTHON_BIN}:${env.PATH}"
                             }
                             stages {
                                 stage('Move workspace') {
@@ -503,6 +502,7 @@ pipeline {
                                 stage('Install Poetry') {
                                     steps {
                                         sh "${ARM64_PYTHON_EXECUTABLE} -m pip install poetry==2.5.1"
+                                        sh "ln -sf ${ARM64_PYTHON_BIN}/poetry /usr/local/bin/poetry"
                                     }
                                 }
                                 stage('Create virtual environments') {
