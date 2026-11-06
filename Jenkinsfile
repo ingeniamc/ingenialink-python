@@ -1,4 +1,4 @@
-@Library('cicd-lib@0.24') _
+@Library('cicd-lib@8f2d134d54f75c0154d440355370aa8b931e93db') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -184,6 +184,8 @@ pipeline {
             }
             steps {
                 script {
+                    cleanUntracked(excludePatterns: ['.venv*'])
+
                     // Determine which Python versions to run tests against based on branch and parameters
                     Set pythonVersions
                     if (env.BRANCH_NAME == 'master') {
