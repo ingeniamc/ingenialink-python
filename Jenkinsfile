@@ -1,4 +1,4 @@
-@Library('cicd-lib@bc76f39') _
+@Library('cicd-lib@d1aacf6a263da0e5d6dfcd84a14e7855ba40e101') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -19,6 +19,12 @@ def WIN_DOCKER_IMAGE = "ingeniacontainers.azurecr.io/win-python-builder:1.9"
 
 def WIN_DOCKER_TMP_PATH = "C:\\Users\\ContainerAdministrator\\ingenialink_python"
 def LIN_DOCKER_TMP_PATH = "/tmp/ingenialink_python"
+
+def ARM64_NODE = 'arm64-worker'
+def ARM64_MANYLINUX_IMAGE = 'quay.io/pypa/manylinux_2_28_aarch64'
+def ARM64_DOCKER_TMP_PATH = '/tmp/ingenialink_python_arm64'
+def ARM64_PYTHON_BIN = '/opt/python/cp311-cp311/bin'
+def ARM64_PYTHON_EXECUTABLE = "${ARM64_PYTHON_BIN}/python"
 
 def DEFAULT_PYTHON_VERSION = "3.11"
 def ALL_PYTHON_VERSIONS = ["3.11", "3.12", "3.13", "3.14"] as Set
@@ -62,6 +68,10 @@ def reassignFilePermissions() {
     }
 }
 
+def cleanWorkspace() {
+    isUnix() ? sh('git clean -fdx') : bat('git clean -fdx')
+}
+
 VEnvManager venvManager = new VEnvManager(
     pipeline: this,
     default_python_version: DEFAULT_PYTHON_VERSION,
@@ -76,7 +86,8 @@ TestSession TEST_SESSIONS = new TestSession(
     covFromSitePackages: false,
     startWiresharkTimeoutS: 10.0,
     importMode: "importlib",
-    setAttApiToken: true
+    setAttApiToken: true,
+    enableSetupCompatibilityCheck: false
 )
 TestSession HW_TEST_SESSIONS = TEST_SESSIONS.override()
 TestGroup CAN_TESTS = testManager.createGroup("CAN_TEST_SESSIONS", HW_TEST_SESSIONS.override())
@@ -84,6 +95,13 @@ TestGroup ETH_TESTS = testManager.createGroup("ETH_TEST_SESSIONS", HW_TEST_SESSI
 TestGroup ECAT_TESTS = testManager.createGroup("ECAT_TEST_SESSIONS", HW_TEST_SESSIONS.override()) // Wireshark logging is injected later based on parameter
 TestGroup LINUX_DOCKER_TESTS = testManager.createGroup("LINUX_DOCKER_TEST_SESSIONS", TEST_SESSIONS.override())
 TestGroup WIN_DOCKER_TESTS = testManager.createGroup("WIN_DOCKER_TEST_SESSIONS", TEST_SESSIONS.override())
+TestGroup ARM64_TESTS = testManager.createGroup(
+    "ARM64_TEST_SESSIONS",
+    TEST_SESSIONS.override(
+        covFromSitePackages: true,
+        importMode: "append",
+    )
+)
 
 
 /*
@@ -215,6 +233,11 @@ pipeline {
                         useTimeline: PyTestParams.readValue(params, 'timeline', env, currentBuild),
                         useProfilers: PyTestParams.readValue(params, 'profilers', env, currentBuild)
                     )
+                    ARM64_TESTS.baseTestSession.setAttributeInCascade(
+                        runInVirtualEnvs: venvManager.pythonVersionsToDefaultVenvNames(
+                            [DEFAULT_PYTHON_VERSION] as Set
+                        )
+                    )
 
                     // Configure if ECAT and ETH sessions use Wireshark logging based on parameter
                     def wiresharkLogging = PyTestParams.readValue(params, 'wiresharkLogging', env, currentBuild)
@@ -269,6 +292,11 @@ pipeline {
                         uid: "no_pcap",
                         markers: PyTestManager.markersExcludeString(["virtual", "pcap"] + HARDWARE_MARKERS),
                         stageName: "Unit Tests (Windows)")
+
+                    ARM64_TESTS.addSession(
+                        uid: "no_pcap",
+                        markers: PyTestManager.markersExcludeString(HARDWARE_MARKERS + ["virtual", "pcap", "no_pcap"]),
+                        stageName: "Unit Tests (ARM64)")
 
                     testManager.echoTestGroupsSummary()
                     testManager.collectTestsForDashboard()
@@ -354,6 +382,7 @@ pipeline {
                         stage('Move workspace') {
                             steps {
                                 script {
+                                    cleanWorkspace()
                                     venvManager.copyToWorkingFolder()
                                 }
                             }
@@ -445,6 +474,141 @@ pipeline {
                     post {
                         always {
                             reassignFilePermissions()
+                        }
+                    }
+                }
+                stage('ARM64 manylinux wheel') {
+                    agent none
+                    stages {
+                        stage('Build and test ARM64 wheel') {
+                            agent {
+                                docker {
+                                    label ARM64_NODE
+                                    image ARM64_MANYLINUX_IMAGE
+                                    args '-u root:root'
+                                }
+                            }
+                            environment {
+                                VENV_WORKING_FOLDER = "${ARM64_DOCKER_TMP_PATH}"
+                            }
+                            stages {
+                                stage('Move workspace') {
+                                    steps {
+                                        script {
+                                            cleanWorkspace()
+                                            venvManager.copyToWorkingFolder()
+                                        }
+                                    }
+                                }
+                                stage('Install Poetry') {
+                                    steps {
+                                        sh "${ARM64_PYTHON_EXECUTABLE} -m pip install poetry==2.5.1"
+                                        sh "ln -sf ${ARM64_PYTHON_BIN}/poetry /usr/local/bin/poetry"
+                                    }
+                                }
+                                stage('Create virtual environments') {
+                                    steps {
+                                        script {
+                                            withGithubCredentials {
+                                                venvManager.createPoetryEnvironments(
+                                                    pythonVersions: venvManager.defaultVenvNamesToVersion(
+                                                        ARM64_TESTS.baseTestSession.runInVirtualEnvs
+                                                    ),
+                                                    pythonExecutable: ARM64_PYTHON_EXECUTABLE
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                stage('Build ARM64 wheel') {
+                                    steps {
+                                        script {
+                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                                venv.run('poetry run poe build')
+                                                venv.run('poetry run poe repair-wheel')
+                                                venv.run('rm dist/*linux_aarch64.whl')
+                                            }
+
+                                            venvManager.copyFromWorkingFolder('dist/')
+                                        }
+                                        archiveArtifacts(
+                                            artifacts: 'dist/*manylinux_2_28_aarch64.whl',
+                                            fingerprint: true
+                                        )
+                                    }
+                                }
+
+                                stage('Install ARM64 wheel') {
+                                    steps {
+                                        script {
+                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                                // Venvs are created with --without-pip, so bootstrap pip first
+                                                venv.run('python -m ensurepip')
+                                                venv.run(
+                                                    'python -m pip install ingenialink --force-reinstall --no-deps ' +
+                                                    '--no-index --find-links dist'
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                stage('Run ARM64 unit tests') {
+                                    when {
+                                        expression {
+                                            ARM64_TESTS.anyShouldRun()
+                                        }
+                                    }
+                                    steps {
+                                        script {
+                                            ARM64_TESTS.runTestStages()
+                                        }
+                                    }
+                                }
+                                stage('Stash ARM64 wheel') {
+                                    when {
+                                        expression {
+                                            ARM64_TESTS.anyShouldRun()
+                                        }
+                                    }
+                                    steps {
+                                        stash(
+                                            name: 'publish-files-arm64',
+                                            includes: 'dist/*manylinux_2_28_aarch64.whl'
+                                        )
+                                    }
+                                }
+                            }
+                            post {
+                                always {
+                                    reassignFilePermissions()
+                                }
+                            }
+                        }
+                        stage('Publish ARM64 wheel') {
+                            when {
+                                beforeAgent true
+                                expression {
+                                    ARM64_TESTS.anyShouldRun()
+                                }
+                            }
+                            agent {
+                                docker {
+                                    label 'lin-worker'
+                                    image LIN_DOCKER_IMAGE
+                                    args '-u root:root'
+                                }
+                            }
+                            steps {
+                                script {
+                                    cleanWorkspace()
+                                }
+
+                                unstash 'publish-files-arm64'
+
+                                publishNovantaPyPi(
+                                    'dist/*manylinux_2_28_aarch64.whl'
+                                )
+                            }
                         }
                     }
                 }
