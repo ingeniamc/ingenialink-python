@@ -1,4 +1,4 @@
-@Library('cicd-lib@bc76f39') _
+@Library('cicd-lib@d1aacf6a263da0e5d6dfcd84a14e7855ba40e101') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -23,6 +23,8 @@ def LIN_DOCKER_TMP_PATH = "/tmp/ingenialink_python"
 def ARM64_NODE = 'arm64-worker'
 def ARM64_MANYLINUX_IMAGE = 'quay.io/pypa/manylinux_2_28_aarch64'
 def ARM64_DOCKER_TMP_PATH = '/tmp/ingenialink_python_arm64'
+def ARM64_PYTHON_BIN = '/opt/python/cp311-cp311/bin'
+def ARM64_PYTHON_EXECUTABLE = "${ARM64_PYTHON_BIN}/python"
 
 def DEFAULT_PYTHON_VERSION = "3.11"
 def ALL_PYTHON_VERSIONS = ["3.11", "3.12", "3.13", "3.14"] as Set
@@ -80,7 +82,8 @@ TestSession TEST_SESSIONS = new TestSession(
     covFromSitePackages: false,
     startWiresharkTimeoutS: 10.0,
     importMode: "importlib",
-    setAttApiToken: true
+    setAttApiToken: true,
+    enableSetupCompatibilityCheck: false
 )
 TestSession HW_TEST_SESSIONS = TEST_SESSIONS.override()
 TestGroup CAN_TESTS = testManager.createGroup("CAN_TEST_SESSIONS", HW_TEST_SESSIONS.override())
@@ -477,6 +480,7 @@ pipeline {
                                 docker {
                                     label ARM64_NODE
                                     image ARM64_MANYLINUX_IMAGE
+                                    args '-u root:root'
                                 }
                             }
                             environment {
@@ -490,6 +494,12 @@ pipeline {
                                         }
                                     }
                                 }
+                                stage('Install Poetry') {
+                                    steps {
+                                        sh "${ARM64_PYTHON_EXECUTABLE} -m pip install poetry==2.5.1"
+                                        sh "test -x ${ARM64_PYTHON_BIN}/poetry && ln -sf ${ARM64_PYTHON_BIN}/poetry /usr/local/bin/poetry"
+                                    }
+                                }
                                 stage('Create virtual environments') {
                                     steps {
                                         script {
@@ -497,7 +507,8 @@ pipeline {
                                                 venvManager.createPoetryEnvironments(
                                                     pythonVersions: venvManager.defaultVenvNamesToVersion(
                                                         ARM64_TESTS.baseTestSession.runInVirtualEnvs
-                                                    )
+                                                    ),
+                                                    pythonExecutable: ARM64_PYTHON_EXECUTABLE
                                                 )
                                             }
                                         }
