@@ -68,6 +68,10 @@ def reassignFilePermissions() {
     }
 }
 
+def cleanWorkspace() {
+    isUnix() ? sh('git clean -fdx') : bat('git clean -fdx')
+}
+
 VEnvManager venvManager = new VEnvManager(
     pipeline: this,
     default_python_version: DEFAULT_PYTHON_VERSION,
@@ -490,6 +494,7 @@ pipeline {
                                 stage('Move workspace') {
                                     steps {
                                         script {
+                                            cleanWorkspace()
                                             venvManager.copyToWorkingFolder()
                                         }
                                     }
@@ -594,6 +599,10 @@ pipeline {
                                 }
                             }
                             steps {
+                                script {
+                                    cleanWorkspace()
+                                }
+
                                 unstash 'publish-files-arm64'
 
                                 publishNovantaPyPi(
