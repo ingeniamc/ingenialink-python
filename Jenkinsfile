@@ -1,4 +1,4 @@
-@Library('cicd-lib@CIT-970-recursive-workspace-cleanup') _
+@Library('cicd-lib@8f2d134d54f75c0154d440355370aa8b931e93db') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
