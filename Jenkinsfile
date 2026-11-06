@@ -489,6 +489,7 @@ pipeline {
                             }
                             environment {
                                 VENV_WORKING_FOLDER = "${ARM64_DOCKER_TMP_PATH}"
+                                PATH+ARM64_PYTHON = "${ARM64_PYTHON_BIN}"
                             }
                             stages {
                                 stage('Move workspace') {
@@ -502,7 +503,6 @@ pipeline {
                                 stage('Install Poetry') {
                                     steps {
                                         sh "${ARM64_PYTHON_EXECUTABLE} -m pip install poetry==2.5.1"
-                                        sh "test -x ${ARM64_PYTHON_BIN}/poetry && ln -sf ${ARM64_PYTHON_BIN}/poetry /usr/local/bin/poetry"
                                     }
                                 }
                                 stage('Create virtual environments') {
@@ -522,7 +522,6 @@ pipeline {
                                 stage('Build ARM64 wheel') {
                                     steps {
                                         script {
-                                            venvManager.runInWorkingFolder('rm -rf dist')
                                             venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
                                                 venv.run('poetry run poe build')
                                                 venv.run('poetry run poe repair-wheel')
@@ -543,7 +542,7 @@ pipeline {
                                         script {
                                             venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
                                                 // Venvs are created with --without-pip, so bootstrap pip first
-                                                venv.run('python -m ensurepip --upgrade')
+                                                venv.run('python -m ensurepip')
                                                 venv.run(
                                                     'python -m pip install ingenialink --force-reinstall --no-deps ' +
                                                     '--no-index --find-links dist'
