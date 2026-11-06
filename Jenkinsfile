@@ -382,6 +382,7 @@ pipeline {
                         stage('Move workspace') {
                             steps {
                                 script {
+                                    cleanWorkspace()
                                     venvManager.copyToWorkingFolder()
                                 }
                             }
