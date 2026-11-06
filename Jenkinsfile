@@ -1,4 +1,4 @@
-@Library('cicd-lib@0.24') _
+@Library('cicd-lib@CIT-970-recursive-workspace-cleanup') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -184,6 +184,8 @@ pipeline {
             }
             steps {
                 script {
+                    cleanUntracked(excludePatterns: ['.venv*'])
+
                     // Determine which Python versions to run tests against based on branch and parameters
                     Set pythonVersions
                     if (env.BRANCH_NAME == 'master') {
