@@ -526,6 +526,8 @@ pipeline {
                                     steps {
                                         script {
                                             venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                                // Venvs are created with --without-pip, so bootstrap pip first
+                                                venv.run('python -m ensurepip --upgrade')
                                                 venv.run(
                                                     'python -m pip install ingenialink --force-reinstall --no-deps ' +
                                                     '--no-index --find-links dist'
