@@ -489,7 +489,7 @@ pipeline {
                             }
                             environment {
                                 VENV_WORKING_FOLDER = "${ARM64_DOCKER_TMP_PATH}"
-                                PATH+ARM64_PYTHON = "${ARM64_PYTHON_BIN}"
+                                PATH = "${ARM64_PYTHON_BIN}:${env.PATH}"
                             }
                             stages {
                                 stage('Move workspace') {
