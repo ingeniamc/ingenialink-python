@@ -28,3 +28,4 @@ jobs:
         with:
           commitStatusContext: pr-checkboxes
           requireChecklist: false
+          skipDescriptionRegex: '<!-- rebase-check -->'

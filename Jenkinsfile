@@ -1,4 +1,4 @@
-@Library('cicd-lib@d1aacf6a263da0e5d6dfcd84a14e7855ba40e101') _
+@Library('cicd-lib@5a17b66') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -62,12 +62,6 @@ def withGithubCredentials = { Closure body ->
 /* List of markers that require hardware */
 def HARDWARE_MARKERS = ["ethernet", "ethercat", "canopen", "multislave", "fsoe", "eoe"]
 
-def reassignFilePermissions() {
-    if (isUnix()) {
-        sh 'chmod -R 777 .'
-    }
-}
-
 def cleanWorkspace() {
     isUnix() ? sh('git clean -fdx') : bat('git clean -fdx')
 }
@@ -87,7 +81,7 @@ TestSession TEST_SESSIONS = new TestSession(
     startWiresharkTimeoutS: 10.0,
     importMode: "importlib",
     setAttApiToken: true,
-    enableSetupCompatibilityCheck: false
+    enableSetupCompatibilityCheck: true,
 )
 TestSession HW_TEST_SESSIONS = TEST_SESSIONS.override()
 TestGroup CAN_TESTS = testManager.createGroup("CAN_TEST_SESSIONS", HW_TEST_SESSIONS.override())
@@ -193,7 +187,6 @@ pipeline {
                 docker {
                     label 'lin-worker'
                     image LIN_DOCKER_IMAGE
-                    args '-u root:root'
                 }
             }
             environment {
@@ -201,6 +194,8 @@ pipeline {
             }
             steps {
                 script {
+                    cleanUntracked(excludePatterns: ['.venv*'])
+
                     // Determine which Python versions to run tests against based on branch and parameters
                     Set pythonVersions
                     if (env.BRANCH_NAME == 'master') {
@@ -300,13 +295,9 @@ pipeline {
 
                     testManager.echoTestGroupsSummary()
                     testManager.collectTestsForDashboard()
-                    testManager.generateTestDashboard()
                     testManager.resolveSessions()
-                }
-            }
-            post {
-                always {
-                    reassignFilePermissions()
+                    testManager.calculateSelectionCoverage()
+                    testManager.generateTestDashboard()
                 }
             }
         }
@@ -361,7 +352,6 @@ pipeline {
                         docker {
                             label 'lin-worker'
                             image LIN_DOCKER_IMAGE
-                            args '-u root:root'
                         }
                     }
                     environment {
@@ -471,11 +461,6 @@ pipeline {
                             }
                         }
                     }
-                    post {
-                        always {
-                            reassignFilePermissions()
-                        }
-                    }
                 }
                 stage('ARM64 manylinux wheel') {
                     agent none
@@ -578,11 +563,6 @@ pipeline {
                                     }
                                 }
                             }
-                            post {
-                                always {
-                                    reassignFilePermissions()
-                                }
-                            }
                         }
                         stage('Publish ARM64 wheel') {
                             when {
@@ -595,7 +575,6 @@ pipeline {
                                 docker {
                                     label 'lin-worker'
                                     image LIN_DOCKER_IMAGE
-                                    args '-u root:root'
                                 }
                             }
                             steps {
