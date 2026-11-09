@@ -34,7 +34,11 @@ class Timespec(ctypes.Structure):
 
 @pytest.fixture(scope="module")
 def timespec_library(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ctypes.CDLL]:
-    """Compile tsn_timespec.c into a shared library and load it."""
+    """Compile tsn_timespec.c into a shared library and load it.
+
+    Yields:
+        The loaded shared library with the timespec signatures declared.
+    """
     compiler = shutil.which("cc") or shutil.which("gcc")
     if compiler is None:
         pytest.skip("A C compiler is required to build the timespec helpers.")
@@ -83,7 +87,11 @@ def _declare_signatures(library: ctypes.CDLL) -> None:
 
 
 def _ts(seconds: int, nanoseconds: int = 0) -> Timespec:
-    """Build a normalized timespec from seconds and nanoseconds."""
+    """Build a normalized timespec from seconds and nanoseconds.
+
+    Returns:
+        The timespec built from the given values.
+    """
     return Timespec(seconds, nanoseconds)
 
 

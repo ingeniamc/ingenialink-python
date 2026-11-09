@@ -5,7 +5,6 @@ from __future__ import annotations
 import platform
 import sys
 import time
-from collections.abc import Callable, Iterator
 from contextlib import ExitStack
 from importlib import import_module
 from typing import TYPE_CHECKING, cast
@@ -15,6 +14,8 @@ import pytest
 from ingenialink.tsn.diagnostics import BackendDiagnostics
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from ingenialink.tsn._native import _Backend
 
 
@@ -42,7 +43,11 @@ ERROR_OK = 0
 
 @pytest.fixture
 def backend_class() -> type[_Backend]:
-    """Return the native backend type on supported platforms."""
+    """Return the native backend type on supported platforms.
+
+    Returns:
+        The native ``_Backend`` class.
+    """
     if not IS_LINUX_AARCH64:
         pytest.skip("The TSN native extension is available only on Linux AArch64.")
 
@@ -52,7 +57,11 @@ def backend_class() -> type[_Backend]:
 
 @pytest.fixture
 def backend_factory(backend_class: type[_Backend]) -> Callable[..., _Backend]:
-    """Create unentered backends; native resources exist only inside running()."""
+    """Create unentered backends; native resources exist only inside running().
+
+    Returns:
+        A factory that builds a new unentered backend on each call.
+    """
 
     def create(command_size: int, feedback_size: int, cycle_period_ns: int) -> _Backend:
         return backend_class(command_size, feedback_size, cycle_period_ns)
@@ -64,7 +73,11 @@ def backend_factory(backend_class: type[_Backend]) -> Callable[..., _Backend]:
 def backend(
     backend_factory: Callable[..., _Backend],
 ) -> _Backend:
-    """Create a stopped backend with the standard test configuration."""
+    """Create a stopped backend with the standard test configuration.
+
+    Returns:
+        A stopped backend built with the standard test sizes and period.
+    """
     return backend_factory(
         COMMAND_SIZE,
         FEEDBACK_SIZE,
@@ -124,9 +137,8 @@ def test_running_rejects_invalid_creation_arguments(
     """Verify that zero-valued creation arguments fail on context entry without a handle."""
     backend = backend_class(command_size, feedback_size, cycle_period_ns)
 
-    with pytest.raises(ValueError, match="invalid argument"):
-        with backend.running(bytes(command_size)):
-            pass
+    with pytest.raises(ValueError, match="invalid argument"), backend.running(bytes(command_size)):
+        pass
 
     with pytest.raises(RuntimeError, match="backend is not running"):
         _ = backend.state
@@ -197,9 +209,8 @@ def test_running_rejects_incorrect_command_size(
     command: bytes,
 ) -> None:
     """Verify that entering the context rejects initial commands with an incorrect size."""
-    with pytest.raises(RuntimeError, match="invalid buffer size"):
-        with backend.running(command):
-            pass
+    with pytest.raises(RuntimeError, match="invalid buffer size"), backend.running(command):
+        pass
 
     with pytest.raises(RuntimeError, match="backend is not running"):
         _ = backend.state
@@ -207,9 +218,8 @@ def test_running_rejects_incorrect_command_size(
 
 def test_backend_can_run_after_failed_context_entry(backend: _Backend) -> None:
     """Verify that a recoverable entry failure does not poison later sessions."""
-    with pytest.raises(RuntimeError, match="invalid buffer size"):
-        with backend.running(b""):
-            pass
+    with pytest.raises(RuntimeError, match="invalid buffer size"), backend.running(b""):
+        pass
 
     with backend.running(bytes(COMMAND_SIZE)):
         assert backend.state == STATE_RUNNING
@@ -219,9 +229,9 @@ def test_nested_running_context_is_rejected(running_backend: _Backend) -> None:
     """Keep the active worker running when a nested context is rejected."""
     before = running_backend.diagnostics
 
-    with pytest.raises(RuntimeError, match="active native handle"):
-        with running_backend.running(_uniform_payload(COMMAND_SIZE, 0xA5)):
-            pass
+    session = running_backend.running(_uniform_payload(COMMAND_SIZE, 0xA5))
+    with pytest.raises(RuntimeError, match="active native handle"), session:
+        pass
 
     after = running_backend.diagnostics
     assert running_backend.state == STATE_RUNNING
@@ -296,7 +306,11 @@ def test_running_instances_are_independent(backend_factory: Callable[..., _Backe
 
 
 def _uniform_payload(size: int, value: int) -> bytes:
-    """Create a fixed-size payload filled with one byte value."""
+    """Create a fixed-size payload filled with one byte value.
+
+    Returns:
+        The payload bytes of the requested size.
+    """
     return bytes([value]) * size
 
 
@@ -339,7 +353,11 @@ def test_read_feedback_returns_none_without_publication(running_backend: _Backen
 
 
 def _instance_value(index: int, round_index: int) -> int:
-    """Return a deterministic byte value for one instance and stress round."""
+    """Return a deterministic byte value for one instance and stress round.
+
+    Returns:
+        The byte value for the given instance and round.
+    """
     return (index * 61 + round_index) % 256
 
 
@@ -356,9 +374,9 @@ def test_command_update_count_is_per_running_context(backend: _Backend) -> None:
 
 def test_synchronous_errors_do_not_change_last_error(running_backend: _Backend) -> None:
     """Verify that synchronous errors do not change the last asynchronous error."""
-    with pytest.raises(RuntimeError, match="active native handle"):
-        with running_backend.running(bytes(COMMAND_SIZE)):
-            pass
+    session = running_backend.running(bytes(COMMAND_SIZE))
+    with pytest.raises(RuntimeError, match="active native handle"), session:
+        pass
     with pytest.raises(RuntimeError, match="invalid buffer size"):
         running_backend.write_command(bytes(COMMAND_SIZE + 1))
 
@@ -412,9 +430,9 @@ def test_repeated_running_sessions_with_cycle_activity(backend_class: type[_Back
 
 def test_running_context_cleans_up_after_body_exception(backend: _Backend) -> None:
     """Verify that body exceptions propagate after cleanup and allow reuse."""
-    with pytest.raises(RuntimeError, match="application failure"):
-        with backend.running(bytes(COMMAND_SIZE)):
-            raise RuntimeError("application failure")
+    session = backend.running(bytes(COMMAND_SIZE))
+    with pytest.raises(RuntimeError, match="application failure"), session:
+        raise RuntimeError("application failure")
 
     with pytest.raises(RuntimeError, match="backend is not running"):
         _ = backend.state
