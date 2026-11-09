@@ -470,7 +470,6 @@ pipeline {
                                 docker {
                                     label ARM64_NODE
                                     image ARM64_MANYLINUX_IMAGE
-                                    args '-u root:root'
                                 }
                             }
                             environment {
@@ -563,11 +562,6 @@ pipeline {
                                     }
                                 }
                             }
-                            post {
-                                always {
-                                    reassignFilePermissions()
-                                }
-                            }
                         }
                         stage('Publish ARM64 wheel') {
                             when {
@@ -580,7 +574,6 @@ pipeline {
                                 docker {
                                     label 'lin-worker'
                                     image LIN_DOCKER_IMAGE
-                                    args '-u root:root'
                                 }
                             }
                             steps {
