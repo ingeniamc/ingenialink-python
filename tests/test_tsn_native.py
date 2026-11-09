@@ -4,7 +4,6 @@ from importlib import import_module
 
 import pytest
 
-
 IS_LINUX_AARCH64 = sys.platform.startswith("linux") and platform.machine().lower() == "aarch64"
 
 
