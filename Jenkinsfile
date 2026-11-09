@@ -87,7 +87,7 @@ TestSession TEST_SESSIONS = new TestSession(
     startWiresharkTimeoutS: 10.0,
     importMode: "importlib",
     setAttApiToken: true,
-    enableSetupCompatibilityCheck: false
+    enableSetupCompatibilityCheck: true,
 )
 TestSession HW_TEST_SESSIONS = TEST_SESSIONS.override()
 TestGroup CAN_TESTS = testManager.createGroup("CAN_TEST_SESSIONS", HW_TEST_SESSIONS.override())
@@ -201,6 +201,8 @@ pipeline {
             }
             steps {
                 script {
+                    cleanUntracked(excludePatterns: ['.venv*'])
+
                     // Determine which Python versions to run tests against based on branch and parameters
                     Set pythonVersions
                     if (env.BRANCH_NAME == 'master') {
@@ -300,8 +302,9 @@ pipeline {
 
                     testManager.echoTestGroupsSummary()
                     testManager.collectTestsForDashboard()
-                    testManager.generateTestDashboard()
                     testManager.resolveSessions()
+                    testManager.calculateSelectionCoverage()
+                    testManager.generateTestDashboard()
                 }
             }
             post {
