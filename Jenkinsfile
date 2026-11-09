@@ -62,12 +62,6 @@ def withGithubCredentials = { Closure body ->
 /* List of markers that require hardware */
 def HARDWARE_MARKERS = ["ethernet", "ethercat", "canopen", "multislave", "fsoe", "eoe"]
 
-def reassignFilePermissions() {
-    if (isUnix()) {
-        sh 'chmod -R 777 .'
-    }
-}
-
 def cleanWorkspace() {
     isUnix() ? sh('git clean -fdx') : bat('git clean -fdx')
 }
@@ -193,7 +187,6 @@ pipeline {
                 docker {
                     label 'lin-worker'
                     image LIN_DOCKER_IMAGE
-                    args '-u root:root'
                 }
             }
             environment {
@@ -307,11 +300,6 @@ pipeline {
                     testManager.generateTestDashboard()
                 }
             }
-            post {
-                always {
-                    reassignFilePermissions()
-                }
-            }
         }
 
         stage('Build and Tests') {
@@ -364,7 +352,6 @@ pipeline {
                         docker {
                             label 'lin-worker'
                             image LIN_DOCKER_IMAGE
-                            args '-u root:root'
                         }
                     }
                     environment {
@@ -472,11 +459,6 @@ pipeline {
                             steps {
                                 publishDistExt('_docs', DISTEXT_PROJECT_DIR, true)
                             }
-                        }
-                    }
-                    post {
-                        always {
-                            reassignFilePermissions()
                         }
                     }
                 }
