@@ -75,6 +75,12 @@ struct tsn_backend {
     /** Latest complete command payload owned by the backend, protected by mutex. */
     uint8_t *command_buffer;
 
+    /**
+     * Private copy of command_buffer taken under the mutex at the start of each
+     * cycle. Only the worker accesses it, so sendto() can read it without the mutex.
+     */
+    uint8_t *command_snapshot_buffer;
+
     /** Fixed command payload size in bytes. */
     size_t command_size;
 
@@ -99,6 +105,12 @@ struct tsn_backend {
     /** Number of scheduled cycle ticks skipped after late wake-ups. */
     uint64_t missed_cycle_count;
 
+    /** Number of complete command datagrams successfully sent. */
+    uint64_t transmitted_payload_count;
+
+    /** Number of fatal socket I/O errors observed by the worker. */
+    uint64_t socket_error_count;
+
     /** Latest asynchronous or internal worker error. */
     tsn_backend_error_t last_error;
 };
@@ -110,6 +122,7 @@ struct tsn_backend {
 static void free_instance(tsn_backend_t *backend)
 {
     free(backend->feedback_buffer);
+    free(backend->command_snapshot_buffer);
     free(backend->command_buffer);
     free(backend);
 }
@@ -309,17 +322,77 @@ static void worker_fail(tsn_backend_t *backend, tsn_backend_error_t error)
 }
 
 /**
- * Records one executed cycle.
- *
- * The caller must hold the mutex.
+ * Sends the snapshot as one datagram to the configured remote endpoint. Called
+ * without the mutex held. EINTR is retried with the same snapshot. Any other
+ * error, and any short send, is reported as a failure. EAGAIN is not retried, so
+ * the worker never busy-loops.
  */
-static void run_cycle_locked(tsn_backend_t *backend)
+static bool send_command_snapshot(const tsn_backend_t *backend, int descriptor)
 {
-    backend->cycle_count += 1;
+    ssize_t sent;
+
+    do {
+        sent = sendto(
+            descriptor,
+            backend->command_snapshot_buffer,
+            backend->command_size,
+            0,
+            (const struct sockaddr *)&backend->remote_endpoint,
+            sizeof(backend->remote_endpoint)
+        );
+    } while (sent < 0 && errno == EINTR);
+
+    return sent >= 0 && (size_t)sent == backend->command_size;
 }
 
 /**
- * Worker entry point. Holds the mutex except while waiting. Runs the first cycle
+ * Runs one worker cycle. Caller must hold the mutex.
+ *
+ * Copies the latest command into the snapshot while holding the mutex, counts the
+ * executed cycle, releases the mutex for sendto(), and reacquires it to record the
+ * send result. A successful send increments transmitted_payload_count. A failed
+ * send increments socket_error_count and stops the worker with
+ * TSN_BACKEND_ERROR_SEND; transmitted_payload_count is not incremented.
+ *
+ * Returns TSN_BACKEND_OK with the mutex held. Returns TSN_BACKEND_ERROR_SYNC when
+ * the mutex could not be reacquired; the mutex is then not held and the caller
+ * must exit without accessing shared state.
+ */
+static tsn_backend_error_t run_cycle(tsn_backend_t *backend)
+{
+    int descriptor = backend->socket_fd;
+    bool sent;
+
+    memcpy(backend->command_snapshot_buffer, backend->command_buffer, backend->command_size);
+    backend->cycle_count = add_saturating_u64(backend->cycle_count, 1U);
+
+    if (pthread_mutex_unlock(&backend->mutex) != 0) {
+        /* The mutex is still held here, so the failure is recorded and the worker exits normally. */
+        worker_fail(backend, TSN_BACKEND_ERROR_SYNC);
+        return TSN_BACKEND_OK;
+    }
+
+    sent = send_command_snapshot(backend, descriptor);
+
+    if (pthread_mutex_lock(&backend->mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+
+    if (sent) {
+        backend->transmitted_payload_count = add_saturating_u64(
+            backend->transmitted_payload_count,
+            1U
+        );
+    } else {
+        backend->socket_error_count = add_saturating_u64(backend->socket_error_count, 1U);
+        worker_fail(backend, TSN_BACKEND_ERROR_SEND);
+    }
+    return TSN_BACKEND_OK;
+}
+
+/**
+ * Worker entry point. Holds the mutex while accessing shared state and releases it
+ * while waiting or sending the command snapshot. Runs the first cycle
  * immediately, then runs later cycles on absolute CLOCK_MONOTONIC deadlines. Late
  * wake-ups skip stale ticks, which are counted but not replayed. Exits after a
  * stop request or an internal failure.
@@ -331,6 +404,7 @@ static void *worker_main(void *argument)
     struct timespec now;
     tsn_backend_error_t outcome = TSN_BACKEND_OK;
     uint64_t skipped_ticks = 0U;
+    tsn_backend_error_t cycle_error;
     int result;
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
@@ -343,7 +417,10 @@ static void *worker_main(void *argument)
         return (void *)(uintptr_t)TSN_BACKEND_ERROR_THREAD;
     }
 
-    run_cycle_locked(backend);
+    cycle_error = run_cycle(backend);
+    if (cycle_error != TSN_BACKEND_OK) {
+        return (void *)(uintptr_t)cycle_error;
+    }
     if (!tsn_timespec_add_ns(&deadline, backend->cycle_period_ns)) {
         worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
         pthread_mutex_unlock(&backend->mutex);
@@ -370,7 +447,10 @@ static void *worker_main(void *argument)
                 break;
             }
             backend->missed_cycle_count = add_saturating_u64(backend->missed_cycle_count, skipped_ticks);
-            run_cycle_locked(backend);
+            cycle_error = run_cycle(backend);
+            if (cycle_error != TSN_BACKEND_OK) {
+                return (void *)(uintptr_t)cycle_error;
+            }
         } else if (result != 0) {
             outcome = TSN_BACKEND_ERROR_SYNC;
             worker_fail(backend, outcome);
@@ -492,6 +572,12 @@ tsn_backend_error_t tsn_backend_create(
 
     instance->command_buffer = calloc(1, command_size);
     if (instance->command_buffer == NULL) {
+        free_instance(instance);
+        return TSN_BACKEND_ERROR_ALLOCATION;
+    }
+
+    instance->command_snapshot_buffer = calloc(1, command_size);
+    if (instance->command_snapshot_buffer == NULL) {
         free_instance(instance);
         return TSN_BACKEND_ERROR_ALLOCATION;
     }
@@ -750,6 +836,8 @@ tsn_backend_error_t tsn_backend_get_diagnostics(
     diagnostics->command_update_count = backend->command_update_count;
     diagnostics->feedback_update_count = backend->feedback_update_count;
     diagnostics->missed_cycle_count = backend->missed_cycle_count;
+    diagnostics->transmitted_payload_count = backend->transmitted_payload_count;
+    diagnostics->socket_error_count = backend->socket_error_count;
     diagnostics->last_error = backend->last_error;
     pthread_mutex_unlock(backend_mutex(backend));
     return TSN_BACKEND_OK;
@@ -780,6 +868,8 @@ const char *tsn_backend_error_string(tsn_backend_error_t error)
         return "socket bind failed";
     case TSN_BACKEND_ERROR_SOCKET_CLEANUP:
         return "socket cleanup failed";
+    case TSN_BACKEND_ERROR_SEND:
+        return "socket send failed";
     default:
         return "unknown backend error";
     }

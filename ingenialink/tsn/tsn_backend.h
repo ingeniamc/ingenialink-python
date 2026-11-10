@@ -61,7 +61,13 @@ typedef enum {
      * Closing the UDP socket failed after the worker was joined. Returned by
      * tsn_backend_stop(). The socket is released from the backend regardless.
      */
-    TSN_BACKEND_ERROR_SOCKET_CLEANUP
+    TSN_BACKEND_ERROR_SOCKET_CLEANUP,
+
+    /**
+    * The worker failed to send a command datagram. Stored in last_error by the
+    * worker. The backend stays RUNNING until stop() or destroy() joins the worker.
+    */
+    TSN_BACKEND_ERROR_SEND
 } tsn_backend_error_t;
 
 /**
@@ -149,6 +155,12 @@ typedef struct {
      */
     uint64_t missed_cycle_count;
 
+    /** Number of complete command datagrams successfully sent. */
+    uint64_t transmitted_payload_count;
+
+    /** Number of fatal socket I/O errors observed by the worker. */
+    uint64_t socket_error_count;
+
     /**
      * Latest asynchronous or internal worker error.
      * Synchronous API errors do not update this field.
@@ -233,7 +245,8 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
  *
  * @note On success, exactly one worker is created, the state becomes RUNNING,
- *       and command_update_count is incremented.
+ *       and command_update_count is incremented. The first cycle sends
+ *       initial_command as one datagram to the remote endpoint.
  * @note The UDP socket is created, configured as non-blocking, and bound to the
  *       local endpoint while the backend is STARTING, before the worker is
  *       created. A socket or bind failure returns TSN_BACKEND_ERROR_SOCKET or
@@ -296,7 +309,8 @@ tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
  * and STOPPED reject the write with TSN_BACKEND_ERROR_INVALID_STATE.
  *
  * @note A successful call increments command_update_count. A failed call leaves
- *       the command buffer and counter unchanged.
+ *       the command buffer and counter unchanged. The worker sends the latest
+ *       payload once per cycle, so the update reaches the wire on a later cycle.
  */
 tsn_backend_error_t tsn_backend_write_command(
     tsn_backend_t *backend,

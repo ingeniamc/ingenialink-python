@@ -583,3 +583,186 @@ def test_running_context_cleans_up_after_body_exception(backend: _Backend) -> No
 
     with backend.running(bytes(COMMAND_SIZE)):
         assert backend.state == STATE_RUNNING
+
+
+def _open_receiver() -> socket.socket:
+    """Open an IPv6 loopback UDP receiver on an ephemeral port.
+
+    Returns:
+        A bound receiver socket with a short receive timeout.
+    """
+    receiver = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    receiver.bind((REMOTE_ADDRESS, 0))
+    receiver.settimeout(WAIT_TIMEOUT_S)
+    return receiver
+
+
+def _drain(receiver: socket.socket) -> list[bytes]:
+    """Collect every datagram already queued on the receiver.
+
+    Returns:
+        The datagram payloads in arrival order.
+    """
+    receiver.settimeout(POLL_INTERVAL_S * 50)
+    datagrams: list[bytes] = []
+    try:
+        while True:
+            datagrams.append(receiver.recv(COMMAND_SIZE * 2))
+    except TimeoutError:
+        return datagrams
+    finally:
+        receiver.settimeout(WAIT_TIMEOUT_S)
+
+
+def _receive_matching(receiver: socket.socket, expected: bytes, attempts: int) -> bool:
+    """Read datagrams until one equals the expected payload or attempts run out.
+
+    Returns:
+        True when a matching datagram arrives within the attempt budget.
+    """
+    for _ in range(attempts):
+        if receiver.recv(COMMAND_SIZE * 2) == expected:
+            return True
+    return False
+
+
+def test_first_cycle_sends_initial_command(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that the first datagram carries the initial command with the exact length."""
+    receiver = _open_receiver()
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+        )
+        initial = bytes(range(COMMAND_SIZE))
+        with backend.running(initial):
+            first = receiver.recv(COMMAND_SIZE * 2)
+
+    assert first == initial
+
+
+def test_running_sends_one_datagram_per_cycle(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that every executed cycle produces exactly one datagram of the command size."""
+    receiver = _open_receiver()
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            _wait_for_cycle_count(backend, 5)
+            sent_before_exit = backend.diagnostics["transmitted_payload_count"]
+            assert backend.diagnostics["socket_error_count"] == 0
+            assert backend.diagnostics["last_error"] == ERROR_OK
+
+        datagrams = _drain(receiver)
+
+    assert len(datagrams) >= sent_before_exit >= 5
+    assert all(len(datagram) == COMMAND_SIZE for datagram in datagrams)
+
+
+def test_write_command_reaches_later_datagrams(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a written binary payload is sent on a later cycle, byte for byte."""
+    receiver = _open_receiver()
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+        )
+        updated = bytes([0x00, 0xFF] * (COMMAND_SIZE // 2))
+        with backend.running(bytes(COMMAND_SIZE)):
+            receiver.recv(COMMAND_SIZE * 2)
+            backend.write_command(updated)
+            found = _receive_matching(receiver, updated, attempts=COMMAND_SIZE * 4)
+
+    assert found
+
+
+def test_multiple_instances_send_to_their_own_receivers(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that concurrently running instances send only their own payloads to their own endpoints."""
+    first_receiver = _open_receiver()
+    second_receiver = _open_receiver()
+    with first_receiver, second_receiver:
+        first = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=first_receiver.getsockname()[1],
+        )
+        second = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=second_receiver.getsockname()[1],
+        )
+        first_payload = _uniform_payload(COMMAND_SIZE, 0x11)
+        second_payload = _uniform_payload(COMMAND_SIZE, 0x22)
+        with first.running(first_payload), second.running(second_payload):
+            _wait_for_cycle_count(first, 3)
+            _wait_for_cycle_count(second, 3)
+
+        first_datagrams = _drain(first_receiver)
+        second_datagrams = _drain(second_receiver)
+
+    assert first_datagrams
+    assert second_datagrams
+    assert set(first_datagrams) == {first_payload}
+    assert set(second_datagrams) == {second_payload}
+
+
+def test_second_session_sends_its_own_initial_command(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a restarted backend sends the new session's initial command first."""
+    receiver = _open_receiver()
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+        )
+        with backend.running(_uniform_payload(COMMAND_SIZE, 0x01)):
+            _wait_for_cycle_count(backend, 2)
+
+        _drain(receiver)
+
+        second_initial = _uniform_payload(COMMAND_SIZE, 0x02)
+        with backend.running(second_initial):
+            first = receiver.recv(COMMAND_SIZE * 2)
+
+    assert first == second_initial
+
+
+def test_exit_without_consuming_datagrams_is_clean(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that unread datagrams do not block or fail the worker on exit."""
+    receiver = _open_receiver()
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            _wait_for_cycle_count(backend, 20)
+            assert backend.diagnostics["last_error"] == ERROR_OK
+
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.state

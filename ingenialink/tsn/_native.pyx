@@ -19,7 +19,7 @@ cdef extern from "tsn_backend.h":
         TSN_BACKEND_ERROR_SOCKET
         TSN_BACKEND_ERROR_BIND
         TSN_BACKEND_ERROR_SOCKET_CLEANUP
-
+        TSN_BACKEND_ERROR_SEND
     ctypedef struct tsn_backend_udp_config_t:
         const char *local_address
         uint16_t local_port
@@ -41,6 +41,8 @@ cdef extern from "tsn_backend.h":
         uint64_t command_update_count
         uint64_t feedback_update_count
         uint64_t missed_cycle_count
+        uint64_t transmitted_payload_count
+        uint64_t socket_error_count
         tsn_backend_error_t last_error
 
     tsn_backend_error_t tsn_backend_create(
@@ -208,6 +210,8 @@ cdef class _Backend:
             "command_update_count": snapshot.command_update_count,
             "feedback_update_count": snapshot.feedback_update_count,
             "missed_cycle_count": snapshot.missed_cycle_count,
+            "transmitted_payload_count": snapshot.transmitted_payload_count,
+            "socket_error_count": snapshot.socket_error_count,
             "last_error": snapshot.last_error,
         }
 
