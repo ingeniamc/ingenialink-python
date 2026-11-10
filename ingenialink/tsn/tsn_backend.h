@@ -179,14 +179,18 @@ typedef struct {
 
     /**
      * Number of datagrams discarded because the source endpoint or payload size
-     * did not match the configured drive feedback.
+     * did not match the configured drive feedback. Rejections share the cycle's
+     * receive budget and do not extend it.
      */
     uint64_t rejected_feedback_count;
 
-    /** Number of cycles whose receive budget ended without a valid feedback. */
+    /**
+     * Number of cycles whose receive budget expired without a valid feedback.
+     * A stop request that ends the wait early is not counted.
+     */
     uint64_t feedback_timeout_count;
 
-    /** Number of fatal socket I/O errors observed by the worker. */
+    /** Number of fatal socket I/O errors (poll, receive, or socket error events). */
     uint64_t socket_error_count;
 
     /**
@@ -281,7 +285,8 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *       TSN_BACKEND_ERROR_BIND, closes the socket, and returns the backend to
  *       STOPPED without creating a worker.
  * @note Diagnostic counters are cumulative across runs. last_error and unread
- *       feedback are reset at the start of each run.
+ *       feedback are reset at the start of each run. Within a run, a timeout or a
+ *       rejected datagram does not clear unread feedback.
  * @note Each cycle sends at most one command datagram, then waits for at most one
  *       valid feedback datagram until receive_timeout_ns elapses or the next tick
  *       arrives, whichever comes first.

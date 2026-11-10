@@ -525,7 +525,10 @@ static tsn_backend_error_t receive_cycle(tsn_backend_t *backend, const struct ti
         }
 
         if (poll_result == 0) {
-            backend->feedback_timeout_count = add_saturating_u64(backend->feedback_timeout_count, 1U);
+            /* A stop request ends the window early, so it is not a feedback timeout. */
+            if (!backend->stop_requested) {
+                backend->feedback_timeout_count = add_saturating_u64(backend->feedback_timeout_count, 1U);
+            }
             return TSN_BACKEND_OK;
         }
 

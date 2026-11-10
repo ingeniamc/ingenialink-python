@@ -1154,3 +1154,37 @@ def test_two_instances_receive_only_their_own_feedback(
 
     assert first_feedback == first_payload
     assert second_feedback == second_payload
+
+
+def test_counters_accumulate_across_sessions(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that diagnostic counters persist across runs while last_error is reset."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        first_payload = _uniform_payload(FEEDBACK_SIZE, 0xC1)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(first_payload, source)
+            assert _wait_for_feedback(backend) == first_payload
+            first = backend.diagnostics
+
+        second_payload = _uniform_payload(FEEDBACK_SIZE, 0xC2)
+        with backend.running(bytes(COMMAND_SIZE)):
+            before = backend.diagnostics
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(second_payload, source)
+            assert _wait_for_feedback(backend) == second_payload
+            after = backend.diagnostics
+
+    assert before["cycle_count"] >= first["cycle_count"]
+    assert before["feedback_update_count"] == first["feedback_update_count"]
+    assert after["feedback_update_count"] > before["feedback_update_count"]
+    assert after["cycle_count"] > before["cycle_count"]
+    assert after["last_error"] == ERROR_OK
