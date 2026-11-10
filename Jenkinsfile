@@ -605,8 +605,6 @@ pipeline {
                         stage('Create virtual environments') {
                             steps {
                                 script {
-                                    // TEMP: drop venvs broken by the Poetry 2.4.1 -> 2.5.1 self-upgrade. Revert after one HW run.
-                                    ECAT_TESTS.baseTestSession.runInVirtualEnvs.each { bat "if exist ${it} rmdir /s /q ${it}" }
                                     withGithubCredentials {
                                         venvManager.createPoetryEnvironments(
                                             pythonVersions: venvManager.defaultVenvNamesToVersion(ECAT_TESTS.baseTestSession.runInVirtualEnvs)
@@ -642,8 +640,6 @@ pipeline {
                         stage('Create virtual environments') {
                             steps {
                                 script {
-                                    // TEMP: drop venvs broken by the Poetry 2.4.1 -> 2.5.1 self-upgrade. Revert after one HW run.
-                                    HW_TEST_SESSIONS.runInVirtualEnvs.each { bat "if exist ${it} rmdir /s /q ${it}" }
                                     withGithubCredentials {
                                         venvManager.createPoetryEnvironments(
                                             pythonVersions: venvManager.defaultVenvNamesToVersion(HW_TEST_SESSIONS.runInVirtualEnvs)
