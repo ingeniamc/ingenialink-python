@@ -288,6 +288,7 @@ pipeline {
                         markers: PyTestManager.markersExcludeString(["virtual", "pcap"] + HARDWARE_MARKERS),
                         stageName: "Unit Tests (Windows)")
 
+                    // ARM64 unit tests: everything that does not have a marker.
                     ARM64_TESTS.addSession(
                         uid: "no_pcap",
                         markers: PyTestManager.markersExcludeString(HARDWARE_MARKERS + ["virtual", "pcap", "no_pcap"]),
@@ -550,11 +551,6 @@ pipeline {
                                     }
                                 }
                                 stage('Stash ARM64 wheel') {
-                                    when {
-                                        expression {
-                                            ARM64_TESTS.anyShouldRun()
-                                        }
-                                    }
                                     steps {
                                         stash(
                                             name: 'publish-files-arm64',
