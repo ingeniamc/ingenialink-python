@@ -90,6 +90,8 @@ optional = true
 [tool.poetry.group.dev.dependencies]
 poethepoet = "==0.35.0"
 setuptools = "==75.9.1"
+auditwheel = { version = "==6.8.2", markers = "sys_platform == 'linux'" }
+patchelf = { version = "==0.19.1.0", markers = "sys_platform == 'linux'" }
 
 # Dependencies for build wheel tasks
 [tool.poetry.group.build]
@@ -148,6 +150,11 @@ sequence = [
   { cmd = "poetry build" },
   { cmd = "twine check dist/*" }
 ]
+
+# ----------------------------- Repair wheel -----------------------------
+[tool.poe.tasks.repair-wheel]
+help = "Bundle shared libraries and retag the AArch64 wheel as manylinux_2_28"
+cmd = "auditwheel repair --plat manylinux_2_28_aarch64 dist/*linux_aarch64.whl -w dist/"
 
 # ----------------------------- Ruff format -----------------------------
 [tool.poe.tasks.ruff-format-check]
