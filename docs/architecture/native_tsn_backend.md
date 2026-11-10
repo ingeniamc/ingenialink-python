@@ -2,7 +2,7 @@
 
 ### Overview
 
-The native TSN backend manages a cyclic worker and stores fixed-size command and feedback payloads.
+The native TSN backend manages a cyclic worker, stores fixed-size command and feedback payloads, and exchanges them with a remote drive over IPv6 UDP.
 
 IngeniaLink accesses the backend through the Cython `_Backend` wrapper.
 
@@ -118,6 +118,93 @@ sequenceDiagram
 The cycle period is configured in `create()` and remains fixed for the lifetime of the backend.
 
 The first cycle runs immediately after `start()`. Later cycles follow absolute deadlines from a monotonic clock. This prevents the execution time of one cycle from accumulating as timing drift.
+
+### UDP transport
+
+Each backend instance binds one local IPv6 UDP endpoint and exchanges fixed-size payloads with one remote drive endpoint. Datagrams from any other source address, port, or scope are discarded.
+
+### UDP configuration
+
+| Field | Meaning |
+|---|---|
+| `local_address`, `local_port` | IPv6 address and port bound by `start()`. |
+| `remote_address`, `remote_port` | IPv6 address and port of the drive. `remote_port` must be nonzero. |
+| `interface_index` | IPv6 scope ID. Must be nonzero when the endpoint address is link-local. |
+| `receive_timeout_ns` | Feedback window opened after each command send. Must be nonzero and must not exceed `cycle_period_ns`. |
+
+The configuration is validated by `tsn_backend_create()`, which runs when `running()` is entered. Invalid endpoint values return `TSN_BACKEND_ERROR_ENDPOINT` and surface in Python as `ValueError` before any socket is opened.
+
+### Startup
+
+`start()` performs the following steps while holding the mutex:
+
+1. Copies the initial command, clears `stop_requested`, `feedback_available`, and `last_error`, and enters `STARTING`.
+2. Opens the IPv6 UDP socket and binds the local endpoint. A socket or bind failure returns `TSN_BACKEND_ERROR_SOCKET` or `TSN_BACKEND_ERROR_BIND`, returns the backend to `STOPPED`, and leaves no descriptor open, so the caller can retry.
+3. Creates the worker while holding the mutex. If creation fails, the socket is closed and the backend returns to `STOPPED` with `TSN_BACKEND_ERROR_THREAD`.
+4. Enters `RUNNING` and counts the initial command as one command update.
+
+### Cycle
+
+Each cycle has three phases:
+
+1. **Send**: the worker snapshots the command buffer under the mutex, increments `cycle_count`, releases the mutex, and sends the snapshot with `sendto()`. A successful send increments `transmitted_payload_count`. A send failure records `TSN_BACKEND_ERROR_SEND` and moves the backend to `STOPPING`.
+2. **Receive window**: the worker waits for feedback until `receive_timeout_ns` elapses or the next tick arrives, whichever comes first. The mutex is released during `ppoll()` and `recvfrom()`.
+3. **Wait for tick**: the worker sleeps on the condition variable until the next absolute deadline. Skipped ticks are added to `missed_cycle_count`, and the deadline advances to the next future tick.
+
+### Feedback validation
+
+A datagram is accepted only if its source endpoint matches the configured remote endpoint and its size equals `feedback_size` exactly. The worker reads one extra byte, so an oversized datagram is detected instead of truncated.
+
+- A datagram that fails validation increments `rejected_feedback_count`, is discarded, and the receive window continues. Rejections share the window; they do not extend it.
+- The worker publishes at most one accepted feedback per cycle. The window ends after that publication.
+- A window that closes without an accepted datagram increments `feedback_timeout_count`. A window ended by a stop request is not counted as a timeout.
+- `POLLERR`, `POLLHUP`, and `POLLNVAL`, and failures of `ppoll()` or `recvfrom()`, are fatal. They record `TSN_BACKEND_ERROR_POLL` or `TSN_BACKEND_ERROR_RECEIVE` in `last_error` and move the backend to `STOPPING`.
+
+### Feedback publication and reads
+
+- Latest unread wins. A newer accepted feedback replaces any unread payload and increments `feedback_update_count`.
+- Timeouts and rejections do not clear unread feedback. It remains readable until it is consumed or a new run starts.
+- `read_feedback()` copies the full payload into the caller buffer before marking it consumed. If the caller buffer is too small, the native call returns `TSN_BACKEND_ERROR_BUFFER_SIZE` and the feedback stays unread.
+- `read_feedback()` and `diagnostics` are valid only inside `running()`. Outside it, Python raises `RuntimeError`.
+
+### Stop, join, and cleanup
+
+`stop()` sets `stop_requested`, wakes the worker through the condition variable, and joins it without holding the mutex. After a successful join, the socket is closed and its descriptor is cleared, so a retry does not close it twice. A close failure returns `TSN_BACKEND_ERROR_SOCKET_CLEANUP`, and the socket is still released from the backend.
+
+Leaving `running()` calls `destroy()`, which performs the same stop and join, then releases the socket and synchronization objects. Every `running()` entry creates a new native handle, so each context starts with a new socket and its own counters.
+
+### Diagnostics semantics
+
+| Counter | Incremented when |
+|---|---|
+| `cycle_count` | A command snapshot is taken for a send. |
+| `transmitted_payload_count` | A command datagram is sent successfully. |
+| `command_update_count` | A command is written, including the initial command on entry. |
+| `missed_cycle_count` | A tick is skipped because the worker is late. |
+| `feedback_update_count` | An accepted feedback is published. |
+| `rejected_feedback_count` | A datagram fails source or size validation. |
+| `feedback_timeout_count` | A receive window closes without an accepted datagram, excluding stop-ended windows. |
+| `socket_error_count` | A fatal socket condition is detected by the worker. |
+
+Within one native handle, counters are cumulative. Python callers observe counters from zero in each `running()` context, because each context creates a new handle. `last_error` is cleared on start. Synchronous errors do not change `last_error`.
+
+### UDP error reference
+
+| Error | Python exception | When it occurs |
+|---|---|---|
+| `INVALID_ARGUMENT` | `ValueError` | A command size, feedback size, or cycle period is zero. |
+| `ENDPOINT` | `ValueError` | An address cannot be parsed, `remote_port` is zero, `receive_timeout_ns` is invalid, or a link-local address has no interface index. |
+| `SOCKET` | `RuntimeError` | Socket creation or configuration fails during `start()`. |
+| `BIND` | `RuntimeError` | The local endpoint cannot be bound, for example because the port is busy. |
+| `SOCKET_CLEANUP` | `RuntimeError` | Closing the socket fails during `stop()`. |
+| `SEND`, `POLL`, `RECEIVE` | Not raised | The worker failed and stopped. The error is stored in `last_error` and read through `diagnostics`. |
+
+### Validation status
+
+Unit tests in `tests/test_tsn_native.py` cover the behavior above. They run only on Linux AArch64 and are skipped elsewhere. Validation on the target platform is pending and is not claimed by this document.
+
+The following paths are not covered by deterministic tests yet: single-instance error isolation under induced faults, fatal send, poll, and receive paths, and worker join failure.
+
 
 The following timeline shows normal execution followed by a delayed worker. The period is 1 ms.
 

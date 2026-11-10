@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import platform
 import socket
 import sys
+import threading
 import time
 from contextlib import ExitStack
 from importlib import import_module
@@ -34,6 +36,10 @@ POLL_INTERVAL_S = 0.001
 RUNNING_DESTROY_ITERATIONS = 100
 INSTANCE_COUNT = 4
 INSTANCE_ROUNDS = 50
+CONCURRENT_WRITE_DATAGRAMS = 200
+SESSION_LEAK_ROUNDS = 20
+REJECTED_BURST_COUNT = 5
+TIMEOUT_WINDOW_CYCLES = 3
 
 STATE_STOPPED = 0
 STATE_STARTING = 1
@@ -591,10 +597,7 @@ def _open_receiver() -> socket.socket:
     Returns:
         A bound receiver socket with a short receive timeout.
     """
-    receiver = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-    receiver.bind((REMOTE_ADDRESS, 0))
-    receiver.settimeout(WAIT_TIMEOUT_S)
-    return receiver
+    return _open_peer()
 
 
 def _drain(receiver: socket.socket) -> list[bytes]:
@@ -1156,10 +1159,10 @@ def test_two_instances_receive_only_their_own_feedback(
     assert second_feedback == second_payload
 
 
-def test_counters_accumulate_across_sessions(
+def test_counters_restart_per_running_context(
     backend_factory: Callable[..., _Backend],
 ) -> None:
-    """Verify that diagnostic counters persist across runs while last_error is reset."""
+    """Verify that each running context starts with fresh counters and last_error."""
     peer = _open_peer()
     with peer:
         backend = backend_factory(
@@ -1177,14 +1180,165 @@ def test_counters_accumulate_across_sessions(
 
         second_payload = _uniform_payload(FEEDBACK_SIZE, 0xC2)
         with backend.running(bytes(COMMAND_SIZE)):
-            before = backend.diagnostics
+            fresh = backend.diagnostics
             _, source = peer.recvfrom(COMMAND_SIZE * 2)
             peer.sendto(second_payload, source)
             assert _wait_for_feedback(backend) == second_payload
-            after = backend.diagnostics
+            second = backend.diagnostics
 
-    assert before["cycle_count"] >= first["cycle_count"]
-    assert before["feedback_update_count"] == first["feedback_update_count"]
-    assert after["feedback_update_count"] > before["feedback_update_count"]
-    assert after["cycle_count"] > before["cycle_count"]
-    assert after["last_error"] == ERROR_OK
+    assert first["feedback_update_count"] == 1
+    assert fresh["feedback_update_count"] == 0
+    assert fresh["command_update_count"] == 1
+    assert second["feedback_update_count"] == 1
+    assert second["last_error"] == ERROR_OK
+
+
+def test_latest_unread_feedback_wins(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that an unread payload is replaced by a newer valid feedback."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        older = _uniform_payload(FEEDBACK_SIZE, 0x51)
+        newer = _uniform_payload(FEEDBACK_SIZE, 0x52)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(older, source)
+            peer.sendto(newer, source)
+            assert _wait_until(lambda: backend.diagnostics["feedback_update_count"] >= 2)
+            feedback = backend.read_feedback()
+
+    assert feedback == newer
+
+
+def test_timeouts_keep_unread_feedback(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that feedback survives later receive timeouts until it is read."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        payload = _uniform_payload(FEEDBACK_SIZE, 0x61)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(payload, source)
+            assert _wait_until(lambda: backend.diagnostics["feedback_update_count"] >= 1)
+            timeouts_before = backend.diagnostics["feedback_timeout_count"]
+            assert _wait_until(
+                lambda: (
+                    backend.diagnostics["feedback_timeout_count"]
+                    >= timeouts_before + TIMEOUT_WINDOW_CYCLES
+                )
+            )
+            feedback = backend.read_feedback()
+
+    assert feedback == payload
+
+
+def test_rejections_share_one_receive_budget(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that rejected datagrams do not add timeouts beyond the cycle budget."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            before = backend.diagnostics
+            for _ in range(REJECTED_BURST_COUNT):
+                peer.sendto(bytes(FEEDBACK_SIZE - 1), source)
+            assert _wait_until(
+                lambda: (
+                    backend.diagnostics["rejected_feedback_count"]
+                    >= before["rejected_feedback_count"] + REJECTED_BURST_COUNT
+                )
+            )
+            after = backend.diagnostics
+            assert backend.read_feedback() is None
+
+    cycle_delta = after["cycle_count"] - before["cycle_count"]
+    timeout_delta = after["feedback_timeout_count"] - before["feedback_timeout_count"]
+    assert after["feedback_update_count"] == 0
+    assert timeout_delta <= cycle_delta + 1
+
+
+def test_concurrent_command_writes_never_produce_partial_payloads(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that every transmitted command is one complete uniform pattern."""
+    peer = _open_peer()
+    stop = threading.Event()
+    writer_errors: list[Exception] = []
+    patterns = (bytes(COMMAND_SIZE), bytes([0xFF]) * COMMAND_SIZE)
+
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+
+        def writer() -> None:
+            index = 0
+            try:
+                while not stop.is_set():
+                    backend.write_command(patterns[index % 2])
+                    index += 1
+            except Exception as error:
+                writer_errors.append(error)
+
+        with backend.running(bytes(COMMAND_SIZE)):
+            thread = threading.Thread(target=writer)
+            thread.start()
+            try:
+                received = [
+                    peer.recvfrom(COMMAND_SIZE * 2)[0] for _ in range(CONCURRENT_WRITE_DATAGRAMS)
+                ]
+            finally:
+                stop.set()
+                thread.join(timeout=STOP_TIMEOUT_S)
+
+    assert not thread.is_alive()
+    assert writer_errors == []
+    assert all(datagram in patterns for datagram in received)
+
+
+def test_repeated_sessions_do_not_grow_descriptors_or_threads(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that repeated sessions release descriptors and worker threads."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        for _ in range(2):
+            with backend.running(bytes(COMMAND_SIZE)):
+                pass
+
+        descriptors_before = len(os.listdir("/proc/self/fd"))
+        threads_before = len(os.listdir("/proc/self/task"))
+        for _ in range(SESSION_LEAK_ROUNDS):
+            with backend.running(bytes(COMMAND_SIZE)):
+                pass
+        descriptors_after = len(os.listdir("/proc/self/fd"))
+        threads_after = len(os.listdir("/proc/self/task"))
+
+    assert descriptors_after <= descriptors_before
+    assert threads_after <= threads_before
