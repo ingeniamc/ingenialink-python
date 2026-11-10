@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import platform
+import socket
 import sys
 import time
 from contextlib import ExitStack
@@ -40,6 +41,39 @@ STATE_RUNNING = 2
 STATE_STOPPING = 3
 ERROR_OK = 0
 
+LOCAL_ADDRESS = "::1"
+REMOTE_ADDRESS = "::1"
+REMOTE_PORT = 9
+
+
+def _free_udp_port() -> int:
+    """Return a loopback UDP port that is free at the time of the call.
+
+    Returns:
+        An unused IPv6 loopback UDP port number.
+    """
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
+        probe.bind((LOCAL_ADDRESS, 0))
+        return int(probe.getsockname()[1])
+
+
+def _endpoint(**overrides: object) -> dict[str, object]:
+    """Build the UDP endpoint keyword arguments with a fresh local port.
+
+    Returns:
+        Keyword arguments for the native backend constructor.
+    """
+    settings: dict[str, object] = {
+        "local_address": LOCAL_ADDRESS,
+        "local_port": _free_udp_port(),
+        "remote_address": REMOTE_ADDRESS,
+        "remote_port": REMOTE_PORT,
+        "interface_index": 0,
+        "receive_timeout_ns": CYCLE_PERIOD_NS,
+    }
+    settings.update(overrides)
+    return settings
+
 
 @pytest.fixture
 def backend_class() -> type[_Backend]:
@@ -63,8 +97,10 @@ def backend_factory(backend_class: type[_Backend]) -> Callable[..., _Backend]:
         A factory that builds a new unentered backend on each call.
     """
 
-    def create(command_size: int, feedback_size: int, cycle_period_ns: int) -> _Backend:
-        return backend_class(command_size, feedback_size, cycle_period_ns)
+    def create(
+        command_size: int, feedback_size: int, cycle_period_ns: int, **overrides: object
+    ) -> _Backend:
+        return backend_class(command_size, feedback_size, cycle_period_ns, **_endpoint(**overrides))
 
     return create
 
@@ -135,7 +171,7 @@ def test_running_rejects_invalid_creation_arguments(
     cycle_period_ns: int,
 ) -> None:
     """Verify that zero-valued creation arguments fail on context entry without a handle."""
-    backend = backend_class(command_size, feedback_size, cycle_period_ns)
+    backend = backend_class(command_size, feedback_size, cycle_period_ns, **_endpoint())
 
     with pytest.raises(ValueError, match="invalid argument"), backend.running(bytes(command_size)):
         pass
@@ -160,7 +196,115 @@ def test_create_rejects_negative_arguments(
 ) -> None:
     """Verify that negative creation arguments raise an overflow error."""
     with pytest.raises(OverflowError):
-        backend_class(command_size, feedback_size, cycle_period_ns)
+        backend_class(command_size, feedback_size, cycle_period_ns, **_endpoint())
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"local_address": "not-an-address"},
+        {"remote_address": "192.0.2.1"},
+        {"remote_port": 0},
+        {"receive_timeout_ns": 0},
+        {"receive_timeout_ns": CYCLE_PERIOD_NS + 1},
+        {"local_address": "fe80::1", "interface_index": 0},
+    ],
+)
+def test_running_rejects_invalid_udp_configuration(
+    backend_class: type[_Backend],
+    overrides: dict[str, object],
+) -> None:
+    """Verify that invalid endpoint or timing settings fail on context entry without a handle."""
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, **_endpoint(**overrides))
+
+    with (
+        pytest.raises(ValueError, match="invalid UDP endpoint"),
+        backend.running(bytes(COMMAND_SIZE)),
+    ):
+        pass
+
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.state
+
+
+def test_link_local_endpoint_with_interface_index_passes_validation(
+    backend_class: type[_Backend],
+) -> None:
+    """Verify that a link-local address with an interface index is validated and then bound.
+
+    The address is not assigned to this host, so the bind fails after validation.
+    """
+    backend = backend_class(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        **_endpoint(local_address="fe80::1", interface_index=1),
+    )
+
+    with (
+        pytest.raises(RuntimeError, match="socket bind failed"),
+        backend.running(bytes(COMMAND_SIZE)),
+    ):
+        pass
+
+
+def test_running_binds_local_endpoint(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that the local UDP endpoint is bound while the backend runs."""
+    port = _free_udp_port()
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, local_port=port)
+
+    with (
+        backend.running(bytes(COMMAND_SIZE)),
+        pytest.raises(OSError),
+        socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as other,
+    ):
+        other.bind((LOCAL_ADDRESS, port))
+
+
+def test_busy_local_port_fails_and_retries_after_release(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a busy port fails cleanly and a retry succeeds once the port is released."""
+    port = _free_udp_port()
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, local_port=port)
+
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as occupant:
+        occupant.bind((LOCAL_ADDRESS, port))
+        with (
+            pytest.raises(RuntimeError, match="socket bind failed"),
+            backend.running(bytes(COMMAND_SIZE)),
+        ):
+            pass
+
+    with pytest.raises(RuntimeError, match="backend is not running"):
+        _ = backend.state
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+def test_socket_is_released_on_context_exit(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that leaving the running context releases the bound UDP port."""
+    port = _free_udp_port()
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, local_port=port)
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        pass
+
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as other:
+        other.bind((LOCAL_ADDRESS, port))
+
+
+def test_instances_on_distinct_ports_run_concurrently(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that two backends with distinct local ports run at the same time."""
+    first = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+    second = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    with first.running(bytes(COMMAND_SIZE)), second.running(bytes(COMMAND_SIZE)):
+        assert first.state == STATE_RUNNING
+        assert second.state == STATE_RUNNING
 
 
 def test_multiple_instances_are_independent(
@@ -178,7 +322,7 @@ def test_multiple_instances_are_independent(
 def test_repeated_backend_creation_and_running_context(backend_class: type[_Backend]) -> None:
     """Verify that repeated context entry and exit leaves each new backend released."""
     for _ in range(LIFECYCLE_ITERATIONS):
-        backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+        backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, **_endpoint())
         with backend.running(bytes(COMMAND_SIZE)):
             assert backend.state == STATE_RUNNING
         with pytest.raises(RuntimeError, match="backend is not running"):
@@ -278,7 +422,7 @@ def test_exit_wakes_promptly_with_long_period(backend_factory: Callable[..., _Ba
 
 def test_dropping_unentered_backend_is_non_blocking(backend_class: type[_Backend]) -> None:
     """Verify that dropping a backend that was never entered performs no native cleanup."""
-    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, LONG_CYCLE_PERIOD_NS)
+    backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, LONG_CYCLE_PERIOD_NS, **_endpoint())
 
     started = time.monotonic()
     del backend
@@ -423,7 +567,7 @@ def test_independent_instances_keep_own_counters_under_stress(
 def test_repeated_running_sessions_with_cycle_activity(backend_class: type[_Backend]) -> None:
     """Verify that repeatedly leaving running contexts completes without errors."""
     for _ in range(RUNNING_DESTROY_ITERATIONS):
-        backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+        backend = backend_class(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, **_endpoint())
         with backend.running(bytes(COMMAND_SIZE)):
             _wait_for_cycle_count(backend, 1)
 

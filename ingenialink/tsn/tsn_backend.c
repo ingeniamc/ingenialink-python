@@ -2,12 +2,17 @@
 
 #include "tsn_backend.h"
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "tsn_timespec.h"
 
@@ -51,6 +56,21 @@ struct tsn_backend {
 
     /** Immutable cycle period in nanoseconds, set at creation. */
     uint64_t cycle_period_ns;
+
+    /** Parsed local IPv6 endpoint, bound by tsn_backend_start(). Immutable after creation. */
+    struct sockaddr_in6 local_endpoint;
+
+    /** Parsed remote IPv6 endpoint. Immutable after creation. */
+    struct sockaddr_in6 remote_endpoint;
+
+    /** Receive budget per cycle in nanoseconds. Immutable after creation. */
+    uint64_t receive_timeout_ns;
+
+    /**
+     * UDP socket descriptor, or -1 when no socket is open. Created in STARTING and
+     * closed only after the worker has been joined.
+     */
+    int socket_fd;
 
     /** Latest complete command payload owned by the backend, protected by mutex. */
     uint8_t *command_buffer;
@@ -172,6 +192,112 @@ static uint64_t add_saturating_u64(uint64_t value, uint64_t addend)
 }
 
 /**
+ * Parses a numeric IPv6 address and port. Link-local addresses take their scope
+ * from interface_index, which must then be nonzero.
+ */
+static tsn_backend_error_t parse_endpoint(
+    const char *address,
+    uint16_t port,
+    uint32_t interface_index,
+    struct sockaddr_in6 *endpoint
+)
+{
+    memset(endpoint, 0, sizeof(*endpoint));
+
+    if (inet_pton(AF_INET6, address, &endpoint->sin6_addr) != 1) {
+        return TSN_BACKEND_ERROR_ENDPOINT;
+    }
+
+    if (IN6_IS_ADDR_LINKLOCAL(&endpoint->sin6_addr)) {
+        if (interface_index == 0U) {
+            return TSN_BACKEND_ERROR_ENDPOINT;
+        }
+        endpoint->sin6_scope_id = interface_index;
+    }
+
+    endpoint->sin6_family = AF_INET6;
+    endpoint->sin6_port = htons(port);
+    return TSN_BACKEND_OK;
+}
+
+/**
+ * Validates the UDP configuration and parses both endpoints. Performs no
+ * allocation, so a rejected configuration leaves nothing to release.
+ */
+static tsn_backend_error_t parse_udp_config(
+    const tsn_backend_udp_config_t *config,
+    uint64_t cycle_period_ns,
+    struct sockaddr_in6 *local_endpoint,
+    struct sockaddr_in6 *remote_endpoint
+)
+{
+    tsn_backend_error_t error;
+
+    if (config == NULL || config->local_address == NULL || config->remote_address == NULL) {
+        return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (config->remote_port == 0U || config->receive_timeout_ns == 0U ||
+        config->receive_timeout_ns > cycle_period_ns) {
+        return TSN_BACKEND_ERROR_ENDPOINT;
+    }
+
+    error = parse_endpoint(config->local_address, config->local_port, config->interface_index, local_endpoint);
+    if (error != TSN_BACKEND_OK) {
+        return error;
+    }
+
+    return parse_endpoint(config->remote_address, config->remote_port, config->interface_index, remote_endpoint);
+}
+
+/**
+ * Creates the non-blocking IPv6 UDP socket and binds the local endpoint. Called
+ * with the mutex held while the backend is STARTING, before the worker exists.
+ */
+static tsn_backend_error_t open_socket(tsn_backend_t *backend)
+{
+    int flags;
+    int fd;
+
+    fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) {
+        return TSN_BACKEND_ERROR_SOCKET;
+    }
+
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+        close(fd);
+        return TSN_BACKEND_ERROR_SOCKET;
+    }
+
+    if (bind(fd, (const struct sockaddr *)&backend->local_endpoint, sizeof(backend->local_endpoint)) != 0) {
+        close(fd);
+        return TSN_BACKEND_ERROR_BIND;
+    }
+
+    backend->socket_fd = fd;
+    return TSN_BACKEND_OK;
+}
+
+/**
+ * Closes the socket if one is open. The descriptor is cleared even when close()
+ * fails, so a retry never closes it twice. Caller must ensure the worker is not
+ * running.
+ */
+static tsn_backend_error_t close_socket(tsn_backend_t *backend)
+{
+    int result;
+
+    if (backend->socket_fd < 0) {
+        return TSN_BACKEND_OK;
+    }
+
+    result = close(backend->socket_fd);
+    backend->socket_fd = -1;
+    return result == 0 ? TSN_BACKEND_OK : TSN_BACKEND_ERROR_SOCKET_CLEANUP;
+}
+
+/**
  * Records an asynchronous error, requests worker termination, and moves the
  * backend to STOPPING. Caller must hold the mutex.
  */
@@ -281,6 +407,7 @@ static void record_worker_result(tsn_backend_t *backend, void *worker_result)
 static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
 {
     pthread_t thread;
+    tsn_backend_error_t socket_error;
     void *worker_result = NULL;
     int broadcast_result;
     int join_result;
@@ -319,8 +446,13 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
         return TSN_BACKEND_ERROR_SYNC;
     }
 
+    /* Closed after the join so the worker can no longer use the descriptor. */
+    socket_error = close_socket(backend);
     record_worker_result(backend, worker_result);
     pthread_mutex_unlock(&backend->mutex);
+    if (socket_error != TSN_BACKEND_OK) {
+        return socket_error;
+    }
     return broadcast_result != 0 ? TSN_BACKEND_ERROR_SYNC : TSN_BACKEND_OK;
 }
 
@@ -328,12 +460,15 @@ tsn_backend_error_t tsn_backend_create(
     size_t command_size,
     size_t feedback_size,
     uint64_t cycle_period_ns,
+    const tsn_backend_udp_config_t *udp_config,
     tsn_backend_t **backend
 )
 {
     tsn_backend_t *instance;
     tsn_backend_error_t error;
     tsn_backend_error_t cleanup_error;
+    struct sockaddr_in6 local_endpoint;
+    struct sockaddr_in6 remote_endpoint;
 
     if (backend == NULL) {
         return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
@@ -343,6 +478,11 @@ tsn_backend_error_t tsn_backend_create(
 
     if (command_size == 0 || feedback_size == 0 || cycle_period_ns == 0) {
         return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+    }
+
+    error = parse_udp_config(udp_config, cycle_period_ns, &local_endpoint, &remote_endpoint);
+    if (error != TSN_BACKEND_OK) {
+        return error;
     }
 
     instance = calloc(1, sizeof(*instance));
@@ -366,6 +506,10 @@ tsn_backend_error_t tsn_backend_create(
     instance->stop_requested = false;
     instance->joining = false;
     instance->state = TSN_BACKEND_STATE_STOPPED;
+    instance->local_endpoint = local_endpoint;
+    instance->remote_endpoint = remote_endpoint;
+    instance->receive_timeout_ns = udp_config->receive_timeout_ns;
+    instance->socket_fd = -1;
     instance->cycle_period_ns = cycle_period_ns;
     instance->command_size = command_size;
     instance->feedback_size = feedback_size;
@@ -406,6 +550,12 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend)
         }
     }
 
+    /* Retained on failure; close_socket() clears the descriptor, so a retry does not close it twice. */
+    error = close_socket(backend);
+    if (error != TSN_BACKEND_OK) {
+        return error;
+    }
+
     /* A joined worker no longer uses the backend, so a bookkeeping error does not block release. */
     error = release_synchronization(backend);
     if (error != TSN_BACKEND_OK) {
@@ -423,6 +573,7 @@ tsn_backend_error_t tsn_backend_start(
 )
 {
     pthread_t thread;
+    tsn_backend_error_t socket_error;
     int create_result;
 
     if (backend == NULL) {
@@ -441,7 +592,8 @@ tsn_backend_error_t tsn_backend_start(
         return TSN_BACKEND_ERROR_SYNC;
     }
 
-    if (backend->state != TSN_BACKEND_STATE_STOPPED || backend->thread_created || backend->joining) {
+    if (backend->state != TSN_BACKEND_STATE_STOPPED || backend->thread_created || backend->joining ||
+        backend->socket_fd >= 0) {
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_ERROR_INVALID_STATE;
     }
@@ -453,9 +605,18 @@ tsn_backend_error_t tsn_backend_start(
     backend->last_error = TSN_BACKEND_OK;
     backend->state = TSN_BACKEND_STATE_STARTING;
 
+    /* A bind failure leaves no descriptor open, so the caller can retry after freeing the port. */
+    socket_error = open_socket(backend);
+    if (socket_error != TSN_BACKEND_OK) {
+        backend->state = TSN_BACKEND_STATE_STOPPED;
+        pthread_mutex_unlock(&backend->mutex);
+        return socket_error;
+    }
+
     /* Held across pthread_create(): the worker blocks on its first lock until this call returns. */
     create_result = pthread_create(&thread, NULL, worker_main, backend);
     if (create_result != 0) {
+        (void)close_socket(backend);
         backend->state = TSN_BACKEND_STATE_STOPPED;
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_ERROR_THREAD;
@@ -611,6 +772,14 @@ const char *tsn_backend_error_string(tsn_backend_error_t error)
         return "thread operation failed";
     case TSN_BACKEND_ERROR_SYNC:
         return "synchronization operation failed";
+    case TSN_BACKEND_ERROR_ENDPOINT:
+        return "invalid UDP endpoint or timing configuration";
+    case TSN_BACKEND_ERROR_SOCKET:
+        return "socket operation failed";
+    case TSN_BACKEND_ERROR_BIND:
+        return "socket bind failed";
+    case TSN_BACKEND_ERROR_SOCKET_CLEANUP:
+        return "socket cleanup failed";
     default:
         return "unknown backend error";
     }

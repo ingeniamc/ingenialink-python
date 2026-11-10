@@ -38,8 +38,60 @@ typedef enum {
     TSN_BACKEND_ERROR_THREAD,
 
     /** A mutex, condition-variable, or synchronization operation failed. */
-    TSN_BACKEND_ERROR_SYNC
+    TSN_BACKEND_ERROR_SYNC,
+
+    /**
+     * The UDP endpoint configuration is invalid. Returned by tsn_backend_create()
+     * when an IPv6 address cannot be parsed, the remote port is zero, the receive
+     * timeout is zero or exceeds the cycle period, or a link-local address is given
+     * without a nonzero interface index.
+     */
+    TSN_BACKEND_ERROR_ENDPOINT,
+
+    /** UDP socket creation or configuration failed. Returned by tsn_backend_start(). */
+    TSN_BACKEND_ERROR_SOCKET,
+
+    /**
+     * Binding the configured local endpoint failed, for example because the port
+     * is already in use. Returned by tsn_backend_start().
+     */
+    TSN_BACKEND_ERROR_BIND,
+
+    /**
+     * Closing the UDP socket failed after the worker was joined. Returned by
+     * tsn_backend_stop(). The socket is released from the backend regardless.
+     */
+    TSN_BACKEND_ERROR_SOCKET_CLEANUP
 } tsn_backend_error_t;
+
+/**
+ * @brief IPv6 UDP endpoints and receive budget used by the cyclic worker.
+ *
+ * The strings are parsed by tsn_backend_create() and are not retained after it
+ * returns.
+ */
+typedef struct {
+    /** Numeric IPv6 address to bind locally. Must not be NULL. */
+    const char *local_address;
+
+    /** Local UDP port. Zero requests an ephemeral port. */
+    uint16_t local_port;
+
+    /** Numeric IPv6 address of the drive. Must not be NULL. */
+    const char *remote_address;
+
+    /** Remote UDP port. Must be nonzero. */
+    uint16_t remote_port;
+
+    /**
+     * Interface index used as the scope of link-local addresses. Must be nonzero
+     * when either address is link-local, and is ignored otherwise.
+     */
+    uint32_t interface_index;
+
+    /** Receive budget per cycle, in nanoseconds. Must be nonzero and no larger than the cycle period. */
+    uint64_t receive_timeout_ns;
+} tsn_backend_udp_config_t;
 
 /**
  * @brief Public lifecycle state of a backend instance.
@@ -115,6 +167,8 @@ typedef struct {
  * @param command_size Fixed command payload size in bytes. Must be nonzero.
  * @param feedback_size Fixed feedback payload size in bytes. Must be nonzero.
  * @param cycle_period_ns Immutable cycle period in nanoseconds. Must be nonzero.
+ * @param udp_config IPv6 endpoints and receive budget. Must not be NULL. The
+ *        socket is not created here; it is created by tsn_backend_start().
  * @param backend Receives the newly allocated handle.
  *
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
@@ -130,6 +184,7 @@ tsn_backend_error_t tsn_backend_create(
     size_t command_size,
     size_t feedback_size,
     uint64_t cycle_period_ns,
+    const tsn_backend_udp_config_t *udp_config,
     tsn_backend_t **backend
 );
 
@@ -179,10 +234,15 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *
  * @note On success, exactly one worker is created, the state becomes RUNNING,
  *       and command_update_count is incremented.
+ * @note The UDP socket is created, configured as non-blocking, and bound to the
+ *       local endpoint while the backend is STARTING, before the worker is
+ *       created. A socket or bind failure returns TSN_BACKEND_ERROR_SOCKET or
+ *       TSN_BACKEND_ERROR_BIND, closes the socket, and returns the backend to
+ *       STOPPED without creating a worker.
  * @note Diagnostic counters are cumulative across runs. last_error and unread
  *       feedback are reset at the start of each run.
- * @note If worker creation fails, the backend returns to STOPPED and
- *       command_update_count is unchanged.
+ * @note If worker creation fails, the socket is closed, the backend returns to
+ *       STOPPED, and command_update_count is unchanged.
  */
 tsn_backend_error_t tsn_backend_start(
     tsn_backend_t *backend,
@@ -205,11 +265,15 @@ tsn_backend_error_t tsn_backend_start(
  *         worker can be stopped, including repeated or concurrent stops.
  *         Synchronization or join failures return their explicit error codes.
  *
- * @note A successful call returns with the backend in the STOPPED state.
+ * @note A successful call returns with the backend in the STOPPED state and no
+ *       socket open.
  * @note If the join fails, the backend stays STOPPING with the worker still
- *       registered, and stop() may be called again.
- * @note A successful join permanently clears thread ownership. If post-join
- *       bookkeeping then fails, the mutex error is returned, the backend may stay
+ *       registered, the socket stays open, and stop() may be called again.
+ *       The socket is closed only after a successful join.
+ * @note A successful join permanently clears thread ownership. The socket is
+ *       then closed; a close failure returns TSN_BACKEND_ERROR_SOCKET_CLEANUP and
+ *       the socket is released from the backend regardless. If post-join
+ *       bookkeeping fails, the mutex error is returned, the backend may stay
  *       STOPPING, and a later tsn_backend_destroy() releases it without joining.
  * @note A worker failure recorded before the join is reported through last_error.
  * @note Synchronous errors do not update last_error.

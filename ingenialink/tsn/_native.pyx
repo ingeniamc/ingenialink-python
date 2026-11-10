@@ -1,6 +1,6 @@
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
 from libc.stddef cimport size_t
-from libc.stdint cimport uint8_t, uint64_t
+from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t
 
 
 cdef extern from "tsn_backend.h":
@@ -15,6 +15,18 @@ cdef extern from "tsn_backend.h":
         TSN_BACKEND_ERROR_BUFFER_SIZE
         TSN_BACKEND_ERROR_THREAD
         TSN_BACKEND_ERROR_SYNC
+        TSN_BACKEND_ERROR_ENDPOINT
+        TSN_BACKEND_ERROR_SOCKET
+        TSN_BACKEND_ERROR_BIND
+        TSN_BACKEND_ERROR_SOCKET_CLEANUP
+
+    ctypedef struct tsn_backend_udp_config_t:
+        const char *local_address
+        uint16_t local_port
+        const char *remote_address
+        uint16_t remote_port
+        uint32_t interface_index
+        uint64_t receive_timeout_ns
 
     ctypedef enum tsn_backend_state_t:
         TSN_BACKEND_STATE_STOPPED
@@ -35,6 +47,7 @@ cdef extern from "tsn_backend.h":
         size_t command_size,
         size_t feedback_size,
         uint64_t cycle_period_ns,
+        const tsn_backend_udp_config_t *udp_config,
         tsn_backend_t **backend
     )
     tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend)
@@ -66,7 +79,7 @@ cdef extern from "tsn_backend.h":
 cdef object _error_for(tsn_backend_error_t error):
     cdef const char *message = tsn_backend_error_string(error)
 
-    if error == TSN_BACKEND_ERROR_INVALID_ARGUMENT:
+    if error == TSN_BACKEND_ERROR_INVALID_ARGUMENT or error == TSN_BACKEND_ERROR_ENDPOINT:
         return ValueError(message.decode("utf-8"))
 
     if error == TSN_BACKEND_ERROR_ALLOCATION:
@@ -91,12 +104,36 @@ cdef class _Backend:
     cdef size_t _command_size
     cdef size_t _feedback_size
     cdef uint64_t _cycle_period_ns
+    cdef bytes _local_address
+    cdef uint16_t _local_port
+    cdef bytes _remote_address
+    cdef uint16_t _remote_port
+    cdef uint32_t _interface_index
+    cdef uint64_t _receive_timeout_ns
 
-    def __cinit__(self, size_t command_size, size_t feedback_size, uint64_t cycle_period_ns):
+    def __cinit__(
+        self,
+        size_t command_size,
+        size_t feedback_size,
+        uint64_t cycle_period_ns,
+        str local_address not None,
+        uint16_t local_port,
+        str remote_address not None,
+        uint16_t remote_port,
+        uint32_t interface_index,
+        uint64_t receive_timeout_ns,
+    ):
         self._handle = NULL
         self._command_size = command_size
         self._feedback_size = feedback_size
         self._cycle_period_ns = cycle_period_ns
+        # Encoded copies are kept on the object so the C pointers stay valid while create() runs.
+        self._local_address = local_address.encode("utf-8")
+        self._local_port = local_port
+        self._remote_address = remote_address.encode("utf-8")
+        self._remote_port = remote_port
+        self._interface_index = interface_index
+        self._receive_timeout_ns = receive_timeout_ns
 
     def running(self, bytes initial_command):
         return _BackendRunningContext(self, initial_command)
@@ -107,12 +144,26 @@ cdef class _Backend:
 
     cdef void _open(self, bytes initial_command) except *:
         cdef const char *data = initial_command
+        cdef tsn_backend_udp_config_t udp_config
         cdef tsn_backend_error_t error
 
         if self._handle != NULL:
             raise RuntimeError("backend already has an active native handle")
 
-        error = tsn_backend_create(self._command_size, self._feedback_size, self._cycle_period_ns, &self._handle)
+        udp_config.local_address = PyBytes_AsString(self._local_address)
+        udp_config.local_port = self._local_port
+        udp_config.remote_address = PyBytes_AsString(self._remote_address)
+        udp_config.remote_port = self._remote_port
+        udp_config.interface_index = self._interface_index
+        udp_config.receive_timeout_ns = self._receive_timeout_ns
+
+        error = tsn_backend_create(
+            self._command_size,
+            self._feedback_size,
+            self._cycle_period_ns,
+            &udp_config,
+            &self._handle,
+        )
         if error != TSN_BACKEND_OK:
             self._discard_failed_entry(_error_for(error))
 

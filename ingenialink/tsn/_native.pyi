@@ -23,6 +23,12 @@ class _Backend:
         command_size: int,
         feedback_size: int,
         cycle_period_ns: int,
+        local_address: str,
+        local_port: int,
+        remote_address: str,
+        remote_port: int,
+        interface_index: int,
+        receive_timeout_ns: int,
     ) -> None: ...
     def running(self, initial_command: bytes) -> _BackendRunningContext: ...
     @property
