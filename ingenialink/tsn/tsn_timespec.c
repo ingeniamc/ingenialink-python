@@ -1,0 +1,153 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "tsn_timespec.h"
+
+#include <limits.h>
+#include <time.h>
+
+#define NANOSECONDS_PER_SECOND 1000000000ULL
+
+/** Returns the largest value representable by time_t, assuming a width of at most 64 bits. */
+static uint64_t time_t_max_value(void)
+{
+    unsigned int bits = (unsigned int)(sizeof(time_t) * CHAR_BIT);
+    bool is_signed = (time_t)-1 < (time_t)0;
+
+    if (is_signed) {
+        return (1ULL << (bits - 1U)) - 1ULL;
+    }
+    if (bits >= 64U) {
+        return UINT64_MAX;
+    }
+    return (1ULL << bits) - 1ULL;
+}
+
+/** Returns -1, 0, or 1 when left is before, equal to, or after right. */
+static int timespec_compare(const struct timespec *left, const struct timespec *right)
+{
+    if (left->tv_sec != right->tv_sec) {
+        return left->tv_sec < right->tv_sec ? -1 : 1;
+    }
+    if (left->tv_nsec != right->tv_nsec) {
+        return left->tv_nsec < right->tv_nsec ? -1 : 1;
+    }
+    return 0;
+}
+
+/** Returns true for a non-NULL timespec that satisfies the input contract. */
+static bool timespec_is_normalized(const struct timespec *time_point)
+{
+    return time_point != NULL && time_point->tv_sec >= 0 &&
+           time_point->tv_nsec >= 0 && time_point->tv_nsec < (long)NANOSECONDS_PER_SECOND;
+}
+
+bool tsn_timespec_add_ns(struct timespec *time_point, uint64_t nanoseconds)
+{
+    uint64_t whole_seconds;
+    uint64_t total_nanoseconds;
+    uint64_t current_seconds;
+    uint64_t seconds_room;
+
+    if (!timespec_is_normalized(time_point)) {
+        return false;
+    }
+
+    whole_seconds = nanoseconds / NANOSECONDS_PER_SECOND;
+    total_nanoseconds = (uint64_t)time_point->tv_nsec + nanoseconds % NANOSECONDS_PER_SECOND;
+    current_seconds = (uint64_t)time_point->tv_sec;
+    seconds_room = time_t_max_value() - current_seconds;
+
+    if (total_nanoseconds >= NANOSECONDS_PER_SECOND) {
+        total_nanoseconds -= NANOSECONDS_PER_SECOND;
+        whole_seconds += 1U;
+    }
+
+    if (whole_seconds > seconds_room) {
+        return false;
+    }
+
+    time_point->tv_sec = (time_t)(current_seconds + whole_seconds);
+    time_point->tv_nsec = (long)total_nanoseconds;
+    return true;
+}
+
+uint64_t tsn_timespec_difference_ns(const struct timespec *later, const struct timespec *earlier)
+{
+    uint64_t seconds;
+    uint64_t fraction;
+    uint64_t later_nanoseconds;
+    uint64_t earlier_nanoseconds;
+
+    if (!timespec_is_normalized(later) || !timespec_is_normalized(earlier)) {
+        return 0U;
+    }
+
+    later_nanoseconds = (uint64_t)later->tv_nsec;
+    earlier_nanoseconds = (uint64_t)earlier->tv_nsec;
+
+    if (timespec_compare(later, earlier) < 0) {
+        return 0U;
+    }
+
+    /* Both seconds are non-negative and later >= earlier, so the modular subtraction is exact. */
+    seconds = (uint64_t)later->tv_sec - (uint64_t)earlier->tv_sec;
+
+    if (later_nanoseconds >= earlier_nanoseconds) {
+        fraction = later_nanoseconds - earlier_nanoseconds;
+    } else {
+        /* Borrowing is safe: when the nanoseconds order is reversed, the seconds difference is at least 1. */
+        seconds -= 1U;
+        fraction = later_nanoseconds + NANOSECONDS_PER_SECOND - earlier_nanoseconds;
+    }
+
+    if (seconds > (UINT64_MAX - fraction) / NANOSECONDS_PER_SECOND) {
+        return UINT64_MAX;
+    }
+
+    return seconds * NANOSECONDS_PER_SECOND + fraction;
+}
+
+bool tsn_timespec_advance_deadline(
+    struct timespec *deadline,
+    const struct timespec *now,
+    uint64_t period_ns,
+    uint64_t *skipped_ticks
+)
+{
+    struct timespec next;
+    uint64_t lateness_ns;
+    uint64_t skipped = 0U;
+    int comparison;
+
+    if (skipped_ticks == NULL || period_ns == 0U || !timespec_is_normalized(deadline) ||
+        !timespec_is_normalized(now)) {
+        return false;
+    }
+
+    comparison = timespec_compare(now, deadline);
+    if (comparison < 0) {
+        /* Early wake-up: the current deadline is still the next grid tick. */
+        next = *deadline;
+    } else if (comparison == 0) {
+        next = *deadline;
+        if (!tsn_timespec_add_ns(&next, period_ns)) {
+            return false;
+        }
+    } else {
+        lateness_ns = tsn_timespec_difference_ns(now, deadline);
+        /* UINT64_MAX also covers an exact difference; both are treated as unrepresentable. */
+        if (lateness_ns == UINT64_MAX) {
+            return false;
+        }
+        skipped = lateness_ns / period_ns;
+        /* Advancing from now by the remainder stays on the grid and avoids multiplication overflow. */
+        next = *now;
+        if (!tsn_timespec_add_ns(&next, period_ns - lateness_ns % period_ns)) {
+            return false;
+        }
+    }
+
+    *deadline = next;
+    *skipped_ticks = skipped;
+    return true;
+}
