@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 
 #include "tsn_backend.h"
@@ -6,8 +7,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -90,6 +93,12 @@ struct tsn_backend {
     /** Fixed feedback payload size in bytes. */
     size_t feedback_size;
 
+    /**
+     * Worker-private receive buffer of feedback_size + 1 bytes. The extra byte
+     * detects oversized datagrams. Only the worker accesses it.
+     */
+    uint8_t *receive_buffer;
+
     /** True when feedback_buffer contains an unread payload. */
     bool feedback_available;
 
@@ -108,6 +117,12 @@ struct tsn_backend {
     /** Number of complete command datagrams successfully sent. */
     uint64_t transmitted_payload_count;
 
+    /** Number of datagrams discarded for an unexpected endpoint or size. */
+    uint64_t rejected_feedback_count;
+
+    /** Number of receive windows that ended without a valid feedback. */
+    uint64_t feedback_timeout_count;
+
     /** Number of fatal socket I/O errors observed by the worker. */
     uint64_t socket_error_count;
 
@@ -121,6 +136,7 @@ struct tsn_backend {
  */
 static void free_instance(tsn_backend_t *backend)
 {
+    free(backend->receive_buffer);
     free(backend->feedback_buffer);
     free(backend->command_snapshot_buffer);
     free(backend->command_buffer);
@@ -391,17 +407,171 @@ static tsn_backend_error_t run_cycle(tsn_backend_t *backend)
 }
 
 /**
+ * Returns true when source is the configured drive endpoint. Compares the port
+ * and address, and the scope only for link-local remotes, so sockaddr_in6
+ * padding is never compared.
+ */
+static bool endpoint_matches(const tsn_backend_t *backend, const struct sockaddr_in6 *source)
+{
+    const struct sockaddr_in6 *remote = &backend->remote_endpoint;
+
+    if (source->sin6_port != remote->sin6_port ||
+        memcmp(&source->sin6_addr, &remote->sin6_addr, sizeof(remote->sin6_addr)) != 0) {
+        return false;
+    }
+
+    if (IN6_IS_ADDR_LINKLOCAL(&remote->sin6_addr)) {
+        return source->sin6_scope_id == remote->sin6_scope_id;
+    }
+    return true;
+}
+
+/**
+ * Replaces any unread feedback with a complete payload (latest wins). Caller must
+ * hold the mutex.
+ */
+static void publish_feedback_locked(tsn_backend_t *backend, const uint8_t *payload)
+{
+    memcpy(backend->feedback_buffer, payload, backend->feedback_size);
+    backend->feedback_available = true;
+    backend->feedback_update_count = add_saturating_u64(backend->feedback_update_count, 1U);
+}
+
+/**
+ * Waits for one valid feedback datagram until receive_deadline. Caller must hold
+ * the mutex.
+ *
+ * The mutex is released around ppoll() and recvfrom(). Datagrams from another
+ * endpoint or with another size are counted as rejected and the window continues.
+ * EINTR, and EAGAIN after readiness, recompute the remaining time from
+ * receive_deadline. A window that closes without feedback is counted as a
+ * timeout. POLLERR, POLLHUP, POLLNVAL, and other ppoll() or recvfrom() errors are
+ * fatal: they increment socket_error_count and stop the worker.
+ *
+ * Returns TSN_BACKEND_OK with the mutex held. Returns TSN_BACKEND_ERROR_SYNC when
+ * the mutex could not be reacquired; the mutex is then not held and the caller
+ * must exit without accessing shared state.
+ */
+static tsn_backend_error_t receive_cycle(tsn_backend_t *backend, const struct timespec *receive_deadline)
+{
+    int descriptor = backend->socket_fd;
+
+    for (;;) {
+        struct timespec now;
+        struct timespec timeout;
+        struct pollfd poll_descriptor;
+        struct sockaddr_in6 source;
+        socklen_t source_length = sizeof(source);
+        uint64_t remaining_ns;
+        ssize_t received = -1;
+        int poll_result;
+        int poll_errno;
+        int receive_errno = 0;
+
+        if (backend->stop_requested) {
+            return TSN_BACKEND_OK;
+        }
+
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
+            return TSN_BACKEND_OK;
+        }
+
+        remaining_ns = tsn_timespec_difference_ns(receive_deadline, &now);
+        if (remaining_ns == 0U) {
+            backend->feedback_timeout_count = add_saturating_u64(backend->feedback_timeout_count, 1U);
+            return TSN_BACKEND_OK;
+        }
+
+        timeout.tv_sec = (time_t)(remaining_ns / 1000000000U);
+        timeout.tv_nsec = (long)(remaining_ns % 1000000000U);
+        poll_descriptor.fd = descriptor;
+        poll_descriptor.events = POLLIN;
+        poll_descriptor.revents = 0;
+
+        if (pthread_mutex_unlock(&backend->mutex) != 0) {
+            worker_fail(backend, TSN_BACKEND_ERROR_SYNC);
+            return TSN_BACKEND_OK;
+        }
+
+        poll_result = ppoll(&poll_descriptor, 1, &timeout, NULL);
+        poll_errno = errno;
+        /* Fatal flags take priority, so recvfrom() is skipped whenever one is set. */
+        if (poll_result > 0 && (poll_descriptor.revents & POLLIN) != 0 &&
+            (poll_descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) {
+            /* The extra byte lets an oversized datagram be detected instead of truncated. */
+            received = recvfrom(
+                descriptor,
+                backend->receive_buffer,
+                backend->feedback_size + 1U,
+                0,
+                (struct sockaddr *)&source,
+                &source_length
+            );
+            receive_errno = errno;
+        }
+
+        if (pthread_mutex_lock(&backend->mutex) != 0) {
+            return TSN_BACKEND_ERROR_SYNC;
+        }
+
+        if (poll_result < 0) {
+            if (poll_errno == EINTR) {
+                continue;
+            }
+            backend->socket_error_count = add_saturating_u64(backend->socket_error_count, 1U);
+            worker_fail(backend, TSN_BACKEND_ERROR_POLL);
+            return TSN_BACKEND_OK;
+        }
+
+        if (poll_result == 0) {
+            backend->feedback_timeout_count = add_saturating_u64(backend->feedback_timeout_count, 1U);
+            return TSN_BACKEND_OK;
+        }
+
+        if ((poll_descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            backend->socket_error_count = add_saturating_u64(backend->socket_error_count, 1U);
+            worker_fail(backend, TSN_BACKEND_ERROR_POLL);
+            return TSN_BACKEND_OK;
+        }
+
+        if ((poll_descriptor.revents & POLLIN) == 0) {
+            continue;
+        }
+
+        if (received < 0) {
+            if (receive_errno == EINTR || receive_errno == EAGAIN || receive_errno == EWOULDBLOCK) {
+                continue;
+            }
+            backend->socket_error_count = add_saturating_u64(backend->socket_error_count, 1U);
+            worker_fail(backend, TSN_BACKEND_ERROR_RECEIVE);
+            return TSN_BACKEND_OK;
+        }
+
+        if (!endpoint_matches(backend, &source) || (size_t)received != backend->feedback_size) {
+            backend->rejected_feedback_count = add_saturating_u64(backend->rejected_feedback_count, 1U);
+            continue;
+        }
+
+        publish_feedback_locked(backend, backend->receive_buffer);
+        return TSN_BACKEND_OK;
+    }
+}
+
+/**
  * Worker entry point. Holds the mutex while accessing shared state and releases it
- * while waiting or sending the command snapshot. Runs the first cycle
- * immediately, then runs later cycles on absolute CLOCK_MONOTONIC deadlines. Late
- * wake-ups skip stale ticks, which are counted but not replayed. Exits after a
- * stop request or an internal failure.
+ * while waiting for feedback, sleeping, or sending the command snapshot. Sends the
+ * first command immediately. Each later iteration receives feedback for at most
+ * receive_timeout_ns, waits for the next absolute CLOCK_MONOTONIC tick, and sends
+ * again. Late wake-ups skip stale ticks, which are counted but not replayed. Exits
+ * after a stop request or an internal failure.
  */
 static void *worker_main(void *argument)
 {
     tsn_backend_t *backend = argument;
     struct timespec deadline;
     struct timespec now;
+    struct timespec receive_deadline;
     tsn_backend_error_t outcome = TSN_BACKEND_OK;
     uint64_t skipped_ticks = 0U;
     tsn_backend_error_t cycle_error;
@@ -428,33 +598,60 @@ static void *worker_main(void *argument)
     }
 
     while (!backend->stop_requested) {
-        /* Atomically releases the mutex while sleeping and reacquires it before returning. */
-        result = pthread_cond_timedwait(&backend->condition, &backend->mutex, &deadline);
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            outcome = TSN_BACKEND_ERROR_THREAD;
+            worker_fail(backend, outcome);
+            break;
+        }
+
+        receive_deadline = now;
+        if (!tsn_timespec_add_ns(&receive_deadline, backend->receive_timeout_ns)) {
+            outcome = TSN_BACKEND_ERROR_THREAD;
+            worker_fail(backend, outcome);
+            break;
+        }
+        /* The window never extends past the tick the worker is waiting for. */
+        if (tsn_timespec_difference_ns(&receive_deadline, &deadline) != 0U) {
+            receive_deadline = deadline;
+        }
+
+        cycle_error = receive_cycle(backend, &receive_deadline);
+        if (cycle_error != TSN_BACKEND_OK) {
+            return (void *)(uintptr_t)cycle_error;
+        }
+
+        while (!backend->stop_requested) {
+            /* Atomically releases the mutex while sleeping and reacquires it before returning. */
+            result = pthread_cond_timedwait(&backend->condition, &backend->mutex, &deadline);
+            if (result == ETIMEDOUT || backend->stop_requested) {
+                break;
+            }
+            if (result != 0) {
+                outcome = TSN_BACKEND_ERROR_SYNC;
+                worker_fail(backend, outcome);
+                break;
+            }
+            /* Spurious wake-ups re-wait with the same deadline. */
+        }
+
         if (backend->stop_requested) {
             break;
         }
 
-        /* Spurious wake-ups reach the loop head with the same deadline. */
-        if (result == ETIMEDOUT) {
-            if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-                outcome = TSN_BACKEND_ERROR_THREAD;
-                worker_fail(backend, outcome);
-                break;
-            }
-            if (!tsn_timespec_advance_deadline(&deadline, &now, backend->cycle_period_ns, &skipped_ticks)) {
-                outcome = TSN_BACKEND_ERROR_THREAD;
-                worker_fail(backend, outcome);
-                break;
-            }
-            backend->missed_cycle_count = add_saturating_u64(backend->missed_cycle_count, skipped_ticks);
-            cycle_error = run_cycle(backend);
-            if (cycle_error != TSN_BACKEND_OK) {
-                return (void *)(uintptr_t)cycle_error;
-            }
-        } else if (result != 0) {
-            outcome = TSN_BACKEND_ERROR_SYNC;
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+            outcome = TSN_BACKEND_ERROR_THREAD;
             worker_fail(backend, outcome);
             break;
+        }
+        if (!tsn_timespec_advance_deadline(&deadline, &now, backend->cycle_period_ns, &skipped_ticks)) {
+            outcome = TSN_BACKEND_ERROR_THREAD;
+            worker_fail(backend, outcome);
+            break;
+        }
+        backend->missed_cycle_count = add_saturating_u64(backend->missed_cycle_count, skipped_ticks);
+        cycle_error = run_cycle(backend);
+        if (cycle_error != TSN_BACKEND_OK) {
+            return (void *)(uintptr_t)cycle_error;
         }
     }
 
@@ -556,7 +753,7 @@ tsn_backend_error_t tsn_backend_create(
 
     *backend = NULL;
 
-    if (command_size == 0 || feedback_size == 0 || cycle_period_ns == 0) {
+    if (command_size == 0 || feedback_size == 0 || feedback_size == SIZE_MAX || cycle_period_ns == 0) {
         return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
     }
 
@@ -584,6 +781,12 @@ tsn_backend_error_t tsn_backend_create(
 
     instance->feedback_buffer = calloc(1, feedback_size);
     if (instance->feedback_buffer == NULL) {
+        free_instance(instance);
+        return TSN_BACKEND_ERROR_ALLOCATION;
+    }
+
+    instance->receive_buffer = calloc(1, feedback_size + 1U);
+    if (instance->receive_buffer == NULL) {
         free_instance(instance);
         return TSN_BACKEND_ERROR_ALLOCATION;
     }
@@ -837,6 +1040,8 @@ tsn_backend_error_t tsn_backend_get_diagnostics(
     diagnostics->feedback_update_count = backend->feedback_update_count;
     diagnostics->missed_cycle_count = backend->missed_cycle_count;
     diagnostics->transmitted_payload_count = backend->transmitted_payload_count;
+    diagnostics->rejected_feedback_count = backend->rejected_feedback_count;
+    diagnostics->feedback_timeout_count = backend->feedback_timeout_count;
     diagnostics->socket_error_count = backend->socket_error_count;
     diagnostics->last_error = backend->last_error;
     pthread_mutex_unlock(backend_mutex(backend));
@@ -870,6 +1075,10 @@ const char *tsn_backend_error_string(tsn_backend_error_t error)
         return "socket cleanup failed";
     case TSN_BACKEND_ERROR_SEND:
         return "socket send failed";
+    case TSN_BACKEND_ERROR_POLL:
+        return "socket poll failed";
+    case TSN_BACKEND_ERROR_RECEIVE:
+        return "socket receive failed";
     default:
         return "unknown backend error";
     }

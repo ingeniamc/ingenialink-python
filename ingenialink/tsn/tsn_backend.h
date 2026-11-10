@@ -64,10 +64,25 @@ typedef enum {
     TSN_BACKEND_ERROR_SOCKET_CLEANUP,
 
     /**
-    * The worker failed to send a command datagram. Stored in last_error by the
-    * worker. The backend stays RUNNING until stop() or destroy() joins the worker.
-    */
-    TSN_BACKEND_ERROR_SEND
+     * The worker failed to send a command datagram. Stored in last_error by the
+     * worker. The backend transitions to STOPPING and remains there until stop()
+     * or destroy() joins the worker.
+     */
+    TSN_BACKEND_ERROR_SEND,
+
+    /**
+     * The worker failed to wait for feedback with ppoll(), or reported a socket
+     * error or hangup. Stored in last_error by the worker. The backend transitions
+     * to STOPPING and remains there until stop() or destroy() joins the worker.
+     */
+    TSN_BACKEND_ERROR_POLL,
+
+    /**
+     * The worker failed to receive a feedback datagram with recvfrom(). Stored in
+     * last_error by the worker. The backend transitions to STOPPING and remains
+     * there until stop() or destroy() joins the worker.
+     */
+    TSN_BACKEND_ERROR_RECEIVE
 } tsn_backend_error_t;
 
 /**
@@ -95,7 +110,11 @@ typedef struct {
      */
     uint32_t interface_index;
 
-    /** Receive budget per cycle, in nanoseconds. Must be nonzero and no larger than the cycle period. */
+    /**
+     * Receive budget per cycle, in nanoseconds. Must be nonzero and no larger than
+     * the cycle period. The receive window also closes at the cycle's tick, so a
+     * slow send never extends it past that tick.
+     */
     uint64_t receive_timeout_ns;
 } tsn_backend_udp_config_t;
 
@@ -157,6 +176,15 @@ typedef struct {
 
     /** Number of complete command datagrams successfully sent. */
     uint64_t transmitted_payload_count;
+
+    /**
+     * Number of datagrams discarded because the source endpoint or payload size
+     * did not match the configured drive feedback.
+     */
+    uint64_t rejected_feedback_count;
+
+    /** Number of cycles whose receive budget ended without a valid feedback. */
+    uint64_t feedback_timeout_count;
 
     /** Number of fatal socket I/O errors observed by the worker. */
     uint64_t socket_error_count;
@@ -254,6 +282,13 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *       STOPPED without creating a worker.
  * @note Diagnostic counters are cumulative across runs. last_error and unread
  *       feedback are reset at the start of each run.
+ * @note Each cycle sends at most one command datagram, then waits for at most one
+ *       valid feedback datagram until receive_timeout_ns elapses or the next tick
+ *       arrives, whichever comes first.
+ *       Feedback is accepted only from the configured remote endpoint and only
+ *       when its size equals the configured feedback size. Invalid datagrams
+ *       increment rejected_feedback_count and are discarded. A newer valid
+ *       feedback replaces an unread one (latest wins).
  * @note If worker creation fails, the socket is closed, the backend returns to
  *       STOPPED, and command_update_count is unchanged.
  */
@@ -321,8 +356,10 @@ tsn_backend_error_t tsn_backend_write_command(
 /**
  * @brief Copy the latest unread feedback and mark it consumed.
  *
- * No transport currently produces feedback, so *available is always 0U until
- * one is added. A successful call with unread feedback consumes it; errors never do.
+ * Returns the most recent valid feedback published by the worker. If a newer
+ * valid feedback arrived before the caller read, the older one is replaced
+ * (latest wins). Before any feedback is received, *available is 0U. A successful
+ * call with unread feedback consumes it; errors never do.
  *
  * @param backend Backend handle.
  * @param feedback Caller-owned destination buffer. May be NULL only when no

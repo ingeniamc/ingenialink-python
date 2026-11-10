@@ -620,10 +620,7 @@ def _receive_matching(receiver: socket.socket, expected: bytes, attempts: int) -
     Returns:
         True when a matching datagram arrives within the attempt budget.
     """
-    for _ in range(attempts):
-        if receiver.recv(COMMAND_SIZE * 2) == expected:
-            return True
-    return False
+    return any(receiver.recv(COMMAND_SIZE * 2) == expected for _ in range(attempts))
 
 
 def test_first_cycle_sends_initial_command(
@@ -693,7 +690,7 @@ def test_write_command_reaches_later_datagrams(
 def test_multiple_instances_send_to_their_own_receivers(
     backend_factory: Callable[..., _Backend],
 ) -> None:
-    """Verify that concurrently running instances send only their own payloads to their own endpoints."""
+    """Verify that concurrent instances send only their own payloads to their endpoints."""
     first_receiver = _open_receiver()
     second_receiver = _open_receiver()
     with first_receiver, second_receiver:
@@ -766,3 +763,394 @@ def test_exit_without_consuming_datagrams_is_clean(
 
     with pytest.raises(RuntimeError, match="backend is not running"):
         _ = backend.state
+
+
+def _open_peer(port: int = 0) -> socket.socket:
+    """Open an IPv6 loopback UDP peer that plays the remote drive.
+
+    Returns:
+        A bound peer socket with the standard test receive timeout.
+    """
+    peer = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    peer.bind((REMOTE_ADDRESS, port))
+    peer.settimeout(WAIT_TIMEOUT_S)
+    return peer
+
+
+def _wait_until(predicate: Callable[[], bool], timeout_s: float = WAIT_TIMEOUT_S) -> bool:
+    """Poll a predicate until it holds or the timeout expires.
+
+    Returns:
+        True when the predicate holds before the timeout.
+    """
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(POLL_INTERVAL_S)
+    return predicate()
+
+
+def _wait_for_feedback(backend: _Backend, timeout_s: float = WAIT_TIMEOUT_S) -> bytes | None:
+    """Consume feedback as soon as it is published.
+
+    Returns:
+        The published feedback payload, or None if none arrived in time.
+    """
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        feedback = backend.read_feedback()
+        if feedback is not None:
+            return feedback
+        time.sleep(POLL_INTERVAL_S)
+    return None
+
+
+def test_valid_feedback_is_published_to_read_feedback(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a valid reply from the configured remote endpoint is published."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        payload = _uniform_payload(FEEDBACK_SIZE, 0x5A)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(payload, source)
+            feedback = _wait_for_feedback(backend)
+
+    assert feedback == payload
+
+
+def test_read_feedback_consumes_published_payload(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a published payload is returned once and then reports unavailable."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        payload = _uniform_payload(FEEDBACK_SIZE, 0x3C)
+        with backend.running(bytes(COMMAND_SIZE)):
+            assert backend.read_feedback() is None
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(payload, source)
+            first = _wait_for_feedback(backend)
+            second = backend.read_feedback()
+
+    assert first == payload
+    assert second is None
+
+
+def test_binary_feedback_payload_is_exact(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a short binary payload arrives with exact length and content."""
+    feedback_size = 5
+    payload = b"\x00\xff\x01\x00\x7f"
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            feedback_size,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(payload, source)
+            feedback = _wait_for_feedback(backend)
+
+    assert feedback == payload
+
+
+def test_silent_peer_counts_feedback_timeouts(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that missing replies keep the worker running and increment the timeout counter."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            peer.recvfrom(COMMAND_SIZE * 2)
+            assert _wait_until(lambda: backend.diagnostics["feedback_timeout_count"] >= 3)
+            assert backend.read_feedback() is None
+            assert backend.state == STATE_RUNNING
+            diagnostics = backend.diagnostics
+
+    assert diagnostics["last_error"] == ERROR_OK
+    assert diagnostics["feedback_update_count"] == 0
+    assert diagnostics["rejected_feedback_count"] == 0
+
+
+def test_feedback_sent_immediately_is_published(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a reply sent right after the command is published exactly once."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        payload = _uniform_payload(FEEDBACK_SIZE, 0x77)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(payload, source)
+            feedback = _wait_for_feedback(backend)
+            updates = backend.diagnostics["feedback_update_count"]
+            rejected = backend.diagnostics["rejected_feedback_count"]
+
+    assert feedback == payload
+    assert updates == 1
+    assert rejected == 0
+
+
+def test_late_feedback_is_processed_in_a_later_cycle(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a late reply is accepted in a later cycle without stopping the worker."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        payload = _uniform_payload(FEEDBACK_SIZE, 0x99)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            assert _wait_until(lambda: backend.diagnostics["feedback_timeout_count"] >= 2)
+            peer.sendto(payload, source)
+            feedback = _wait_for_feedback(backend)
+            assert backend.state == STATE_RUNNING
+            last_error = backend.diagnostics["last_error"]
+
+    assert feedback == payload
+    assert last_error == ERROR_OK
+
+
+def test_wrong_size_feedback_is_rejected_without_partial_publication(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that short and long datagrams are dropped and only a full payload is published."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        payload = _uniform_payload(FEEDBACK_SIZE, 0x44)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(bytes(FEEDBACK_SIZE - 1), source)
+            peer.sendto(bytes(FEEDBACK_SIZE + 1), source)
+            assert _wait_until(lambda: backend.diagnostics["rejected_feedback_count"] >= 2)
+            assert backend.read_feedback() is None
+            assert backend.diagnostics["feedback_update_count"] == 0
+
+            peer.sendto(payload, source)
+            feedback = _wait_for_feedback(backend)
+
+    assert feedback == payload
+
+
+def test_unexpected_endpoint_is_discarded_and_last_feedback_kept(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a datagram from another local port is dropped and valid feedback is kept."""
+    local_port = _free_udp_port()
+    peer = _open_peer()
+    intruder = _open_peer()
+    with peer, intruder:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            local_port=local_port,
+            remote_port=peer.getsockname()[1],
+        )
+        valid = _uniform_payload(FEEDBACK_SIZE, 0x10)
+        spoofed = _uniform_payload(FEEDBACK_SIZE, 0x20)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(valid, source)
+            assert _wait_until(lambda: backend.diagnostics["feedback_update_count"] >= 1)
+
+            intruder.sendto(spoofed, (LOCAL_ADDRESS, local_port))
+            assert _wait_until(lambda: backend.diagnostics["rejected_feedback_count"] >= 1)
+            feedback = backend.read_feedback()
+            assert backend.state == STATE_RUNNING
+
+    assert feedback == valid
+
+
+def test_at_most_one_feedback_is_published_per_cycle(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a burst of valid replies publishes at most one update per cycle."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        burst = [_uniform_payload(FEEDBACK_SIZE, value) for value in (0x01, 0x02, 0x03)]
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            before = backend.diagnostics
+            for payload in burst:
+                peer.sendto(payload, source)
+            _wait_for_cycle_count(backend, before["cycle_count"] + 10)
+            after = backend.diagnostics
+            feedback = backend.read_feedback()
+            assert backend.read_feedback() is None
+
+    cycles = after["cycle_count"] - before["cycle_count"]
+    updates = after["feedback_update_count"] - before["feedback_update_count"]
+    assert feedback in burst
+    assert 1 <= updates <= cycles
+
+
+def test_receive_window_is_bounded_by_the_cycle_tick(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a full-period receive budget keeps cycling without feedback."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+            receive_timeout_ns=CYCLE_PERIOD_NS,
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            peer.recvfrom(COMMAND_SIZE * 2)
+            before = backend.diagnostics
+            assert _wait_until(
+                lambda: backend.diagnostics["cycle_count"] >= before["cycle_count"] + 5
+            )
+            after = backend.diagnostics
+            state = backend.state
+
+    assert state == STATE_RUNNING
+    assert after["last_error"] == ERROR_OK
+    assert after["feedback_timeout_count"] > before["feedback_timeout_count"]
+    assert after["feedback_update_count"] == 0
+
+
+def test_exit_during_feedback_wait_is_bounded(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that leaving running() without any reply finishes within the stop timeout."""
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=peer.getsockname()[1],
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            peer.recvfrom(COMMAND_SIZE * 2)
+            started = time.monotonic()
+        elapsed = time.monotonic() - started
+
+    assert elapsed < STOP_TIMEOUT_S
+
+
+def test_second_session_receives_feedback_on_recreated_socket(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a restarted session recreates the socket and receives new feedback."""
+    local_port = _free_udp_port()
+    peer = _open_peer()
+    with peer:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            local_port=local_port,
+            remote_port=peer.getsockname()[1],
+        )
+        first_payload = _uniform_payload(FEEDBACK_SIZE, 0xA1)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(first_payload, source)
+            first = _wait_for_feedback(backend)
+
+        with pytest.raises(RuntimeError, match="backend is not running"):
+            backend.read_feedback()
+
+        second_payload = _uniform_payload(FEEDBACK_SIZE, 0xA2)
+        with backend.running(bytes(COMMAND_SIZE)):
+            _, source = peer.recvfrom(COMMAND_SIZE * 2)
+            peer.sendto(second_payload, source)
+            second = _wait_for_feedback(backend)
+
+    assert first == first_payload
+    assert second == second_payload
+
+
+def test_two_instances_receive_only_their_own_feedback(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that each backend publishes only feedback from its configured endpoint."""
+    first_local = _free_udp_port()
+    second_local = _free_udp_port()
+    first_peer = _open_peer()
+    second_peer = _open_peer()
+    with first_peer, second_peer:
+        first = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            local_port=first_local,
+            remote_port=first_peer.getsockname()[1],
+        )
+        second = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            local_port=second_local,
+            remote_port=second_peer.getsockname()[1],
+        )
+        first_payload = _uniform_payload(FEEDBACK_SIZE, 0xB1)
+        second_payload = _uniform_payload(FEEDBACK_SIZE, 0xB2)
+        cross_payload = _uniform_payload(FEEDBACK_SIZE, 0xB3)
+        with first.running(bytes(COMMAND_SIZE)), second.running(bytes(COMMAND_SIZE)):
+            _, first_source = first_peer.recvfrom(COMMAND_SIZE * 2)
+            _, second_source = second_peer.recvfrom(COMMAND_SIZE * 2)
+            first_peer.sendto(first_payload, first_source)
+            second_peer.sendto(second_payload, second_source)
+            first_feedback = _wait_for_feedback(first)
+            second_feedback = _wait_for_feedback(second)
+
+            first_peer.sendto(cross_payload, (LOCAL_ADDRESS, second_local))
+            assert _wait_until(lambda: second.diagnostics["rejected_feedback_count"] >= 1)
+            assert second.read_feedback() is None
+
+    assert first_feedback == first_payload
+    assert second_feedback == second_payload
