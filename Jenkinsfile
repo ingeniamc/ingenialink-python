@@ -551,11 +551,6 @@ pipeline {
                                     }
                                 }
                                 stage('Stash ARM64 wheel') {
-                                    when {
-                                        expression {
-                                            ARM64_TESTS.anyShouldRun()
-                                        }
-                                    }
                                     steps {
                                         stash(
                                             name: 'publish-files-arm64',
