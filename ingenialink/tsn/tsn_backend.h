@@ -293,7 +293,8 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  * @note Deadlines use CLOCK_TAI on the global grid n * cycle_period_ns + tx_offset_ns.
  *       The first datagram carries initial_command and is sent at the first grid
  *       deadline strictly after start(), not immediately. The system clock must be
- *       synchronized externally; the backend does not manage ptp4l or phc2sys.
+ *       synchronized externally. The backend only reads ptp4l status via pmc; it does
+ *       not start, stop, or configure ptp4l or phc2sys.
  * @note The UDP socket is created, configured as non-blocking, and bound to the
  *       local endpoint while the backend is STARTING, before the worker is
  *       created. A socket or bind failure returns TSN_BACKEND_ERROR_SOCKET or
@@ -311,6 +312,9 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *       feedback replaces an unread one (latest wins).
  * @note If worker creation fails, the socket is closed, the backend returns to
  *       STOPPED, and command_update_count is unchanged.
+ * @note After the socket is bound and before the worker is created, an informative
+ *       clock synchronization check runs and may write one warning to stderr. It
+ *       never changes the return value or the backend state.
  */
 tsn_backend_error_t tsn_backend_start(
     tsn_backend_t *backend,

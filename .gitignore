@@ -18,6 +18,7 @@ _build
 *.c
 !ingenialink/tsn/tsn_backend.c
 !ingenialink/tsn/tsn_timespec.c
+!ingenialink/tsn/tsn_clock_sync.c
 *.o
 *.pyd
 *.so

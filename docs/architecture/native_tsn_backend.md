@@ -15,6 +15,7 @@
   - [UDP transport](#udp-transport)
   - [UDP configuration](#udp-configuration)
   - [Startup](#startup)
+  - [Clock synchronization check](#clock-synchronization-check)
   - [Cycle](#cycle)
   - [Feedback validation](#feedback-validation)
   - [Feedback publication and reads](#feedback-publication-and-reads)
@@ -146,7 +147,7 @@ The cycle period and TX offset are configured in `create()` and remain fixed for
 
 All deadlines use `CLOCK_TAI`. The worker sends on the global grid `deadline[n] = n * cycle_period_ns + tx_offset_ns`, so every backend with the same period and offset shares the same phase. The first command is sent at the first grid deadline strictly after `start()`, not immediately. Later cycles stay on this grid and do not accumulate drift from the start time.
 
-The system clock is synchronized outside the backend. The setup must run `ptp4l` and `phc2sys` so that `CLOCK_TAI` follows the network time reference. The backend does not start or query `ptp4l` or `phc2sys`.
+The system clock is synchronized outside the backend. The setup must run `ptp4l` and `phc2sys` so that `CLOCK_TAI` follows the network time reference. The backend does not start, stop, or configure `ptp4l` or `phc2sys`. Its startup clock check only reads `ptp4l` status through `pmc` (see [Clock synchronization check](#clock-synchronization-check)).
 
 The following timeline shows normal execution followed by a delayed worker. The period is 1 ms and the TX offset is 0. `start()` happens at `0.4 ms`, so the first deadline is `1 ms`.
 
@@ -199,9 +200,28 @@ The configuration is validated by `tsn_backend_create()`, which runs when `runni
 
 1. Copies the initial command, clears `stop_requested`, `feedback_available`, and `last_error`, and enters `STARTING`.
 2. Opens the IPv6 UDP socket and binds the local endpoint. A socket or bind failure returns `TSN_BACKEND_ERROR_SOCKET` or `TSN_BACKEND_ERROR_BIND`, returns the backend to `STOPPED`, and leaves no descriptor open, so the caller can retry.
-3. Creates the worker while holding the mutex. If creation fails, the socket is closed and the backend returns to `STOPPED` with `TSN_BACKEND_ERROR_THREAD`.
-4. Enters `RUNNING` and counts the initial command as one command update.
-5. Computes the first global `CLOCK_TAI` deadline. The first datagram is sent at that deadline, not immediately.
+3. Runs the [clock synchronization check](#clock-synchronization-check). It is informative only: it may write one warning to `stderr` and never changes the result of `start()`.
+4. Creates the worker while holding the mutex. If creation fails, the socket is closed and the backend returns to `STOPPED` with `TSN_BACKEND_ERROR_THREAD`.
+5. Enters `RUNNING` and counts the initial command as one command update.
+6. Computes the first global `CLOCK_TAI` deadline. The first datagram is sent at that deadline, not immediately.
+
+### Clock synchronization check
+
+Before the worker is created, `start()` runs a one-time check of the clock setup. The check is informative only. It does not reconfigure the clock, does not start or stop `ptp4l` or `phc2sys`, and does not change the return value or the backend state. It also does not replace `tsncfg verify`.
+
+The check reads three sources:
+
+- **System clock**: `adjtimex()` must succeed, must not report `TIME_ERROR` or `STA_UNSYNC`, and the kernel TAI offset must be configured. `CLOCK_TAI` must be readable.
+- **`CLOCK_TAI` against `/dev/ptp1`**: five samples are taken as `CLOCK_TAI`, PHC, `CLOCK_TAI`. Each offset is the PHC time minus the midpoint of the `CLOCK_TAI` pair, and its uncertainty is the span of that pair. The lowest-uncertainty sample within 10000 ns is used. The offset must be within 5000 ns.
+- **`ptp4l` grandmaster**: `timeout 2 pmc -u -b 0 -t 1 "GET TIME_STATUS_NP"` is run. `gmPresent` must be true, and `master_offset` must be within 1000 ns. If the command fails, times out, or returns a malformed or incomplete value, the check reports it as unavailable.
+
+If any condition fails, `start()` writes one message to `stderr` that lists each failed condition, followed by a line stating that cycle timing relative to the network cannot be guaranteed. Nothing is written when all conditions pass.
+
+Notes:
+
+- The check assumes this node is a follower of the grandmaster. A `ptp4l` instance that is not a follower can report a different offset.
+- The `pmc` query runs while the mutex is held in `STARTING`, so `start()` can take up to about 2 s longer in the worst case. Other callers wait during this time.
+- The `pmc` command uses the default socket. Whether `-s /run/tsncfg/ptp4l.sock` is needed is to be confirmed on the EVK.
 
 ### Cycle
 

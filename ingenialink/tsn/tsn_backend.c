@@ -17,6 +17,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tsn_clock_sync.h"
 #include "tsn_timespec.h"
 
 /** Longest single TAI sleep, so stop() is observed without a condition variable. */
@@ -889,6 +890,7 @@ tsn_backend_error_t tsn_backend_start(
 {
     pthread_t thread;
     tsn_backend_error_t socket_error;
+    tsn_clock_sync_status_t clock_sync_status;
     int create_result;
 
     if (backend == NULL) {
@@ -927,6 +929,10 @@ tsn_backend_error_t tsn_backend_start(
         pthread_mutex_unlock(&backend->mutex);
         return socket_error;
     }
+
+    /* Informative only: may block up to ~2 s on pmc while STARTING; never changes the result. */
+    tsn_clock_sync_check(&clock_sync_status);
+    tsn_clock_sync_report_warning(&clock_sync_status);
 
     /* Held across pthread_create(): the worker blocks on its first lock until this call returns. */
     create_result = pthread_create(&thread, NULL, worker_main, backend);
