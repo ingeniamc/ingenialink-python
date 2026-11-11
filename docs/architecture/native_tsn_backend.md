@@ -119,6 +119,31 @@ The cycle period is configured in `create()` and remains fixed for the lifetime 
 
 The first cycle runs immediately after `start()`. Later cycles follow absolute deadlines from a monotonic clock. This prevents the execution time of one cycle from accumulating as timing drift.
 
+The following timeline shows normal execution followed by a delayed worker. The period is 1 ms.
+
+```mermaid
+sequenceDiagram
+    participant Clock as Monotonic clock
+    participant Worker as Worker thread
+
+    Clock->>Worker: 0 ms · start()
+    Worker->>Worker: Cycle 1<br/>cycle_count = 1<br/>missed_cycle_count = 0
+
+    Clock->>Worker: 1 ms · deadline
+    Worker->>Worker: Cycle 2<br/>cycle_count = 2<br/>missed_cycle_count = 0
+
+    Clock--xWorker: 2 ms · deadline<br/>worker delayed
+    Clock--xWorker: 3 ms · deadline skipped
+
+    Note over Clock,Worker: Worker resumes at 3.5 ms
+    Worker->>Worker: Cycle 3<br/>cycle_count = 3<br/>missed_cycle_count = 1
+
+    Clock->>Worker: 4 ms · next deadline
+    Worker->>Worker: Cycle 4<br/>cycle_count = 4<br/>missed_cycle_count = 1
+```
+
+The worker executes normally at `0 ms` and `1 ms`. The worker cannot run at the `2 ms` deadline. The additional `3 ms` deadline passes while it is still delayed and is counted as missed. When the worker resumes at `3.5 ms`, it executes one cycle. Normal execution continues at `4 ms`. Overdue cycles are not replayed.
+
 ### UDP transport
 
 Each backend instance binds one local IPv6 UDP endpoint and exchanges fixed-size payloads with one remote drive endpoint. Datagrams from any other source address, port, or scope are discarded.
@@ -199,38 +224,6 @@ Within one native handle, counters are cumulative. Python callers observe counte
 | `SOCKET_CLEANUP` | `RuntimeError` | Closing the socket fails during `stop()`. |
 | `SEND`, `POLL`, `RECEIVE` | Not raised | The worker failed and stopped. The error is stored in `last_error` and read through `diagnostics`. |
 
-### Validation status
-
-Unit tests in `tests/test_tsn_native.py` cover the behavior above. They run only on Linux AArch64 and are skipped elsewhere. Validation on the target platform is pending and is not claimed by this document.
-
-The following paths are not covered by deterministic tests yet: single-instance error isolation under induced faults, fatal send, poll, and receive paths, and worker join failure.
-
-
-The following timeline shows normal execution followed by a delayed worker. The period is 1 ms.
-
-```mermaid
-sequenceDiagram
-    participant Clock as Monotonic clock
-    participant Worker as Worker thread
-
-    Clock->>Worker: 0 ms · start()
-    Worker->>Worker: Cycle 1<br/>cycle_count = 1<br/>missed_cycle_count = 0
-
-    Clock->>Worker: 1 ms · deadline
-    Worker->>Worker: Cycle 2<br/>cycle_count = 2<br/>missed_cycle_count = 0
-
-    Clock--xWorker: 2 ms · deadline<br/>worker delayed
-    Clock--xWorker: 3 ms · deadline skipped
-
-    Note over Clock,Worker: Worker resumes at 3.5 ms
-    Worker->>Worker: Cycle 3<br/>cycle_count = 3<br/>missed_cycle_count = 1
-
-    Clock->>Worker: 4 ms · next deadline
-    Worker->>Worker: Cycle 4<br/>cycle_count = 4<br/>missed_cycle_count = 1
-```
-
-The worker executes normally at `0 ms` and `1 ms`. The worker cannot run at the `2 ms` deadline. The additional `3 ms` deadline passes while it is still delayed and is counted as missed. When the worker resumes at `3.5 ms`, it executes one cycle. Normal execution continues at `4 ms`. Overdue cycles are not replayed.
-
 ### Command and feedback
 
 Command and feedback payloads are opaque fixed-size byte buffers. The backend does not interpret their contents.
@@ -238,21 +231,3 @@ Command and feedback payloads are opaque fixed-size byte buffers. The backend do
 #### Command
 
 The command size is fixed when the backend is created. Entering `running(initial_command)` stores the first complete command before the worker begins cyclic execution. While the backend is running, `write_command(command)` atomically replaces the stored command. Commands with an invalid size are rejected without changing the stored command.
-
-#### Feedback
-
-The feedback size is fixed when the backend is created. The backend stores a feedback buffer, but the current worker does not update it. Therefore, `read_feedback()` returns `None`.
-
-### Diagnostics
-
-The `diagnostics` property returns a consistent snapshot with:
-
-- `state`: current lifecycle state.
-- `cycle_period_ns`: configured cycle period.
-- `cycle_count`: cycles actually executed.
-- `command_update_count`: accepted initial commands and command updates.
-- `feedback_update_count`: complete feedback payloads published to the backend.
-- `missed_cycle_count`: scheduled ticks skipped after late wake-ups.
-- `last_error`: latest asynchronous worker error.
-
-Errors returned directly by API calls do not update `last_error`.

@@ -623,7 +623,10 @@ def _receive_matching(receiver: socket.socket, expected: bytes, attempts: int) -
     Returns:
         True when a matching datagram arrives within the attempt budget.
     """
-    return any(receiver.recv(COMMAND_SIZE * 2) == expected for _ in range(attempts))
+    try:
+        return any(receiver.recv(COMMAND_SIZE * 2) == expected for _ in range(attempts))
+    except TimeoutError:
+        return False
 
 
 def test_first_cycle_sends_initial_command(
