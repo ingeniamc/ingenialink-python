@@ -53,6 +53,8 @@ tsn_tx_correlation_result_t tsn_tx_correlation_record(
     id = correlation->next_timestamp_id;
     slot = &correlation->entries[slot_index(id)];
     if (slot->state == TSN_TX_CORRELATION_ENTRY_PENDING) {
+        correlation->next_timestamp_id = id + 1U;
+        *timestamp_id = id;
         return TSN_TX_CORRELATION_FULL;
     }
 

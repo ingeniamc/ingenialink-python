@@ -7,9 +7,11 @@
 /*
  * Private bounded table of pending TX transmissions, keyed by timestamp ID.
  * Capacity is fixed. The caller must serialize record, resolve, and reset.
- * Failed calls leave the table and output arguments unchanged. Deadlines must be
- * normalized. IDs wrap at UINT32_MAX. Duplicate detection holds only until a slot
- * is reused. No physical timestamp is stored.
+ * INVALID_ARGUMENT, UNKNOWN_ID, and DUPLICATE_ID preserve state and outputs.
+ * FULL consumes and returns the next timestamp ID without creating a pending
+ * entry, because the corresponding send was already accepted by the kernel.
+ * Deadlines must be normalized. IDs wrap from UINT32_MAX to 0. Duplicate
+ * detection holds only until a slot is reused. No physical timestamp is stored.
  */
 
 /* Must be a power of two so that index = timestamp_id & (capacity - 1). */
@@ -55,7 +57,8 @@ void tsn_tx_correlation_reset(tsn_tx_correlation_t *correlation);
 
 /*
  * Registers a transmission and returns its ID. Returns FULL when the slot for the next
- * ID still holds a pending entry.
+ * ID still holds a pending entry. FULL still consumes and returns that ID, but does not
+ * overwrite the slot or increment pending_count.
  */
 tsn_tx_correlation_result_t tsn_tx_correlation_record(
     tsn_tx_correlation_t *correlation,

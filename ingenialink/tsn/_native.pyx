@@ -28,6 +28,9 @@ cdef extern from "tsn_backend.h":
         TSN_BACKEND_ERROR_TIMESTAMP_SOCKET
         TSN_BACKEND_ERROR_PHC
         TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP
+        TSN_BACKEND_ERROR_TIMESTAMP_THREAD
+        TSN_BACKEND_ERROR_TIMESTAMP_POLL
+        TSN_BACKEND_ERROR_TIMESTAMP_RECEIVE
     ctypedef struct tsn_backend_udp_config_t:
         const char *local_address
         uint16_t local_port

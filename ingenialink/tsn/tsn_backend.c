@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -20,9 +21,20 @@
 #include "tsn_clock_sync.h"
 #include "tsn_hw_timestamp.h"
 #include "tsn_timespec.h"
+#include "tsn_tx_collector.h"
+#include "tsn_tx_correlation.h"
 
 /** Longest single TAI sleep, so stop() is observed without a condition variable. */
 #define STOP_CHECK_INTERVAL_NS 10000000ULL
+
+/** Longest wait for error-queue events before the collector checks for a stop request. */
+#define TX_COLLECTOR_POLL_TIMEOUT_MS 10
+
+/** Pause after a collector pass that read nothing, so a socket error does not spin. */
+#define TX_COLLECTOR_IDLE_PAUSE_NS 1000000L
+
+/** Time budget for draining completions of the last command after a stop request. */
+#define TX_COLLECTOR_FINAL_DRAIN_NS 20000000ULL
 
 /** @brief Private state owned by one native backend instance. */
 struct tsn_backend {
@@ -133,6 +145,48 @@ struct tsn_backend {
 
     /** Latest asynchronous or internal worker error. */
     tsn_backend_error_t last_error;
+
+    /** TX timestamp correlation table. Protected by tx_timestamp_mutex. */
+    tsn_tx_correlation_t tx_correlation;
+
+    /**
+     * Protects the correlation table, collector flags, and latest TX timestamp. Lock order:
+     * mutex, then tx_timestamp_mutex. The collector never takes mutex.
+     */
+    pthread_mutex_t tx_timestamp_mutex;
+
+    /** True while tx_timestamp_mutex is initialized and not yet destroyed. */
+    bool tx_timestamp_mutex_live;
+
+    /** Collector thread identifier, valid while tx_timestamp_thread_created is true. */
+    pthread_t tx_timestamp_thread;
+
+    /** True after the collector thread is created and until it is joined. */
+    bool tx_timestamp_thread_created;
+
+    /** Requests collector termination. Protected by tx_timestamp_mutex. */
+    bool tx_timestamp_stop_requested;
+
+    /** First internal collector error of the run. Protected by tx_timestamp_mutex. */
+    tsn_backend_error_t tx_collector_error;
+
+    /** True when the latest fields hold a resolved TX timestamp. Protected by tx_timestamp_mutex. */
+    bool latest_tx_timestamp_available;
+
+    /** Cycle sequence of the latest resolved TX timestamp. Protected by tx_timestamp_mutex. */
+    uint64_t latest_tx_cycle_sequence;
+
+    /** Scheduled TAI deadline of the latest resolved TX timestamp. Protected by tx_timestamp_mutex. */
+    struct timespec latest_tx_deadline_tai;
+
+    /** Raw hardware TX timestamp of the latest resolved TX timestamp. Protected by tx_timestamp_mutex. */
+    struct timespec latest_tx_timestamp_phc;
+
+    /** Internal counters of the run. Protected by tx_timestamp_mutex. */
+    uint64_t tx_unrecorded_count;
+    uint64_t tx_unmatched_count;
+    uint64_t tx_unknown_count;
+    uint64_t tx_duplicate_count;
 };
 
 /**
@@ -155,6 +209,13 @@ static void free_instance(tsn_backend_t *backend)
  */
 static tsn_backend_error_t release_synchronization(tsn_backend_t *backend)
 {
+    if (backend->tx_timestamp_mutex_live) {
+        if (pthread_mutex_destroy(&backend->tx_timestamp_mutex) != 0) {
+            return TSN_BACKEND_ERROR_SYNC;
+        }
+        backend->tx_timestamp_mutex_live = false;
+    }
+
     if (backend->mutex_live) {
         if (pthread_mutex_destroy(&backend->mutex) != 0) {
             return TSN_BACKEND_ERROR_SYNC;
@@ -175,6 +236,11 @@ static tsn_backend_error_t init_synchronization(tsn_backend_t *backend)
         return TSN_BACKEND_ERROR_SYNC;
     }
     backend->mutex_live = true;
+
+    if (pthread_mutex_init(&backend->tx_timestamp_mutex, NULL) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+    backend->tx_timestamp_mutex_live = true;
     return TSN_BACKEND_OK;
 }
 
@@ -355,6 +421,45 @@ static bool send_command_snapshot(const tsn_backend_t *backend, int descriptor)
 }
 
 /**
+ * Sends the command snapshot and, with hardware TX timestamping enabled, records its ID.
+ * Called without the mutex. tx_timestamp_mutex is held across sendto() and record(), so
+ * the collector cannot resolve the ID before it is recorded. A record failure is counted
+ * and does not fail the send. A lock failure is reported as a send failure.
+ */
+static bool send_and_record(
+    tsn_backend_t *backend,
+    int descriptor,
+    uint64_t cycle_sequence,
+    const struct timespec *scheduled_deadline
+)
+{
+    uint32_t timestamp_id = 0U;
+    bool sent;
+
+    if (!backend->timestamping.enabled) {
+        return send_command_snapshot(backend, descriptor);
+    }
+
+    if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
+        return false;
+    }
+
+    sent = send_command_snapshot(backend, descriptor);
+    if (sent &&
+        tsn_tx_correlation_record(
+            &backend->tx_correlation,
+            cycle_sequence,
+            scheduled_deadline,
+            &timestamp_id
+        ) != TSN_TX_CORRELATION_OK) {
+        backend->tx_unrecorded_count = add_saturating_u64(backend->tx_unrecorded_count, 1U);
+    }
+
+    pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+    return sent;
+}
+
+/**
  * Runs one worker cycle. Caller must hold the mutex.
  *
  * Copies the latest command into the snapshot while holding the mutex, counts the
@@ -367,9 +472,10 @@ static bool send_command_snapshot(const tsn_backend_t *backend, int descriptor)
  * the mutex could not be reacquired; the mutex is then not held and the caller
  * must exit without accessing shared state.
  */
-static tsn_backend_error_t run_cycle(tsn_backend_t *backend)
+static tsn_backend_error_t run_cycle(tsn_backend_t *backend, const struct timespec *scheduled_deadline)
 {
     int descriptor = backend->socket_fd;
+    uint64_t cycle_sequence = backend->cycle_count;
     bool sent;
 
     memcpy(backend->command_snapshot_buffer, backend->command_buffer, backend->command_size);
@@ -381,7 +487,7 @@ static tsn_backend_error_t run_cycle(tsn_backend_t *backend)
         return TSN_BACKEND_OK;
     }
 
-    sent = send_command_snapshot(backend, descriptor);
+    sent = send_and_record(backend, descriptor, cycle_sequence, scheduled_deadline);
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
         return TSN_BACKEND_ERROR_SYNC;
@@ -397,6 +503,27 @@ static tsn_backend_error_t run_cycle(tsn_backend_t *backend)
         worker_fail(backend, TSN_BACKEND_ERROR_SEND);
     }
     return TSN_BACKEND_OK;
+}
+
+/**
+ * Returns true when POLLERR only reports queued TX completions. Only applies when hardware
+ * TX timestamping is enabled. SO_ERROR is checked, so a real socket error stays fatal.
+ * Caller must hold the mutex.
+ */
+static bool error_queue_pending(const tsn_backend_t *backend)
+{
+    int socket_error = 0;
+    socklen_t length = sizeof(socket_error);
+
+    if (!backend->timestamping.enabled) {
+        return false;
+    }
+
+    if (getsockopt(backend->socket_fd, SOL_SOCKET, SO_ERROR, &socket_error, &length) != 0) {
+        return false;
+    }
+
+    return socket_error == 0;
 }
 
 /**
@@ -489,9 +616,13 @@ static tsn_backend_error_t receive_cycle(tsn_backend_t *backend, const struct ti
 
         poll_result = ppoll(&poll_descriptor, 1, &timeout, NULL);
         poll_errno = errno;
-        /* Fatal flags take priority, so recvfrom() is skipped whenever one is set. */
+        /*
+         * With hardware TX timestamping, POLLERR can also mean queued TX completions. The
+         * collector drains those, so a readable datagram is still received.
+         */
         if (poll_result > 0 && (poll_descriptor.revents & POLLIN) != 0 &&
-            (poll_descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) == 0) {
+            (poll_descriptor.revents & (POLLHUP | POLLNVAL)) == 0 &&
+            (backend->timestamping.enabled || (poll_descriptor.revents & POLLERR) == 0)) {
             /* The extra byte lets an oversized datagram be detected instead of truncated. */
             received = recvfrom(
                 descriptor,
@@ -525,13 +656,18 @@ static tsn_backend_error_t receive_cycle(tsn_backend_t *backend, const struct ti
             return TSN_BACKEND_OK;
         }
 
-        if ((poll_descriptor.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        if ((poll_descriptor.revents & (POLLHUP | POLLNVAL)) != 0 ||
+            ((poll_descriptor.revents & POLLERR) != 0 && !error_queue_pending(backend))) {
             backend->socket_error_count = add_saturating_u64(backend->socket_error_count, 1U);
             worker_fail(backend, TSN_BACKEND_ERROR_POLL);
             return TSN_BACKEND_OK;
         }
 
         if ((poll_descriptor.revents & POLLIN) == 0) {
+            /* Only queued TX completions are pending. Yield so the collector can drain them. */
+            if ((poll_descriptor.revents & POLLERR) != 0) {
+                sched_yield();
+            }
             continue;
         }
 
@@ -673,7 +809,7 @@ static void *worker_main(void *argument)
         }
         backend->missed_cycle_count = add_saturating_u64(backend->missed_cycle_count, skipped_ticks);
 
-        step_error = run_cycle(backend);
+        step_error = run_cycle(backend, &deadline);
         if (step_error != TSN_BACKEND_OK) {
             return (void *)(uintptr_t)step_error;
         }
@@ -709,8 +845,8 @@ static void *worker_main(void *argument)
 }
 
 /**
- * Records a joined worker's result and returns the backend to STOPPED. The caller
- * must hold the mutex.
+ * Records a joined worker's result in last_error. The caller must hold the mutex. The
+ * state changes later, after the collector and the run resources are released.
  */
 static void record_worker_result(tsn_backend_t *backend, void *worker_result)
 {
@@ -719,29 +855,284 @@ static void record_worker_result(tsn_backend_t *backend, void *worker_result)
     if (worker_error != TSN_BACKEND_OK && backend->last_error == TSN_BACKEND_OK) {
         backend->last_error = worker_error;
     }
+}
 
-    backend->stop_requested = false;
-    backend->state = TSN_BACKEND_STATE_STOPPED;
+/** Keeps the first internal collector error of the run. Takes tx_timestamp_mutex. */
+static void record_tx_collector_error(tsn_backend_t *backend, tsn_backend_error_t error)
+{
+    if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
+        return;
+    }
+
+    if (backend->tx_collector_error == TSN_BACKEND_OK) {
+        backend->tx_collector_error = error;
+    }
+
+    pthread_mutex_unlock(&backend->tx_timestamp_mutex);
 }
 
 /**
- * Requests worker termination and joins the worker. A successful join permanently
- * clears thread ownership, so the worker is never joined again, even if the
- * post-join bookkeeping below reports an error. A failed join keeps ownership for
- * a retry. Lifecycle operations must not run concurrently with each other.
+ * Resolves one parsed completion under tx_timestamp_mutex. Events without a timestamp or
+ * an ID, unknown IDs, and duplicate IDs are counted and dropped. Returns an error only
+ * when the lock fails.
+ */
+static tsn_backend_error_t publish_tx_event(
+    tsn_backend_t *backend,
+    const tsn_tx_collector_event_t *event
+)
+{
+    uint64_t cycle_sequence = 0U;
+    struct timespec scheduled_deadline = {0, 0};
+    tsn_tx_correlation_result_t result;
+
+    if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+
+    if (!event->has_timestamp || !event->has_id) {
+        backend->tx_unmatched_count = add_saturating_u64(backend->tx_unmatched_count, 1U);
+    } else {
+        result = tsn_tx_correlation_resolve(
+            &backend->tx_correlation,
+            event->timestamp_id,
+            &cycle_sequence,
+            &scheduled_deadline
+        );
+
+        if (result == TSN_TX_CORRELATION_OK) {
+            backend->latest_tx_timestamp_available = true;
+            backend->latest_tx_cycle_sequence = cycle_sequence;
+            backend->latest_tx_deadline_tai = scheduled_deadline;
+            backend->latest_tx_timestamp_phc = event->hardware_timestamp;
+        } else if (result == TSN_TX_CORRELATION_UNKNOWN_ID) {
+            backend->tx_unknown_count = add_saturating_u64(backend->tx_unknown_count, 1U);
+        } else if (result == TSN_TX_CORRELATION_DUPLICATE_ID) {
+            backend->tx_duplicate_count = add_saturating_u64(backend->tx_duplicate_count, 1U);
+        } else if (backend->tx_collector_error == TSN_BACKEND_OK) {
+            backend->tx_collector_error = TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+    return TSN_BACKEND_OK;
+}
+
+/**
+ * Reads error-queue messages until the queue is empty or an error occurs. Sets
+ * drained_any when at least one message was read.
+ */
+static tsn_backend_error_t drain_error_queue(tsn_backend_t *backend, bool *drained_any)
+{
+    tsn_tx_collector_event_t event;
+    tsn_backend_error_t error;
+    bool received = false;
+
+    *drained_any = false;
+
+    for (;;) {
+        error = tsn_tx_collector_receive(backend->socket_fd, &event, &received);
+        if (error != TSN_BACKEND_OK) {
+            return error;
+        }
+
+        if (!received) {
+            return TSN_BACKEND_OK;
+        }
+
+        *drained_any = true;
+        error = publish_tx_event(backend, &event);
+        if (error != TSN_BACKEND_OK) {
+            return error;
+        }
+    }
+}
+
+/**
+ * TX collector entry point. Polls the socket for POLLERR and drains the error queue.
+ * Internal errors are stored in tx_collector_error and never stop the worker. A poll
+ * failure ends the collector. A recvmsg failure keeps it running with a short pause.
+ * On stop, it drains for at most TX_COLLECTOR_FINAL_DRAIN_NS.
+ */
+static void *tx_timestamp_collector_main(void *argument)
+{
+    tsn_backend_t *backend = argument;
+    struct pollfd poll_descriptor;
+    struct timespec pause;
+    struct timespec drain_start;
+    struct timespec now;
+    tsn_backend_error_t error;
+    bool stop_requested;
+    bool drained_any = false;
+    int poll_result;
+
+    pause.tv_sec = 0;
+    pause.tv_nsec = TX_COLLECTOR_IDLE_PAUSE_NS;
+    poll_descriptor.fd = backend->socket_fd;
+    poll_descriptor.events = POLLERR;
+
+    for (;;) {
+        if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
+            return (void *)(uintptr_t)TSN_BACKEND_ERROR_SYNC;
+        }
+        stop_requested = backend->tx_timestamp_stop_requested;
+        pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+
+        if (stop_requested) {
+            break;
+        }
+
+        poll_descriptor.revents = 0;
+        poll_result = poll(&poll_descriptor, 1, TX_COLLECTOR_POLL_TIMEOUT_MS);
+        if (poll_result < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            record_tx_collector_error(backend, TSN_BACKEND_ERROR_TIMESTAMP_POLL);
+            break;
+        }
+
+        if ((poll_descriptor.revents & POLLNVAL) != 0) {
+            record_tx_collector_error(backend, TSN_BACKEND_ERROR_TIMESTAMP_POLL);
+            break;
+        }
+
+        if ((poll_descriptor.revents & POLLERR) == 0) {
+            continue;
+        }
+
+        error = drain_error_queue(backend, &drained_any);
+        if (error == TSN_BACKEND_ERROR_SYNC) {
+            return (void *)(uintptr_t)error;
+        }
+        if (error != TSN_BACKEND_OK) {
+            record_tx_collector_error(backend, error);
+        }
+
+        /* Without a message, POLLERR reports a socket error. Pause so the loop cannot spin. */
+        if (error != TSN_BACKEND_OK || !drained_any) {
+            nanosleep(&pause, NULL);
+        }
+    }
+
+    if (clock_gettime(CLOCK_MONOTONIC, &drain_start) != 0) {
+        return (void *)(uintptr_t)TSN_BACKEND_OK;
+    }
+
+    for (;;) {
+        error = drain_error_queue(backend, &drained_any);
+        if (error == TSN_BACKEND_ERROR_SYNC) {
+            return (void *)(uintptr_t)error;
+        }
+        if (error != TSN_BACKEND_OK) {
+            record_tx_collector_error(backend, error);
+            break;
+        }
+
+        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+            tsn_timespec_difference_ns(&now, &drain_start) >= TX_COLLECTOR_FINAL_DRAIN_NS) {
+            break;
+        }
+
+        nanosleep(&pause, NULL);
+    }
+
+    return (void *)(uintptr_t)TSN_BACKEND_OK;
+}
+
+/**
+ * Enables error-queue reads, resets the correlation state for the run, and creates the
+ * collector thread. Does nothing when hardware TX timestamping is disabled. Caller must
+ * hold the mutex and must not hold tx_timestamp_mutex.
+ */
+static tsn_backend_error_t start_tx_collector(tsn_backend_t *backend)
+{
+    tsn_backend_error_t error;
+    int create_result;
+
+    if (!backend->timestamping.enabled) {
+        return TSN_BACKEND_OK;
+    }
+
+    error = tsn_tx_collector_enable_error_queue(backend->socket_fd);
+    if (error != TSN_BACKEND_OK) {
+        return error;
+    }
+
+    if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+    tsn_tx_correlation_reset(&backend->tx_correlation);
+    backend->tx_timestamp_stop_requested = false;
+    backend->tx_collector_error = TSN_BACKEND_OK;
+    backend->latest_tx_timestamp_available = false;
+    backend->tx_unrecorded_count = 0U;
+    backend->tx_unmatched_count = 0U;
+    backend->tx_unknown_count = 0U;
+    backend->tx_duplicate_count = 0U;
+    pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+
+    create_result = pthread_create(
+        &backend->tx_timestamp_thread,
+        NULL,
+        tx_timestamp_collector_main,
+        backend
+    );
+    if (create_result != 0) {
+        return TSN_BACKEND_ERROR_TIMESTAMP_THREAD;
+    }
+
+    backend->tx_timestamp_thread_created = true;
+    return TSN_BACKEND_OK;
+}
+
+/**
+ * Requests collector termination and joins it. Returns TSN_BACKEND_OK when no collector
+ * is registered. A failed join keeps the thread registered for a retry. Caller must not
+ * hold tx_timestamp_mutex.
+ */
+static tsn_backend_error_t stop_tx_collector(tsn_backend_t *backend)
+{
+    void *collector_result = NULL;
+
+    if (!backend->tx_timestamp_thread_created) {
+        return TSN_BACKEND_OK;
+    }
+
+    if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+    backend->tx_timestamp_stop_requested = true;
+    pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+
+    if (pthread_join(backend->tx_timestamp_thread, &collector_result) != 0) {
+        return TSN_BACKEND_ERROR_TIMESTAMP_THREAD;
+    }
+
+    backend->tx_timestamp_thread_created = false;
+    return (tsn_backend_error_t)(uintptr_t)collector_result;
+}
+
+/**
+ * Requests worker and collector termination and joins both threads. The worker is joined
+ * first, so the collector still drains the completions of the last command. A successful
+ * join permanently clears thread ownership, so a thread is never joined again. A failed
+ * join keeps its ownership and the state for a retry. Resources are released only after
+ * both threads have exited. Lifecycle operations must not run concurrently with each other.
  */
 static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
 {
     pthread_t thread;
     tsn_backend_error_t cleanup_error;
+    tsn_backend_error_t collector_error;
     void *worker_result = NULL;
     int join_result;
+    bool worker_registered;
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
         return TSN_BACKEND_ERROR_SYNC;
     }
 
-    if (backend->joining || !backend->thread_created ||
+    if (backend->joining || (!backend->thread_created && !backend->tx_timestamp_thread_created) ||
         (backend->state != TSN_BACKEND_STATE_RUNNING && backend->state != TSN_BACKEND_STATE_STOPPING)) {
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_ERROR_INVALID_STATE;
@@ -749,30 +1140,52 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
 
     backend->state = TSN_BACKEND_STATE_STOPPING;
     backend->stop_requested = true;
-    backend->joining = true;
+    worker_registered = backend->thread_created;
+    if (worker_registered) {
+        backend->joining = true;
+    }
     thread = backend->thread;
     pthread_mutex_unlock(&backend->mutex);
 
-    /* Joined without the mutex because the worker must acquire it to observe stop_requested. */
-    join_result = pthread_join(thread, &worker_result);
-    if (join_result != 0) {
-        /* The worker may still be alive, so ownership stays set. Only lifecycle operations read joining. */
+    if (worker_registered) {
+        /* Joined without the mutex because the worker must acquire it to observe stop_requested. */
+        join_result = pthread_join(thread, &worker_result);
+        if (join_result != 0) {
+            /* The worker may still be alive, so ownership stays set. Only lifecycle operations read joining. */
+            backend->joining = false;
+            return TSN_BACKEND_ERROR_THREAD;
+        }
+
+        /* The worker has exited; no later operation may join this thread again. */
+        backend->thread_created = false;
         backend->joining = false;
-        return TSN_BACKEND_ERROR_THREAD;
+
+        if (pthread_mutex_lock(&backend->mutex) != 0) {
+            /* Ownership is already cleared, so a later destroy() does not join the worker again. */
+            return TSN_BACKEND_ERROR_SYNC;
+        }
+        record_worker_result(backend, worker_result);
+        pthread_mutex_unlock(&backend->mutex);
     }
 
-    /* The worker has exited; no later operation may join this thread again. */
-    backend->thread_created = false;
-    backend->joining = false;
+    /* The collector outlives the worker, so it is joined only after the worker has exited. */
+    collector_error = stop_tx_collector(backend);
+    if (backend->tx_timestamp_thread_created) {
+        /* Join failed: resources stay registered and the state stays STOPPING for a retry. */
+        return collector_error;
+    }
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
-        /* Ownership is already cleared, so destroy() releases without joining. */
         return TSN_BACKEND_ERROR_SYNC;
     }
 
-    /* Released after the join so the worker can no longer use the descriptor or timestamps. */
+    /* Released after both threads are joined, so no thread can use the descriptor or timestamps. */
     cleanup_error = release_run_resources(backend);
-    record_worker_result(backend, worker_result);
+    if (cleanup_error == TSN_BACKEND_OK) {
+        cleanup_error = collector_error;
+    }
+    backend->stop_requested = false;
+    backend->state = TSN_BACKEND_STATE_STOPPED;
     pthread_mutex_unlock(&backend->mutex);
     return cleanup_error;
 }
@@ -859,6 +1272,7 @@ tsn_backend_error_t tsn_backend_create(
     instance->feedback_size = feedback_size;
     instance->feedback_available = false;
     instance->last_error = TSN_BACKEND_OK;
+    tsn_tx_correlation_init(&instance->tx_correlation);
 
     error = init_synchronization(instance);
     if (error != TSN_BACKEND_OK) {
@@ -886,10 +1300,10 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend)
         return TSN_BACKEND_OK;
     }
 
-    if (backend->thread_created) {
+    if (backend->thread_created || backend->tx_timestamp_thread_created) {
         stop_error = stop_worker(backend);
-        if (backend->thread_created) {
-            /* The worker may still use the backend, so it must not be freed. */
+        if (backend->thread_created || backend->tx_timestamp_thread_created) {
+            /* A thread may still use the backend, so it must not be freed. */
             return stop_error;
         }
     }
@@ -920,6 +1334,7 @@ tsn_backend_error_t tsn_backend_start(
     tsn_backend_error_t socket_error;
     tsn_backend_error_t timestamp_error;
     tsn_clock_sync_status_t clock_sync_status;
+    tsn_backend_error_t collector_error;
     int create_result;
 
     if (backend == NULL) {
@@ -939,7 +1354,7 @@ tsn_backend_error_t tsn_backend_start(
     }
 
     if (backend->state != TSN_BACKEND_STATE_STOPPED || backend->thread_created || backend->joining ||
-        backend->socket_fd >= 0) {
+        backend->tx_timestamp_thread_created || backend->socket_fd >= 0) {
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_ERROR_INVALID_STATE;
     }
@@ -968,6 +1383,15 @@ tsn_backend_error_t tsn_backend_start(
         return timestamp_error;
     }
 
+    /* Started before the worker, so every completion of the run has a collector to read it. */
+    collector_error = start_tx_collector(backend);
+    if (collector_error != TSN_BACKEND_OK) {
+        (void)release_run_resources(backend);
+        backend->state = TSN_BACKEND_STATE_STOPPED;
+        pthread_mutex_unlock(&backend->mutex);
+        return collector_error;
+    }
+
     /* Informative only: may block up to ~2 s on pmc while STARTING; never changes the result. */
     tsn_clock_sync_check(&clock_sync_status);
     tsn_clock_sync_report_warning(&clock_sync_status);
@@ -975,8 +1399,14 @@ tsn_backend_error_t tsn_backend_start(
     /* Held across pthread_create(): the worker blocks on its first lock until this call returns. */
     create_result = pthread_create(&thread, NULL, worker_main, backend);
     if (create_result != 0) {
-        (void)release_run_resources(backend);
-        backend->state = TSN_BACKEND_STATE_STOPPED;
+        (void)stop_tx_collector(backend);
+        if (backend->tx_timestamp_thread_created) {
+            /* The collector still runs, so the socket stays until stop() or destroy(). */
+            backend->state = TSN_BACKEND_STATE_STOPPING;
+        } else {
+            (void)release_run_resources(backend);
+            backend->state = TSN_BACKEND_STATE_STOPPED;
+        }
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_ERROR_THREAD;
     }
@@ -1161,6 +1591,12 @@ const char *tsn_backend_error_string(tsn_backend_error_t error)
         return "PHC device open failed";
     case TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP:
         return "hardware timestamp cleanup failed";
+    case TSN_BACKEND_ERROR_TIMESTAMP_THREAD:
+        return "TX timestamp collector thread failed";
+    case TSN_BACKEND_ERROR_TIMESTAMP_POLL:
+        return "TX timestamp error queue poll failed";
+    case TSN_BACKEND_ERROR_TIMESTAMP_RECEIVE:
+        return "TX timestamp error queue receive failed";
     default:
         return "unknown backend error";
     }

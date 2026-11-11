@@ -21,6 +21,7 @@ _build
 !ingenialink/tsn/tsn_clock_sync.c
 !ingenialink/tsn/tsn_hw_timestamp.c
 !ingenialink/tsn/tsn_tx_correlation.c
+!ingenialink/tsn/tsn_tx_collector.c
 *.o
 *.pyd
 *.so

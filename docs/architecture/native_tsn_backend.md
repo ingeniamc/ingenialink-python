@@ -18,6 +18,7 @@
   - [Clock synchronization check](#clock-synchronization-check)
   - [Cycle](#cycle)
   - [Feedback validation](#feedback-validation)
+  - [Hardware TX timestamp collection](#hardware-tx-timestamp-collection)
   - [Feedback publication and reads](#feedback-publication-and-reads)
   - [Stop, join, and cleanup](#stop-join-and-cleanup)
 - [Diagnostics and errors](#diagnostics-and-errors)
@@ -107,16 +108,17 @@ Leaving the context calls `tsn_backend_destroy()`, which requests worker termina
 
 ### Thread interaction
 
-Two threads interact with the backend while it is running:
+Two threads interact with the backend during normal operation. When hardware TX timestamping is enabled, a third thread collects transmission completions:
 
-- **Caller thread**: enters `running()`, invokes `write_command()` and `read_feedback()`, and leaves the context to stop the worker.
+- **Caller thread**: enters `running()`, invokes `write_command()` and `read_feedback()`, and leaves the context to stop the backend.
 - **Worker thread**: executes the cyclic schedule independently of the caller.
+- **TX timestamp collector thread**: when enabled, drains the socket error queue and correlates hardware timestamps with scheduled transmissions.
 
-The mutex prevents the caller and worker threads from modifying shared state at the same time. It protects lifecycle state, command and feedback buffers, and diagnostic counters.
+The main mutex protects lifecycle state, command and feedback buffers, and the existing diagnostic counters. A dedicated TX timestamp mutex serializes `sendto()` plus correlation registration with collector-side correlation resolution.
 
 The worker sleeps until each deadline without holding the mutex, in slices of at most 10 ms. `stop()` sets the stop request, and the worker observes it at the end of the current slice.
 
-The following diagram focuses on the interaction between both threads. It does not represent exact cycle timing.
+The following diagram focuses on caller and cyclic-worker interaction and omits the optional TX timestamp collector. It does not represent exact cycle timing.
 
 ```mermaid
 sequenceDiagram
@@ -175,7 +177,7 @@ sequenceDiagram
 
 The worker executes at `1 ms` and `2 ms`. It cannot wake at the `3 ms` deadline, and the `4 ms` tick also passes while it is delayed, so it is counted as missed. When the worker resumes at `4.5 ms`, it sends one cycle for the `3 ms` tick and then waits for the `5 ms` tick. Overdue ticks are not replayed.
 
-The deadline controls when the worker calls `sendto()`. It does not guarantee physical wire transmission at that exact instant; hardware TX verification is outside this backend stage.
+The deadline controls when the worker calls `sendto()`. Hardware TX timestamping can observe the physical transmission time, but this stage does not yet compute or expose its error relative to the scheduled TAI deadline.
 
 ## IPv6 UDP transport
 
@@ -196,7 +198,7 @@ The configuration is validated by `tsn_backend_create()`, which runs when `runni
 
 ### Hardware TX timestamping
 
-Hardware TX timestamping is optional and disabled by default. This part configures the interface and the socket, opens the PHC, and releases them on cleanup. It does not read the error queue (`MSG_ERRQUEUE`), does not collect or correlate timestamps, and exposes no timestamp diagnostics. The collector and error queue are outside this part.
+Hardware TX timestamping is optional and disabled by default. It configures the interface and the socket, opens the PHC, collects TX completions from the socket error queue, and correlates them with the sent commands. The collected timestamps are kept in the native backend and are not yet exposed through Python diagnostics.
 
 | Python argument | Native field | Meaning |
 |---|---|---|
@@ -217,6 +219,19 @@ Resources configured during `STARTING`, after the socket is bound and before the
 
 If any step fails, the steps already completed are rolled back in reverse order. The interface policy read at startup is restored exactly, and only if the backend changed it. The socket is closed and the backend returns to `STOPPED` with the original error. Errors from the rollback itself are discarded so that the original error is reported.
 
+### Hardware TX timestamp collection
+
+When hardware TX timestamping is enabled, a collector thread reads TX completions from the socket error queue. The collector is separate from the worker. It starts before the worker and stops after the worker has exited.
+
+- `start()` enables `IPV6_RECVERR` on the socket. Without it, the kernel does not queue the extended error messages that carry the timestamp ID.
+- Each successful command send records a timestamp ID. `tx_timestamp_mutex` is held across `sendto()` and the record, so the collector cannot resolve an ID before it is recorded. A failed send records no ID.
+- A record failure after a successful send is counted in `tx_unrecorded_count`. The send is not failed. The completion of that send cannot be matched, so a nonzero value means the correlation is unreliable.
+- The collector polls the socket for `POLLERR`, reads each message with `MSG_ERRQUEUE | MSG_DONTWAIT`, takes the hardware timestamp from `SCM_TIMESTAMPING` `ts[2]`, and takes the ID from `sock_extended_err.ee_data`, then resolves that ID. A resolved completion updates `latest_tx_timestamp_available`, `latest_tx_cycle_sequence`, `latest_tx_deadline_tai` (the scheduled deadline), and `latest_tx_timestamp_phc` (the hardware timestamp in PHC time). The native code does not compute `tx_error_ns`; the PHC time and the TAI deadline are stored but not subtracted.
+- Completions without a timestamp or an ID are counted in `tx_unmatched_count`. Unknown IDs are counted in `tx_unknown_count`, and duplicate IDs in `tx_duplicate_count`. None of them stops the worker.
+- With timestamping enabled, `POLLERR` on the worker socket can also report queued TX completions. The worker yields and keeps receiving unless `SO_ERROR` reports a real socket error. The collector drains the queue.
+- A `poll()` failure or `POLLNVAL` ends the collector with `TSN_BACKEND_ERROR_TIMESTAMP_POLL`. A `recvmsg()` error is stored with `TSN_BACKEND_ERROR_TIMESTAMP_RECEIVE`, and the collector keeps running after a 1 ms pause. Collector runtime errors do not stop the worker. They are stored internally and are not returned by `stop()` or exposed through `diagnostics` yet.
+- If the collector cannot be created, `start()` releases the run resources and returns `TSN_BACKEND_ERROR_TIMESTAMP_THREAD`.
+
 ### Startup
 
 `start()` performs the following steps while holding the mutex:
@@ -224,10 +239,11 @@ If any step fails, the steps already completed are rolled back in reverse order.
 1. Copies the initial command, clears `stop_requested`, `feedback_available`, and `last_error`, and enters `STARTING`.
 2. Opens the IPv6 UDP socket and binds the local endpoint. A socket or bind failure returns `TSN_BACKEND_ERROR_SOCKET` or `TSN_BACKEND_ERROR_BIND`, returns the backend to `STOPPED`, and leaves no descriptor open, so the caller can retry.
 3. When hardware TX timestamping is enabled, configures it as described in [Hardware TX timestamping](#hardware-tx-timestamping). A failure closes the socket, returns the backend to `STOPPED`, and returns the error.
-4. Runs the [clock synchronization check](#clock-synchronization-check). It is informative only: it may write one warning to `stderr` and never changes the result of `start()`.
-5. Creates the worker while holding the mutex. If creation fails, hardware timestamping is released, the socket is closed, and the backend returns to `STOPPED` with `TSN_BACKEND_ERROR_THREAD`.
-6. Enters `RUNNING` and counts the initial command as one command update.
-7. Computes the first global `CLOCK_TAI` deadline. The first datagram is sent at that deadline, not immediately.
+4. When hardware TX timestamping is enabled, enables `IPV6_RECVERR`, resets the correlation state, and starts the [TX timestamp collector](#hardware-tx-timestamp-collection). A failure releases the run resources, returns the backend to `STOPPED`, and returns the error.
+5. Runs the [clock synchronization check](#clock-synchronization-check). It is informative only: it may write one warning to `stderr` and never changes the result of `start()`.
+6. Creates the worker while holding the mutex. If creation fails, the collector is stopped and joined, hardware timestamping is released, the socket is closed, and the backend returns to `STOPPED` with `TSN_BACKEND_ERROR_THREAD`. If the collector cannot be joined, the backend stays in `STOPPING` and its resources stay registered for a later `stop()` or `destroy()`.
+7. Enters `RUNNING` and counts the initial command as one command update.
+8. Computes the first global `CLOCK_TAI` deadline. The first datagram is sent at that deadline, not immediately.
 
 ### Clock synchronization check
 
@@ -252,7 +268,7 @@ Notes:
 Each cycle has three phases, in this order:
 
 1. **Wait for tick**: the worker sleeps on `CLOCK_TAI` until the next absolute deadline. The wake-up time is measured, and the deadline moves to the first future grid tick. Skipped ticks are added to `missed_cycle_count` and are not replayed.
-2. **Send**: the worker snapshots the command buffer under the mutex, increments `cycle_count`, releases the mutex, and sends the snapshot with `sendto()`. A successful send increments `transmitted_payload_count`. A send failure records `TSN_BACKEND_ERROR_SEND` and moves the backend to `STOPPING`.
+2. **Send**: the worker snapshots the command buffer under the mutex, increments `cycle_count`, releases the mutex, and sends the snapshot with `sendto()`. With hardware TX timestamping, the send and its ID record are done under `tx_timestamp_mutex`. A successful send increments `transmitted_payload_count`. A send failure records `TSN_BACKEND_ERROR_SEND` and moves the backend to `STOPPING`.
 3. **Receive window**: the worker waits for feedback until `receive_timeout_ns` elapses or the next grid tick arrives, whichever comes first. The mutex is released during `ppoll()` and `recvfrom()`.
 
 ### Feedback validation
@@ -262,7 +278,9 @@ A datagram is accepted only if its source endpoint matches the configured remote
 - A datagram that fails validation increments `rejected_feedback_count`, is discarded, and the receive window continues. Rejections share the window; they do not extend it.
 - The worker publishes at most one accepted feedback per cycle. The window ends after that publication.
 - A window that closes without an accepted datagram increments `feedback_timeout_count`. A window ended by a stop request is not counted as a timeout.
-- `POLLERR`, `POLLHUP`, and `POLLNVAL`, and failures of `ppoll()` or `recvfrom()`, are fatal. They record `TSN_BACKEND_ERROR_POLL` or `TSN_BACKEND_ERROR_RECEIVE` in `last_error` and move the backend to `STOPPING`.
+- `POLLHUP` and `POLLNVAL`, and failures of `ppoll()` or `recvfrom()`, are fatal. They record `TSN_BACKEND_ERROR_POLL` or `TSN_BACKEND_ERROR_RECEIVE` in `last_error` and move the backend to `STOPPING`.
+- `POLLERR` is fatal unless hardware TX timestamping is enabled and `SO_ERROR` is zero. In that case it only reports queued TX completions, which the collector drains.
+- A `POLLIN` datagram is still received when `POLLERR` is also set and timestamping is enabled.
 
 ### Feedback publication and reads
 
@@ -273,7 +291,9 @@ A datagram is accepted only if its source endpoint matches the configured remote
 
 ### Stop, join, and cleanup
 
-`stop()` sets `stop_requested` and joins the worker without holding the mutex. The worker observes the request within one sleep slice of at most 10 ms. After a successful join, hardware TX timestamping is released first, in this order: the PHC descriptor is closed, `SO_TIMESTAMPING` is set to 0, and `SIOCSHWTSTAMP` restores the exact policy read at startup (flags, TX type, and RX filter). The restore is attempted once. Its failure clears the changed state, so a retry does not restore again. Then the socket is closed and its descriptor is cleared, so a retry does not close it twice. Every release step runs even if an earlier step fails, and the first error is returned. A timestamping release failure returns `TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP`. A socket close failure returns `TSN_BACKEND_ERROR_SOCKET_CLEANUP`, and the socket is still released from the backend.
+`stop()` sets `stop_requested` and joins the worker without holding the mutex. The worker observes the request within one sleep slice of at most 10 ms. The worker is joined first, so the collector still drains the completions of the last command. The collector then receives its stop request, drains the error queue for at most 20 ms, and is joined. A collector creation or join failure is returned by `stop()`. Collector runtime errors are not. Resources are released only after both threads have exited. If a join fails, the backend stays in `STOPPING` and the thread stays registered for a retry.
+
+After the joins, hardware TX timestamping is released first, in this order: the PHC descriptor is closed, `SO_TIMESTAMPING` is set to 0, and `SIOCSHWTSTAMP` restores the exact policy read at startup (flags, TX type, and RX filter). The restore is attempted once. Its failure clears the changed state, so a retry does not restore again. Then the socket is closed and its descriptor is cleared, so a retry does not close it twice. Every release step runs even if an earlier step fails, and the first error is returned. A timestamping release failure returns `TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP`. A socket close failure returns `TSN_BACKEND_ERROR_SOCKET_CLEANUP`, and the socket is still released from the backend.
 
 Leaving `running()` calls `destroy()`, which performs the same stop and join, then releases hardware timestamping, the socket, and synchronization objects. Every `running()` entry creates a new native handle, so each context starts with a new socket and its own counters.
 
@@ -294,6 +314,8 @@ Leaving `running()` calls `destroy()`, which performs the same stop and join, th
 
 Within one native handle, counters are cumulative. Python callers observe counters from zero in each `running()` context, because each context creates a new handle. `last_error` is cleared on start. Synchronous errors do not change `last_error`.
 
+The TX collector counters (`tx_unrecorded_count`, `tx_unmatched_count`, `tx_unknown_count`, `tx_duplicate_count`) and the `latest_tx_*` values are native only. They are reset at each start and are not yet exported to Python `diagnostics`.
+
 ### UDP error reference
 
 | Error | Python exception | When it occurs |
@@ -308,6 +330,9 @@ Within one native handle, counters are cumulative. Python callers observe counte
 | `TIMESTAMP_SOCKET` | `RuntimeError` | `SO_TIMESTAMPING` fails during `start()`. |
 | `PHC` | `RuntimeError` | `/dev/ptp1` cannot be opened during `start()`. |
 | `TIMESTAMP_CLEANUP` | `RuntimeError` | A timestamping release step fails during `stop()` or `destroy()`, including the restore of the previous interface policy. |
+| `TIMESTAMP_THREAD` | `RuntimeError` | The TX collector cannot be created during `start()`, or cannot be joined during `stop()` or `destroy()`. |
+| `TIMESTAMP_POLL` | Not raised | The TX collector's `poll()` failed or the socket reported `POLLNVAL`. The collector stops. The error is stored internally. |
+| `TIMESTAMP_RECEIVE` | Not raised | The TX collector's error-queue read failed. The collector keeps running. The error is stored internally. |
 | `SEND`, `POLL`, `RECEIVE`, `CLOCK` | Not raised | The worker failed and stopped. `CLOCK` means `CLOCK_TAI` could not be read or used for an absolute sleep. The error is stored in `last_error` and read through `diagnostics`. |
 
 ## Command and feedback payloads

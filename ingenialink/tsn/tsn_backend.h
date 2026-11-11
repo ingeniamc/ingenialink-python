@@ -119,7 +119,26 @@ typedef enum {
      * read at startup failed during stop() or destroy(). Release continues, and the
      * descriptor and the changed flag are cleared.
      */
-    TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP
+    TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP,
+
+    /**
+     * The TX timestamp collector thread could not be created, or could not be joined
+     * during stop(). Returned by tsn_backend_start() when creation fails, in which
+     * case startup is rolled back. During stop() the resources stay registered for a retry.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_THREAD,
+
+    /**
+     * The TX timestamp collector failed to poll the socket error queue. Stored
+     * internally. The collector stops and the cyclic worker keeps running.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_POLL,
+
+    /**
+     * The TX timestamp collector failed to read the socket error queue with recvmsg().
+     * Stored internally. The collector keeps running, and the worker keeps running.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_RECEIVE
 } tsn_backend_error_t;
 
 /**
@@ -304,6 +323,8 @@ tsn_backend_error_t tsn_backend_create(
  *
  * @warning The caller must ensure that no other backend operation runs
  *          concurrently with stop or destroy.
+ * @note The TX collector, when registered, is joined after the worker. A failed
+ *       collector join keeps it registered, and the same retry rule applies.
  * @note A failed join keeps the worker registered, so a C owner may call this
  *       again to join it. Resources are retained while the worker may still run.
  * @note After a successful join, a later destroy releases the backend without
@@ -354,8 +375,12 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *       when its size equals the configured feedback size. Invalid datagrams
  *       increment rejected_feedback_count and are discarded. A newer valid
  *       feedback replaces an unread one (latest wins).
- * @note If worker creation fails, the socket is closed, the backend returns to
- *       STOPPED, and command_update_count is unchanged.
+ * @note When hardware TX timestamping is enabled, the TX collector thread starts
+ *       before the worker. It enables IPV6_RECVERR on the socket and reads the
+ *       error queue. A collector start or creation failure rolls back the run.
+ * @note If worker creation fails, the collector is stopped, the socket is closed,
+ *       the backend returns to STOPPED, and command_update_count is unchanged.
+ *       If the collector cannot be joined, the backend stays STOPPING.
  * @note After the socket is bound and before the worker is created, an informative
  *       clock synchronization check runs and may write one warning to stderr. It
  *       never changes the return value or the backend state.
@@ -392,7 +417,13 @@ tsn_backend_error_t tsn_backend_start(
  *       the socket is released from the backend regardless. If post-join
  *       bookkeeping fails, the mutex error is returned, the backend may stay
  *       STOPPING, and a later tsn_backend_destroy() releases it without joining.
+ * @note The worker is joined first, then the TX collector. The collector drains
+ *       pending error-queue completions for at most 20 ms after stop is requested.
+ *       Socket and timestamp resources are released only after both threads exit.
  * @note A worker failure recorded before the join is reported through last_error.
+ * @note A collector creation or join error is returned synchronously by start()
+ *       or stop(). Runtime poll and receive errors remain internal until TX
+ *       timestamp diagnostics are exposed.
  * @note Synchronous errors do not update last_error.
  */
 tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
