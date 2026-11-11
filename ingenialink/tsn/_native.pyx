@@ -143,7 +143,13 @@ cdef class _Backend:
         self._remote_port = remote_port
         self._interface_index = interface_index
         self._receive_timeout_ns = receive_timeout_ns
-        if tx_offset_ns < 0 or tx_offset_ns >= cycle_period_ns:
+        if tx_offset_ns < 0:
+            raise ValueError("tx_offset_ns must be in the range [0, cycle_period_ns)")
+        if cycle_period_ns == 0:
+            # Zero period is rejected by tsn_backend_create() during running().
+            if tx_offset_ns != 0:
+                raise ValueError("tx_offset_ns must be in the range [0, cycle_period_ns)")
+        elif tx_offset_ns >= cycle_period_ns:
             raise ValueError("tx_offset_ns must be in the range [0, cycle_period_ns)")
         self._tx_offset_ns = tx_offset_ns
 
