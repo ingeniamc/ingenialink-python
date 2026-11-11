@@ -50,9 +50,9 @@ The supported operation sequence is:
 create -> start -> stop -> destroy
 ```
 
-- `create()` allocates the command and feedback buffers and initializes the mutex and condition variable. No worker exists yet.
+- `create()` allocates the command and feedback buffers and initializes the mutex. No worker exists yet.
 - `start()` stores the initial command and creates the worker while holding the mutex, so the worker is recorded with its creation. Calling `start()` while the backend is already running returns an error and leaves the running instance unchanged.
-- `stop()` requests termination, wakes the worker, and joins it. On success the backend returns to `STOPPED`.
+- `stop()` requests termination and joins the worker. The worker observes the request at the end of the current sleep slice, within at most 10 ms. On success the backend returns to `STOPPED`.
 - `destroy()` completes any pending stop, destroys the synchronization objects, and frees the memory. It succeeds only when the handle is fully released. On failure, ownership remains with the caller and the retained handle may only be passed to `destroy()` again.
 - Python callers use `running(initial_command)`. See the Python execution context section below.
 
@@ -113,7 +113,7 @@ Two threads interact with the backend while it is running:
 
 The mutex prevents the caller and worker threads from modifying shared state at the same time. It protects lifecycle state, command and feedback buffers, and diagnostic counters.
 
-The condition variable allows the worker to sleep until the next deadline without holding the mutex. It is also used by `stop()` to wake the worker immediately and request its termination.
+The worker sleeps until each deadline without holding the mutex, in slices of at most 10 ms. `stop()` sets the stop request, and the worker observes it at the end of the current slice.
 
 The following diagram focuses on the interaction between both threads. It does not represent exact cycle timing.
 
@@ -125,52 +125,56 @@ sequenceDiagram
 
     Caller->>Backend: enter running(initial_command)
     Backend->>Worker: create worker thread
-    Worker->>Backend: execute first cycle
-    Worker->>Worker: wait until next deadline
+    Worker->>Worker: wait until first TAI deadline
     Note over Backend,Worker: Waiting releases the mutex
 
     Caller->>Backend: write_command(command)
     Backend-->>Caller: command updated
 
     Worker->>Worker: deadline reached<br/>reacquire mutex
-    Worker->>Backend: execute next cycle
+    Worker->>Backend: send command, then receive window
 
     Caller->>Backend: leave running() (destroy)
-    Backend->>Worker: wake and request stop
+    Backend->>Worker: request stop
     Worker-->>Backend: exit
     Backend-->>Caller: released after worker finishes
 ```
 
 ### Cyclic timing
 
-The cycle period is configured in `create()` and remains fixed for the lifetime of the backend.
+The cycle period and TX offset are configured in `create()` and remain fixed for the lifetime of the backend.
 
-The first cycle runs immediately after `start()`. Later cycles follow absolute deadlines from a monotonic clock. This prevents the execution time of one cycle from accumulating as timing drift.
+All deadlines use `CLOCK_TAI`. The worker sends on the global grid `deadline[n] = n * cycle_period_ns + tx_offset_ns`, so every backend with the same period and offset shares the same phase. The first command is sent at the first grid deadline strictly after `start()`, not immediately. Later cycles stay on this grid and do not accumulate drift from the start time.
 
-The following timeline shows normal execution followed by a delayed worker. The period is 1 ms.
+The system clock is synchronized outside the backend. The setup must run `ptp4l` and `phc2sys` so that `CLOCK_TAI` follows the network time reference. The backend does not start or query `ptp4l` or `phc2sys`.
+
+The following timeline shows normal execution followed by a delayed worker. The period is 1 ms and the TX offset is 0. `start()` happens at `0.4 ms`, so the first deadline is `1 ms`.
 
 ```mermaid
 sequenceDiagram
-    participant Clock as Monotonic clock
+    participant Clock as TAI clock
     participant Worker as Worker thread
 
-    Clock->>Worker: 0 ms · start()
+    Note over Clock,Worker: 0.4 ms · start() · first deadline at 1 ms
+    Clock->>Worker: 1 ms · deadline
     Worker->>Worker: Cycle 1<br/>cycle_count = 1<br/>missed_cycle_count = 0
 
-    Clock->>Worker: 1 ms · deadline
+    Clock->>Worker: 2 ms · deadline
     Worker->>Worker: Cycle 2<br/>cycle_count = 2<br/>missed_cycle_count = 0
 
-    Clock--xWorker: 2 ms · deadline<br/>worker delayed
-    Clock--xWorker: 3 ms · deadline skipped
+    Clock--xWorker: 3 ms · deadline<br/>worker delayed
+    Clock--xWorker: 4 ms · deadline skipped
 
-    Note over Clock,Worker: Worker resumes at 3.5 ms
+    Note over Clock,Worker: Worker resumes at 4.5 ms
     Worker->>Worker: Cycle 3<br/>cycle_count = 3<br/>missed_cycle_count = 1
 
-    Clock->>Worker: 4 ms · next deadline
+    Clock->>Worker: 5 ms · next deadline
     Worker->>Worker: Cycle 4<br/>cycle_count = 4<br/>missed_cycle_count = 1
 ```
 
-The worker executes normally at `0 ms` and `1 ms`. The worker cannot run at the `2 ms` deadline. The additional `3 ms` deadline passes while it is still delayed and is counted as missed. When the worker resumes at `3.5 ms`, it executes one cycle. Normal execution continues at `4 ms`. Overdue cycles are not replayed.
+The worker executes at `1 ms` and `2 ms`. It cannot wake at the `3 ms` deadline, and the `4 ms` tick also passes while it is delayed, so it is counted as missed. When the worker resumes at `4.5 ms`, it sends one cycle for the `3 ms` tick and then waits for the `5 ms` tick. Overdue ticks are not replayed.
+
+The deadline controls when the worker calls `sendto()`. It does not guarantee physical wire transmission at that exact instant; hardware TX verification is outside this backend stage.
 
 ## IPv6 UDP transport
 
@@ -197,14 +201,15 @@ The configuration is validated by `tsn_backend_create()`, which runs when `runni
 2. Opens the IPv6 UDP socket and binds the local endpoint. A socket or bind failure returns `TSN_BACKEND_ERROR_SOCKET` or `TSN_BACKEND_ERROR_BIND`, returns the backend to `STOPPED`, and leaves no descriptor open, so the caller can retry.
 3. Creates the worker while holding the mutex. If creation fails, the socket is closed and the backend returns to `STOPPED` with `TSN_BACKEND_ERROR_THREAD`.
 4. Enters `RUNNING` and counts the initial command as one command update.
+5. Computes the first global `CLOCK_TAI` deadline. The first datagram is sent at that deadline, not immediately.
 
 ### Cycle
 
-Each cycle has three phases:
+Each cycle has three phases, in this order:
 
-1. **Send**: the worker snapshots the command buffer under the mutex, increments `cycle_count`, releases the mutex, and sends the snapshot with `sendto()`. A successful send increments `transmitted_payload_count`. A send failure records `TSN_BACKEND_ERROR_SEND` and moves the backend to `STOPPING`.
-2. **Receive window**: the worker waits for feedback until `receive_timeout_ns` elapses or the next tick arrives, whichever comes first. The mutex is released during `ppoll()` and `recvfrom()`.
-3. **Wait for tick**: the worker sleeps on the condition variable until the next absolute deadline. Skipped ticks are added to `missed_cycle_count`, and the deadline advances to the next future tick.
+1. **Wait for tick**: the worker sleeps on `CLOCK_TAI` until the next absolute deadline. The wake-up time is measured, and the deadline moves to the first future grid tick. Skipped ticks are added to `missed_cycle_count` and are not replayed.
+2. **Send**: the worker snapshots the command buffer under the mutex, increments `cycle_count`, releases the mutex, and sends the snapshot with `sendto()`. A successful send increments `transmitted_payload_count`. A send failure records `TSN_BACKEND_ERROR_SEND` and moves the backend to `STOPPING`.
+3. **Receive window**: the worker waits for feedback until `receive_timeout_ns` elapses or the next grid tick arrives, whichever comes first. The mutex is released during `ppoll()` and `recvfrom()`.
 
 ### Feedback validation
 
@@ -224,7 +229,7 @@ A datagram is accepted only if its source endpoint matches the configured remote
 
 ### Stop, join, and cleanup
 
-`stop()` sets `stop_requested`, wakes the worker through the condition variable, and joins it without holding the mutex. After a successful join, the socket is closed and its descriptor is cleared, so a retry does not close it twice. A close failure returns `TSN_BACKEND_ERROR_SOCKET_CLEANUP`, and the socket is still released from the backend.
+`stop()` sets `stop_requested` and joins the worker without holding the mutex. The worker observes the request within one sleep slice of at most 10 ms. After a successful join, the socket is closed and its descriptor is cleared, so a retry does not close it twice. A close failure returns `TSN_BACKEND_ERROR_SOCKET_CLEANUP`, and the socket is still released from the backend.
 
 Leaving `running()` calls `destroy()`, which performs the same stop and join, then releases the socket and synchronization objects. Every `running()` entry creates a new native handle, so each context starts with a new socket and its own counters.
 
@@ -254,7 +259,7 @@ Within one native handle, counters are cumulative. Python callers observe counte
 | `SOCKET` | `RuntimeError` | Socket creation or configuration fails during `start()`. |
 | `BIND` | `RuntimeError` | The local endpoint cannot be bound, for example because the port is busy. |
 | `SOCKET_CLEANUP` | `RuntimeError` | Closing the socket fails during `stop()`. |
-| `SEND`, `POLL`, `RECEIVE` | Not raised | The worker failed and stopped. The error is stored in `last_error` and read through `diagnostics`. |
+| `SEND`, `POLL`, `RECEIVE`, `CLOCK` | Not raised | The worker failed and stopped. `CLOCK` means `CLOCK_TAI` could not be read or used for an absolute sleep. The error is stored in `last_error` and read through `diagnostics`. |
 
 ## Command and feedback payloads
 

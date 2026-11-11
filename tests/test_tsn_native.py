@@ -40,6 +40,10 @@ CONCURRENT_WRITE_DATAGRAMS = 200
 SESSION_LEAK_ROUNDS = 20
 REJECTED_BURST_COUNT = 5
 TIMEOUT_WINDOW_CYCLES = 3
+TX_OFFSET_NS = 300_000
+# Loopback arrival is timestamped after recv(); integration tolerance, not a TX bound.
+PHASE_TOLERANCE_NS = CYCLE_PERIOD_NS // 2
+GRID_SAMPLE_COUNT = 5
 
 STATE_STOPPED = 0
 STATE_STARTING = 1
@@ -683,7 +687,7 @@ def _receive_matching(receiver: socket.socket, expected: bytes, attempts: int) -
 def test_first_cycle_sends_initial_command(
     backend_factory: Callable[..., _Backend],
 ) -> None:
-    """Verify that the first datagram carries the initial command with the exact length."""
+    """Verify that the first datagram carries the initial command, sent at the first deadline."""
     receiver = _open_receiver()
     with receiver:
         backend = backend_factory(
@@ -697,6 +701,71 @@ def test_first_cycle_sends_initial_command(
             first = receiver.recv(COMMAND_SIZE * 2)
 
     assert first == initial
+
+
+def _tai_now_ns() -> int:
+    """Read CLOCK_TAI, the clock domain used by the worker deadlines.
+
+    Returns:
+        The current CLOCK_TAI time in nanoseconds.
+    """
+    return time.clock_gettime_ns(time.CLOCK_TAI)
+
+
+def _phase_after_grid_tick(timestamp_ns: int) -> int:
+    """Return the distance from the most recent TX grid tick, in nanoseconds.
+
+    Returns:
+        The phase in [0, CYCLE_PERIOD_NS) measured from TX_OFFSET_NS.
+    """
+    return (timestamp_ns - TX_OFFSET_NS) % CYCLE_PERIOD_NS
+
+
+def test_first_datagram_is_observed_near_the_offset_grid(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that the first loopback datagram is observed near the configured TAI phase."""
+    receiver = _open_receiver()
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+            tx_offset_ns=TX_OFFSET_NS,
+        )
+        initial = bytes(range(COMMAND_SIZE))
+        with backend.running(initial):
+            first = receiver.recv(COMMAND_SIZE * 2)
+            arrival_ns = _tai_now_ns()
+
+    assert first == initial
+    assert _phase_after_grid_tick(arrival_ns) < PHASE_TOLERANCE_NS
+
+
+def test_periodic_datagrams_are_observed_near_the_offset_grid(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that loopback datagrams are repeatedly observed near the configured TAI phase."""
+    receiver = _open_receiver()
+    arrivals: list[int] = []
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+            tx_offset_ns=TX_OFFSET_NS,
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            for _ in range(GRID_SAMPLE_COUNT):
+                receiver.recv(COMMAND_SIZE * 2)
+                arrivals.append(_tai_now_ns())
+
+    phases = sorted(_phase_after_grid_tick(arrival) for arrival in arrivals)
+    median_phase = phases[len(phases) // 2]
+
+    assert median_phase < PHASE_TOLERANCE_NS, phases
 
 
 def test_running_sends_one_datagram_per_cycle(

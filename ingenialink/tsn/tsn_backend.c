@@ -19,6 +19,9 @@
 
 #include "tsn_timespec.h"
 
+/** Longest single TAI sleep, so stop() is observed without a condition variable. */
+#define STOP_CHECK_INTERVAL_NS 10000000ULL
+
 /** @brief Private state owned by one native backend instance. */
 struct tsn_backend {
     /** Worker identifier, valid while thread_created is true. */
@@ -26,12 +29,6 @@ struct tsn_backend {
 
     /** Protects lifecycle flags, payload buffers, and diagnostic counters. */
     pthread_mutex_t mutex;
-
-    /**
-     * Lets the worker wait for an absolute deadline and lets stop() wake it
-     * before that deadline.
-     */
-    pthread_cond_t condition;
 
     /**
      * True after pthread_create() succeeds and until pthread_join() succeeds.
@@ -50,9 +47,6 @@ struct tsn_backend {
 
     /** True while the mutex is initialized and not yet destroyed. */
     bool mutex_live;
-
-    /** True while the condition variable is initialized and not yet destroyed. */
-    bool condition_live;
 
     /** Public lifecycle state, protected by mutex. */
     tsn_backend_state_t state;
@@ -147,18 +141,11 @@ static void free_instance(tsn_backend_t *backend)
 }
 
 /**
- * Destroys each synchronization object that is still live. A live flag is cleared
- * only after its object is destroyed, so a retry skips objects already released.
+ * Destroys the mutex if it is still live. The live flag is cleared only after the
+ * destroy succeeds, so a retry does not destroy it twice.
  */
 static tsn_backend_error_t release_synchronization(tsn_backend_t *backend)
 {
-    if (backend->condition_live) {
-        if (pthread_cond_destroy(&backend->condition) != 0) {
-            return TSN_BACKEND_ERROR_SYNC;
-        }
-        backend->condition_live = false;
-    }
-
     if (backend->mutex_live) {
         if (pthread_mutex_destroy(&backend->mutex) != 0) {
             return TSN_BACKEND_ERROR_SYNC;
@@ -170,37 +157,16 @@ static tsn_backend_error_t release_synchronization(tsn_backend_t *backend)
 }
 
 /**
- * Initializes the mutex and a CLOCK_MONOTONIC condition variable. Failure leaves
- * the live flags set for every object created, so the caller releases exactly those.
+ * Initializes the mutex. The live flag is set only on success, so a failure leaves
+ * nothing to release.
  */
 static tsn_backend_error_t init_synchronization(tsn_backend_t *backend)
 {
-    pthread_condattr_t attributes;
-    int result;
-    int attributes_result;
-
     if (pthread_mutex_init(&backend->mutex, NULL) != 0) {
         return TSN_BACKEND_ERROR_SYNC;
     }
     backend->mutex_live = true;
-
-    result = pthread_condattr_init(&attributes);
-    if (result != 0) {
-        return TSN_BACKEND_ERROR_SYNC;
-    }
-
-    result = pthread_condattr_setclock(&attributes, CLOCK_MONOTONIC);
-    if (result == 0) {
-        result = pthread_cond_init(&backend->condition, &attributes);
-        backend->condition_live = (result == 0);
-    }
-
-    attributes_result = pthread_condattr_destroy(&attributes);
-    if (result == 0) {
-        result = attributes_result;
-    }
-
-    return result == 0 ? TSN_BACKEND_OK : TSN_BACKEND_ERROR_SYNC;
+    return TSN_BACKEND_OK;
 }
 
 /**
@@ -475,8 +441,8 @@ static tsn_backend_error_t receive_cycle(tsn_backend_t *backend, const struct ti
             return TSN_BACKEND_OK;
         }
 
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-            worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
+        if (clock_gettime(CLOCK_TAI, &now) != 0) {
+            worker_fail(backend, TSN_BACKEND_ERROR_CLOCK);
             return TSN_BACKEND_OK;
         }
 
@@ -565,102 +531,155 @@ static tsn_backend_error_t receive_cycle(tsn_backend_t *backend, const struct ti
 }
 
 /**
+ * Sleeps on CLOCK_TAI until deadline or a stop request. Caller must hold the mutex.
+ *
+ * The mutex is released around clock_nanosleep(). Each sleep ends after at most
+ * STOP_CHECK_INTERVAL_NS, so stop() is observed without a condition variable. Every
+ * slice uses the same absolute deadline; EINTR re-enters the loop with that deadline.
+ *
+ * Returns TSN_BACKEND_OK with the mutex held. Returns TSN_BACKEND_ERROR_SYNC when the
+ * mutex could not be reacquired; the mutex is then not held and the caller must exit.
+ */
+static tsn_backend_error_t wait_for_deadline(tsn_backend_t *backend, const struct timespec *deadline)
+{
+    for (;;) {
+        struct timespec now;
+        struct timespec slice_end;
+        uint64_t remaining_ns;
+        int sleep_result;
+
+        if (backend->stop_requested) {
+            return TSN_BACKEND_OK;
+        }
+
+        if (clock_gettime(CLOCK_TAI, &now) != 0) {
+            worker_fail(backend, TSN_BACKEND_ERROR_CLOCK);
+            return TSN_BACKEND_OK;
+        }
+
+        remaining_ns = tsn_timespec_difference_ns(deadline, &now);
+        if (remaining_ns == 0U) {
+            return TSN_BACKEND_OK;
+        }
+
+        if (remaining_ns > STOP_CHECK_INTERVAL_NS) {
+            slice_end = now;
+            if (!tsn_timespec_add_ns(&slice_end, STOP_CHECK_INTERVAL_NS)) {
+                worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
+                return TSN_BACKEND_OK;
+            }
+        } else {
+            slice_end = *deadline;
+        }
+
+        if (pthread_mutex_unlock(&backend->mutex) != 0) {
+            worker_fail(backend, TSN_BACKEND_ERROR_SYNC);
+            return TSN_BACKEND_OK;
+        }
+
+        sleep_result = clock_nanosleep(CLOCK_TAI, TIMER_ABSTIME, &slice_end, NULL);
+
+        if (pthread_mutex_lock(&backend->mutex) != 0) {
+            return TSN_BACKEND_ERROR_SYNC;
+        }
+
+        if (sleep_result != 0 && sleep_result != EINTR) {
+            worker_fail(backend, TSN_BACKEND_ERROR_CLOCK);
+            return TSN_BACKEND_OK;
+        }
+    }
+}
+
+/**
  * Worker entry point. Holds the mutex while accessing shared state and releases it
- * while waiting for feedback, sleeping, or sending the command snapshot. Sends the
- * first command immediately. Each later iteration receives feedback for at most
- * receive_timeout_ns, waits for the next absolute CLOCK_MONOTONIC tick, and sends
- * again. Late wake-ups skip stale ticks, which are counted but not replayed. Exits
- * after a stop request or an internal failure.
+ * while sleeping, receiving feedback, or sending the command snapshot.
+ *
+ * The first deadline is the first global CLOCK_TAI tick strictly after the worker
+ * starts, so the first command is not sent immediately. Each cycle waits for its
+ * deadline, sends, receives feedback until the earlier of receive_timeout_ns and the
+ * next tick, and then moves to the next tick. A late wake-up sends once and skips the
+ * ticks it has passed, which are counted but not replayed. Exits after a stop request
+ * or an internal failure.
  */
 static void *worker_main(void *argument)
 {
     tsn_backend_t *backend = argument;
     struct timespec deadline;
+    struct timespec next_deadline;
     struct timespec now;
     struct timespec receive_deadline;
-    tsn_backend_error_t outcome = TSN_BACKEND_OK;
+    tsn_backend_error_t step_error;
+    tsn_backend_error_t outcome;
     uint64_t skipped_ticks = 0U;
-    tsn_backend_error_t cycle_error;
-    int result;
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
         return (void *)(uintptr_t)TSN_BACKEND_ERROR_SYNC;
     }
 
-    if (clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) {
-        worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
+    if (clock_gettime(CLOCK_TAI, &now) != 0) {
+        worker_fail(backend, TSN_BACKEND_ERROR_CLOCK);
         pthread_mutex_unlock(&backend->mutex);
-        return (void *)(uintptr_t)TSN_BACKEND_ERROR_THREAD;
+        return (void *)(uintptr_t)TSN_BACKEND_ERROR_CLOCK;
     }
 
-    cycle_error = run_cycle(backend);
-    if (cycle_error != TSN_BACKEND_OK) {
-        return (void *)(uintptr_t)cycle_error;
-    }
-    if (!tsn_timespec_add_ns(&deadline, backend->cycle_period_ns)) {
+    if (!tsn_timespec_next_cycle_deadline(&now, backend->cycle_period_ns, backend->tx_offset_ns, &deadline)) {
         worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
         pthread_mutex_unlock(&backend->mutex);
         return (void *)(uintptr_t)TSN_BACKEND_ERROR_THREAD;
     }
 
     while (!backend->stop_requested) {
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-            outcome = TSN_BACKEND_ERROR_THREAD;
-            worker_fail(backend, outcome);
-            break;
+        step_error = wait_for_deadline(backend, &deadline);
+        if (step_error != TSN_BACKEND_OK) {
+            return (void *)(uintptr_t)step_error;
         }
-
-        receive_deadline = now;
-        if (!tsn_timespec_add_ns(&receive_deadline, backend->receive_timeout_ns)) {
-            outcome = TSN_BACKEND_ERROR_THREAD;
-            worker_fail(backend, outcome);
-            break;
-        }
-        /* The window never extends past the tick the worker is waiting for. */
-        if (tsn_timespec_difference_ns(&receive_deadline, &deadline) != 0U) {
-            receive_deadline = deadline;
-        }
-
-        cycle_error = receive_cycle(backend, &receive_deadline);
-        if (cycle_error != TSN_BACKEND_OK) {
-            return (void *)(uintptr_t)cycle_error;
-        }
-
-        while (!backend->stop_requested) {
-            /* Atomically releases the mutex while sleeping and reacquires it before returning. */
-            result = pthread_cond_timedwait(&backend->condition, &backend->mutex, &deadline);
-            if (result == ETIMEDOUT || backend->stop_requested) {
-                break;
-            }
-            if (result != 0) {
-                outcome = TSN_BACKEND_ERROR_SYNC;
-                worker_fail(backend, outcome);
-                break;
-            }
-            /* Spurious wake-ups re-wait with the same deadline. */
-        }
-
         if (backend->stop_requested) {
             break;
         }
 
-        if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-            outcome = TSN_BACKEND_ERROR_THREAD;
-            worker_fail(backend, outcome);
+        /* Read after the wake-up so that a late wake-up is measured, not replayed. */
+        if (clock_gettime(CLOCK_TAI, &now) != 0) {
+            worker_fail(backend, TSN_BACKEND_ERROR_CLOCK);
             break;
         }
-        if (!tsn_timespec_advance_deadline(&deadline, &now, backend->cycle_period_ns, &skipped_ticks)) {
-            outcome = TSN_BACKEND_ERROR_THREAD;
-            worker_fail(backend, outcome);
+        next_deadline = deadline;
+        if (!tsn_timespec_advance_deadline(&next_deadline, &now, backend->cycle_period_ns, &skipped_ticks)) {
+            worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
             break;
         }
         backend->missed_cycle_count = add_saturating_u64(backend->missed_cycle_count, skipped_ticks);
-        cycle_error = run_cycle(backend);
-        if (cycle_error != TSN_BACKEND_OK) {
-            return (void *)(uintptr_t)cycle_error;
+
+        step_error = run_cycle(backend);
+        if (step_error != TSN_BACKEND_OK) {
+            return (void *)(uintptr_t)step_error;
         }
+        if (backend->stop_requested) {
+            break;
+        }
+
+        if (clock_gettime(CLOCK_TAI, &now) != 0) {
+            worker_fail(backend, TSN_BACKEND_ERROR_CLOCK);
+            break;
+        }
+        receive_deadline = now;
+        if (!tsn_timespec_add_ns(&receive_deadline, backend->receive_timeout_ns)) {
+            worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
+            break;
+        }
+        /* The window never extends past the next TX instant. */
+        if (tsn_timespec_difference_ns(&receive_deadline, &next_deadline) != 0U) {
+            receive_deadline = next_deadline;
+        }
+
+        step_error = receive_cycle(backend, &receive_deadline);
+        if (step_error != TSN_BACKEND_OK) {
+            return (void *)(uintptr_t)step_error;
+        }
+
+        deadline = next_deadline;
     }
 
+    outcome = backend->last_error;
     pthread_mutex_unlock(&backend->mutex);
     return (void *)(uintptr_t)outcome;
 }
@@ -692,7 +711,6 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
     pthread_t thread;
     tsn_backend_error_t socket_error;
     void *worker_result = NULL;
-    int broadcast_result;
     int join_result;
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
@@ -709,7 +727,6 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
     backend->stop_requested = true;
     backend->joining = true;
     thread = backend->thread;
-    broadcast_result = pthread_cond_broadcast(&backend->condition);
     pthread_mutex_unlock(&backend->mutex);
 
     /* Joined without the mutex because the worker must acquire it to observe stop_requested. */
@@ -736,7 +753,7 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
     if (socket_error != TSN_BACKEND_OK) {
         return socket_error;
     }
-    return broadcast_result != 0 ? TSN_BACKEND_ERROR_SYNC : TSN_BACKEND_OK;
+    return TSN_BACKEND_OK;
 }
 
 tsn_backend_error_t tsn_backend_create(
@@ -1088,6 +1105,8 @@ const char *tsn_backend_error_string(tsn_backend_error_t error)
         return "socket poll failed";
     case TSN_BACKEND_ERROR_RECEIVE:
         return "socket receive failed";
+    case TSN_BACKEND_ERROR_CLOCK:
+        return "CLOCK_TAI read or sleep failed";
     default:
         return "unknown backend error";
     }
