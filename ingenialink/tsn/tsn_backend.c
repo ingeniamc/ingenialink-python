@@ -69,6 +69,9 @@ struct tsn_backend {
     /** Receive budget per cycle in nanoseconds. Immutable after creation. */
     uint64_t receive_timeout_ns;
 
+    /** TX offset within each cycle in nanoseconds. Immutable after creation. */
+    uint64_t tx_offset_ns;
+
     /**
      * UDP socket descriptor, or -1 when no socket is open. Created in STARTING and
      * closed only after the worker has been joined.
@@ -740,6 +743,7 @@ tsn_backend_error_t tsn_backend_create(
     size_t command_size,
     size_t feedback_size,
     uint64_t cycle_period_ns,
+    uint64_t tx_offset_ns,
     const tsn_backend_udp_config_t *udp_config,
     tsn_backend_t **backend
 )
@@ -756,7 +760,8 @@ tsn_backend_error_t tsn_backend_create(
 
     *backend = NULL;
 
-    if (command_size == 0 || feedback_size == 0 || feedback_size == SIZE_MAX || cycle_period_ns == 0) {
+    if (command_size == 0 || feedback_size == 0 || feedback_size == SIZE_MAX || cycle_period_ns == 0 ||
+        tx_offset_ns >= cycle_period_ns) {
         return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
     }
 
@@ -801,6 +806,7 @@ tsn_backend_error_t tsn_backend_create(
     instance->local_endpoint = local_endpoint;
     instance->remote_endpoint = remote_endpoint;
     instance->receive_timeout_ns = udp_config->receive_timeout_ns;
+    instance->tx_offset_ns = tx_offset_ns;
     instance->socket_fd = -1;
     instance->cycle_period_ns = cycle_period_ns;
     instance->command_size = command_size;

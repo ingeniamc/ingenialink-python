@@ -29,6 +29,7 @@ class _Backend:
         remote_port: int,
         interface_index: int,
         receive_timeout_ns: int,
+        tx_offset_ns: int = 0,
     ) -> None: ...
     def running(self, initial_command: bytes) -> _BackendRunningContext: ...
     @property

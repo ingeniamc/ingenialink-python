@@ -254,6 +254,57 @@ def test_link_local_endpoint_with_interface_index_passes_validation(
         pass
 
 
+def test_tx_offset_defaults_to_zero_and_is_accepted(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that omitting tx_offset_ns accepts the default zero configuration."""
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+def test_tx_offset_zero_is_accepted(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that an explicit zero TX offset is accepted."""
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, tx_offset_ns=0)
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+def test_tx_offset_one_less_than_cycle_period_is_accepted(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that the largest valid TX offset, cycle_period_ns - 1, is accepted."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        tx_offset_ns=CYCLE_PERIOD_NS - 1,
+    )
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+@pytest.mark.parametrize(
+    "tx_offset_ns",
+    [-1, CYCLE_PERIOD_NS, CYCLE_PERIOD_NS + 1, 1 << 64],
+)
+def test_tx_offset_outside_cycle_range_is_rejected(
+    backend_factory: Callable[..., _Backend],
+    tx_offset_ns: int,
+) -> None:
+    """Verify that TX offsets outside [0, cycle_period_ns) are rejected at construction."""
+    with pytest.raises(ValueError, match="tx_offset_ns"):
+        backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            tx_offset_ns=tx_offset_ns,
+        )
+
+
 def test_running_binds_local_endpoint(backend_factory: Callable[..., _Backend]) -> None:
     """Verify that the local UDP endpoint is bound while the backend runs."""
     port = _free_udp_port()

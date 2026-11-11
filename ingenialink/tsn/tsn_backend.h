@@ -211,6 +211,10 @@ typedef struct {
  * @param command_size Fixed command payload size in bytes. Must be nonzero.
  * @param feedback_size Fixed feedback payload size in bytes. Must be nonzero.
  * @param cycle_period_ns Immutable cycle period in nanoseconds. Must be nonzero.
+ * @param tx_offset_ns Configured TX offset within each cycle, in nanoseconds.
+ *        Must be less than cycle_period_ns. Zero selects the start of the
+ *        synchronized cycle. The offset is applied by synchronized cycle
+ *        scheduling.
  * @param udp_config IPv6 endpoints and receive budget. Must not be NULL. The
  *        socket is not created here; it is created by tsn_backend_start().
  * @param backend Receives the newly allocated handle.
@@ -228,6 +232,7 @@ tsn_backend_error_t tsn_backend_create(
     size_t command_size,
     size_t feedback_size,
     uint64_t cycle_period_ns,
+    uint64_t tx_offset_ns,
     const tsn_backend_udp_config_t *udp_config,
     tsn_backend_t **backend
 );
