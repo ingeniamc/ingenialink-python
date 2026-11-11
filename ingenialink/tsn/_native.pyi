@@ -30,6 +30,7 @@ class _Backend:
         interface_index: int,
         receive_timeout_ns: int,
         tx_offset_ns: int = 0,
+        hw_tx_timestamping: bool = False,
     ) -> None: ...
     def running(self, initial_command: bytes) -> _BackendRunningContext: ...
     @property

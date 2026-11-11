@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "tsn_clock_sync.h"
+#include "tsn_hw_timestamp.h"
 #include "tsn_timespec.h"
 
 /** Longest single TAI sleep, so stop() is observed without a condition variable. */
@@ -72,6 +73,12 @@ struct tsn_backend {
      * closed only after the worker has been joined.
      */
     int socket_fd;
+
+    /**
+     * Hardware TX timestamping configuration and per-run state. The configuration is
+     * immutable after creation. Per-run state is set in STARTING and cleared after join.
+     */
+    tsn_hw_timestamp_t timestamping;
 
     /** Latest complete command payload owned by the backend, protected by mutex. */
     uint8_t *command_buffer;
@@ -134,6 +141,7 @@ struct tsn_backend {
  */
 static void free_instance(tsn_backend_t *backend)
 {
+    tsn_hw_timestamp_free(&backend->timestamping);
     free(backend->receive_buffer);
     free(backend->feedback_buffer);
     free(backend->command_snapshot_buffer);
@@ -294,6 +302,21 @@ static tsn_backend_error_t close_socket(tsn_backend_t *backend)
     result = close(backend->socket_fd);
     backend->socket_fd = -1;
     return result == 0 ? TSN_BACKEND_OK : TSN_BACKEND_ERROR_SOCKET_CLEANUP;
+}
+
+/**
+ * Releases the hardware timestamping of the current run, then closes the socket.
+ * Caller must ensure the worker is not running. Both steps run even if one fails,
+ * and the first error is returned.
+ */
+static tsn_backend_error_t release_run_resources(tsn_backend_t *backend)
+{
+    tsn_backend_error_t timestamp_error;
+    tsn_backend_error_t socket_error;
+
+    timestamp_error = tsn_hw_timestamp_release(&tsn_hw_timestamp_libc_ops, &backend->timestamping, backend->socket_fd);
+    socket_error = close_socket(backend);
+    return timestamp_error != TSN_BACKEND_OK ? timestamp_error : socket_error;
 }
 
 /**
@@ -710,7 +733,7 @@ static void record_worker_result(tsn_backend_t *backend, void *worker_result)
 static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
 {
     pthread_t thread;
-    tsn_backend_error_t socket_error;
+    tsn_backend_error_t cleanup_error;
     void *worker_result = NULL;
     int join_result;
 
@@ -747,14 +770,11 @@ static tsn_backend_error_t stop_worker(tsn_backend_t *backend)
         return TSN_BACKEND_ERROR_SYNC;
     }
 
-    /* Closed after the join so the worker can no longer use the descriptor. */
-    socket_error = close_socket(backend);
+    /* Released after the join so the worker can no longer use the descriptor or timestamps. */
+    cleanup_error = release_run_resources(backend);
     record_worker_result(backend, worker_result);
     pthread_mutex_unlock(&backend->mutex);
-    if (socket_error != TSN_BACKEND_OK) {
-        return socket_error;
-    }
-    return TSN_BACKEND_OK;
+    return cleanup_error;
 }
 
 tsn_backend_error_t tsn_backend_create(
@@ -763,6 +783,7 @@ tsn_backend_error_t tsn_backend_create(
     uint64_t cycle_period_ns,
     uint64_t tx_offset_ns,
     const tsn_backend_udp_config_t *udp_config,
+    const tsn_backend_hw_tx_timestamp_config_t *timestamp_config,
     tsn_backend_t **backend
 )
 {
@@ -791,6 +812,13 @@ tsn_backend_error_t tsn_backend_create(
     instance = calloc(1, sizeof(*instance));
     if (instance == NULL) {
         return TSN_BACKEND_ERROR_ALLOCATION;
+    }
+
+    /* Validated and copied before other allocations, so a rejected config leaves nothing behind. */
+    error = tsn_hw_timestamp_init(&instance->timestamping, timestamp_config);
+    if (error != TSN_BACKEND_OK) {
+        free_instance(instance);
+        return error;
     }
 
     instance->command_buffer = calloc(1, command_size);
@@ -866,8 +894,8 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend)
         }
     }
 
-    /* Retained on failure; close_socket() clears the descriptor, so a retry does not close it twice. */
-    error = close_socket(backend);
+    /* Retained on failure; release clears each descriptor and flag, so a retry does not repeat a completed step. */
+    error = release_run_resources(backend);
     if (error != TSN_BACKEND_OK) {
         return error;
     }
@@ -890,6 +918,7 @@ tsn_backend_error_t tsn_backend_start(
 {
     pthread_t thread;
     tsn_backend_error_t socket_error;
+    tsn_backend_error_t timestamp_error;
     tsn_clock_sync_status_t clock_sync_status;
     int create_result;
 
@@ -930,6 +959,15 @@ tsn_backend_error_t tsn_backend_start(
         return socket_error;
     }
 
+    /* Configured after the socket is bound and before the worker exists. Rolls back on failure. */
+    timestamp_error = tsn_hw_timestamp_setup(&tsn_hw_timestamp_libc_ops, &backend->timestamping, backend->socket_fd);
+    if (timestamp_error != TSN_BACKEND_OK) {
+        (void)close_socket(backend);
+        backend->state = TSN_BACKEND_STATE_STOPPED;
+        pthread_mutex_unlock(&backend->mutex);
+        return timestamp_error;
+    }
+
     /* Informative only: may block up to ~2 s on pmc while STARTING; never changes the result. */
     tsn_clock_sync_check(&clock_sync_status);
     tsn_clock_sync_report_warning(&clock_sync_status);
@@ -937,7 +975,7 @@ tsn_backend_error_t tsn_backend_start(
     /* Held across pthread_create(): the worker blocks on its first lock until this call returns. */
     create_result = pthread_create(&thread, NULL, worker_main, backend);
     if (create_result != 0) {
-        (void)close_socket(backend);
+        (void)release_run_resources(backend);
         backend->state = TSN_BACKEND_STATE_STOPPED;
         pthread_mutex_unlock(&backend->mutex);
         return TSN_BACKEND_ERROR_THREAD;
@@ -1113,6 +1151,16 @@ const char *tsn_backend_error_string(tsn_backend_error_t error)
         return "socket receive failed";
     case TSN_BACKEND_ERROR_CLOCK:
         return "CLOCK_TAI read or sleep failed";
+    case TSN_BACKEND_ERROR_TIMESTAMP_INTERFACE:
+        return "invalid hardware timestamp interface";
+    case TSN_BACKEND_ERROR_TIMESTAMP_CONFIG:
+        return "hardware timestamp configuration failed";
+    case TSN_BACKEND_ERROR_TIMESTAMP_SOCKET:
+        return "socket timestamp configuration failed";
+    case TSN_BACKEND_ERROR_PHC:
+        return "PHC device open failed";
+    case TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP:
+        return "hardware timestamp cleanup failed";
     default:
         return "unknown backend error";
     }

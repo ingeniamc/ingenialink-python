@@ -28,6 +28,7 @@ if IS_LINUX_AARCH64:
             "ingenialink/tsn/tsn_backend.c",
             "ingenialink/tsn/tsn_timespec.c",
             "ingenialink/tsn/tsn_clock_sync.c",
+            "ingenialink/tsn/tsn_hw_timestamp.c",
         ],
         include_dirs=["ingenialink/tsn"],
         define_macros=[

@@ -309,6 +309,74 @@ def test_tx_offset_outside_cycle_range_is_rejected(
         )
 
 
+def _platform_timestamping_available() -> bool:
+    """Return True when the TSN platform interface, PHC, and root privileges are present.
+
+    Returns:
+        True when hardware TX timestamping can start on the TSN platform.
+    """
+    if not IS_LINUX_AARCH64:
+        return False
+    return (
+        os.path.exists("/sys/class/net/eth1") and os.path.exists("/dev/ptp1") and os.geteuid() == 0
+    )
+
+
+def test_hw_timestamping_is_disabled_by_default(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that a backend built without the flag starts without hardware timestamping."""
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+def test_hw_timestamping_flag_is_accepted(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that the bool flag is the only argument needed to request hardware timestamping."""
+    backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, hw_tx_timestamping=True)
+
+
+@pytest.mark.skipif(
+    os.path.exists("/sys/class/net/eth1"),
+    reason="The platform interface eth1 exists, so startup does not fail.",
+)
+def test_hw_timestamping_fails_cleanly_without_platform_interface(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that startup fails without an active handle when eth1 is absent."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        hw_tx_timestamping=True,
+    )
+    for _ in range(2):
+        # A second attempt must fail with the same error, not "already has an active native handle".
+        with (
+            pytest.raises(RuntimeError, match="hardware timestamp configuration failed"),
+            backend.running(bytes(COMMAND_SIZE)),
+        ):
+            pass
+
+
+@pytest.mark.skipif(
+    not _platform_timestamping_available(),
+    reason="Needs eth1, /dev/ptp1, and root on the TSN platform.",
+)
+def test_hw_timestamping_starts_on_platform_interface(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that hardware TX timestamping starts on the platform interface and PHC."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        hw_tx_timestamping=True,
+    )
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
 def test_running_binds_local_endpoint(backend_factory: Callable[..., _Backend]) -> None:
     """Verify that the local UDP endpoint is bound while the backend runs."""
     port = _free_udp_port()

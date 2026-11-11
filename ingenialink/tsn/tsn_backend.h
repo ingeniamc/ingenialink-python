@@ -1,6 +1,7 @@
 #ifndef INGENIALINK_TSN_BACKEND_H
 #define INGENIALINK_TSN_BACKEND_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -89,7 +90,36 @@ typedef enum {
      * Stored in last_error by the worker. The backend transitions to STOPPING and
      * remains there until stop() or destroy() joins the worker.
      */
-    TSN_BACKEND_ERROR_CLOCK
+    TSN_BACKEND_ERROR_CLOCK,
+
+    /** The configured TSN platform interface is invalid or unavailable. */
+    TSN_BACKEND_ERROR_TIMESTAMP_INTERFACE,
+
+    /**
+     * SIOCGHWTSTAMP or SIOCSHWTSTAMP failed, or the driver did not enable TX timestamping.
+     * A failed read leaves the interface unchanged. Returned by tsn_backend_start().
+     * Startup is rolled back, including the restore of the previous policy.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_CONFIG,
+
+    /**
+     * Enabling SO_TIMESTAMPING on the UDP socket failed. Returned by
+     * tsn_backend_start(). Startup is rolled back.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_SOCKET,
+
+    /**
+     * The configured TSN platform PHC cannot be opened. Returned by
+     * tsn_backend_start(). Startup is rolled back.
+     */
+    TSN_BACKEND_ERROR_PHC,
+
+    /**
+     * Closing the PHC, clearing socket timestamping, or restoring the interface policy
+     * read at startup failed during stop() or destroy(). Release continues, and the
+     * descriptor and the changed flag are cleared.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP
 } tsn_backend_error_t;
 
 /**
@@ -124,6 +154,17 @@ typedef struct {
      */
     uint64_t receive_timeout_ns;
 } tsn_backend_udp_config_t;
+
+/**
+ * @brief Optional hardware TX timestamping configuration.
+ *
+ * When enabled is false, no timestamping system call is made. When enabled is true,
+ * the backend uses the private TSN platform interface and PHC settings.
+ */
+typedef struct {
+    /** Requests hardware TX timestamping. False keeps the backend unchanged. */
+    bool enabled;
+} tsn_backend_hw_tx_timestamp_config_t;
 
 /**
  * @brief Public lifecycle state of a backend instance.
@@ -224,6 +265,8 @@ typedef struct {
  *        scheduling.
  * @param udp_config IPv6 endpoints and receive budget. Must not be NULL. The
  *        socket is not created here; it is created by tsn_backend_start().
+ * @param timestamp_config Optional hardware TX timestamping configuration. Must
+ *        not be NULL; use enabled = false to disable it. Nothing is opened here.
  * @param backend Receives the newly allocated handle.
  *
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
@@ -241,6 +284,7 @@ tsn_backend_error_t tsn_backend_create(
     uint64_t cycle_period_ns,
     uint64_t tx_offset_ns,
     const tsn_backend_udp_config_t *udp_config,
+    const tsn_backend_hw_tx_timestamp_config_t *timestamp_config,
     tsn_backend_t **backend
 );
 

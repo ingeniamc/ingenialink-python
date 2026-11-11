@@ -194,16 +194,40 @@ Each backend instance binds one local IPv6 UDP endpoint and exchanges fixed-size
 
 The configuration is validated by `tsn_backend_create()`, which runs when `running()` is entered. Invalid endpoint values return `TSN_BACKEND_ERROR_ENDPOINT` and surface in Python as `ValueError` before any socket is opened.
 
+### Hardware TX timestamping
+
+Hardware TX timestamping is optional and disabled by default. This part configures the interface and the socket, opens the PHC, and releases them on cleanup. It does not read the error queue (`MSG_ERRQUEUE`), does not collect or correlate timestamps, and exposes no timestamp diagnostics. The collector and error queue are outside this part.
+
+| Python argument | Native field | Meaning |
+|---|---|---|
+| `hw_tx_timestamping` | `enabled` | Defaults to `False`. When `False`, no timestamping system call is made. When `True`, the backend uses the fixed TSN platform interface `eth1` and PHC `/dev/ptp1`. |
+
+Rules:
+
+- The interface and PHC are fixed constants in the private header `ingenialink/tsn/tsn_platform.h`. They are not configurable from Python. The startup clock check uses the same PHC.
+- Enabling is strict. If the interface, the socket, or the PHC cannot be configured, `start()` fails with the matching error and the backend returns to `STOPPED`. There is no software timestamp fallback.
+- The interface and the PHC are configured externally. The backend does not create the PHC, start `ptp4l` or `phc2sys`, or change the clock.
+- `SIOCSHWTSTAMP` is a per-interface setting that is often shared with `ptp4l`. The backend reads the current policy with `SIOCGHWTSTAMP` before changing it, and restores that exact policy on cleanup. The `rx_filter` set by `ptp4l` is kept. Other processes must not change the setting while a backend runs with timestamping enabled.
+
+Resources configured during `STARTING`, after the socket is bound and before the clock check:
+
+1. `SIOCGHWTSTAMP` reads the current policy (flags, TX type, RX filter). If the read fails, nothing is changed and startup fails. Then `SIOCSHWTSTAMP` enables TX with `HWTSTAMP_TX_ON`, the RX filter read in the previous step, and flags 0. The driver must echo `HWTSTAMP_TX_ON`.
+2. `SO_TIMESTAMPING` is set on the socket to 2241 (`SOF_TIMESTAMPING_TX_HARDWARE`, `SOF_TIMESTAMPING_RAW_HARDWARE`, `SOF_TIMESTAMPING_OPT_ID`, `SOF_TIMESTAMPING_OPT_TSONLY`).
+3. The PHC device `/dev/ptp1` is opened with `O_RDONLY | O_CLOEXEC`.
+
+If any step fails, the steps already completed are rolled back in reverse order. The interface policy read at startup is restored exactly, and only if the backend changed it. The socket is closed and the backend returns to `STOPPED` with the original error. Errors from the rollback itself are discarded so that the original error is reported.
+
 ### Startup
 
 `start()` performs the following steps while holding the mutex:
 
 1. Copies the initial command, clears `stop_requested`, `feedback_available`, and `last_error`, and enters `STARTING`.
 2. Opens the IPv6 UDP socket and binds the local endpoint. A socket or bind failure returns `TSN_BACKEND_ERROR_SOCKET` or `TSN_BACKEND_ERROR_BIND`, returns the backend to `STOPPED`, and leaves no descriptor open, so the caller can retry.
-3. Runs the [clock synchronization check](#clock-synchronization-check). It is informative only: it may write one warning to `stderr` and never changes the result of `start()`.
-4. Creates the worker while holding the mutex. If creation fails, the socket is closed and the backend returns to `STOPPED` with `TSN_BACKEND_ERROR_THREAD`.
-5. Enters `RUNNING` and counts the initial command as one command update.
-6. Computes the first global `CLOCK_TAI` deadline. The first datagram is sent at that deadline, not immediately.
+3. When hardware TX timestamping is enabled, configures it as described in [Hardware TX timestamping](#hardware-tx-timestamping). A failure closes the socket, returns the backend to `STOPPED`, and returns the error.
+4. Runs the [clock synchronization check](#clock-synchronization-check). It is informative only: it may write one warning to `stderr` and never changes the result of `start()`.
+5. Creates the worker while holding the mutex. If creation fails, hardware timestamping is released, the socket is closed, and the backend returns to `STOPPED` with `TSN_BACKEND_ERROR_THREAD`.
+6. Enters `RUNNING` and counts the initial command as one command update.
+7. Computes the first global `CLOCK_TAI` deadline. The first datagram is sent at that deadline, not immediately.
 
 ### Clock synchronization check
 
@@ -249,9 +273,9 @@ A datagram is accepted only if its source endpoint matches the configured remote
 
 ### Stop, join, and cleanup
 
-`stop()` sets `stop_requested` and joins the worker without holding the mutex. The worker observes the request within one sleep slice of at most 10 ms. After a successful join, the socket is closed and its descriptor is cleared, so a retry does not close it twice. A close failure returns `TSN_BACKEND_ERROR_SOCKET_CLEANUP`, and the socket is still released from the backend.
+`stop()` sets `stop_requested` and joins the worker without holding the mutex. The worker observes the request within one sleep slice of at most 10 ms. After a successful join, hardware TX timestamping is released first, in this order: the PHC descriptor is closed, `SO_TIMESTAMPING` is set to 0, and `SIOCSHWTSTAMP` restores the exact policy read at startup (flags, TX type, and RX filter). The restore is attempted once. Its failure clears the changed state, so a retry does not restore again. Then the socket is closed and its descriptor is cleared, so a retry does not close it twice. Every release step runs even if an earlier step fails, and the first error is returned. A timestamping release failure returns `TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP`. A socket close failure returns `TSN_BACKEND_ERROR_SOCKET_CLEANUP`, and the socket is still released from the backend.
 
-Leaving `running()` calls `destroy()`, which performs the same stop and join, then releases the socket and synchronization objects. Every `running()` entry creates a new native handle, so each context starts with a new socket and its own counters.
+Leaving `running()` calls `destroy()`, which performs the same stop and join, then releases hardware timestamping, the socket, and synchronization objects. Every `running()` entry creates a new native handle, so each context starts with a new socket and its own counters.
 
 ## Diagnostics and errors
 
@@ -279,6 +303,11 @@ Within one native handle, counters are cumulative. Python callers observe counte
 | `SOCKET` | `RuntimeError` | Socket creation or configuration fails during `start()`. |
 | `BIND` | `RuntimeError` | The local endpoint cannot be bound, for example because the port is busy. |
 | `SOCKET_CLEANUP` | `RuntimeError` | Closing the socket fails during `stop()`. |
+| `TIMESTAMP_INTERFACE` | `ValueError` | Reserved. The current code does not return it. The Python mapping is kept for compatibility. |
+| `TIMESTAMP_CONFIG` | `RuntimeError` | `SIOCGHWTSTAMP` or `SIOCSHWTSTAMP` fails, or the driver does not echo `HWTSTAMP_TX_ON`, during `start()`. A failed read leaves the interface unchanged. |
+| `TIMESTAMP_SOCKET` | `RuntimeError` | `SO_TIMESTAMPING` fails during `start()`. |
+| `PHC` | `RuntimeError` | `/dev/ptp1` cannot be opened during `start()`. |
+| `TIMESTAMP_CLEANUP` | `RuntimeError` | A timestamping release step fails during `stop()` or `destroy()`, including the restore of the previous interface policy. |
 | `SEND`, `POLL`, `RECEIVE`, `CLOCK` | Not raised | The worker failed and stopped. `CLOCK` means `CLOCK_TAI` could not be read or used for an absolute sleep. The error is stored in `last_error` and read through `diagnostics`. |
 
 ## Command and feedback payloads

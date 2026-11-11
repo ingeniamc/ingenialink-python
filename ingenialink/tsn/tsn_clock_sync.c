@@ -2,6 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "tsn_clock_sync.h"
+#include "tsn_platform.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -15,7 +16,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TSN_CLOCK_SYNC_PHC_DEVICE "/dev/ptp1"
 #define TSN_CLOCK_SYNC_SAMPLE_COUNT 5U
 #define TSN_CLOCK_SYNC_TAI_PHC_LIMIT_NS 5000ULL
 #define TSN_CLOCK_SYNC_MAX_UNCERTAINTY_NS 10000ULL
@@ -187,7 +187,7 @@ size_t tsn_clock_sync_format_warning(
 
     if (!status->phc_readable) {
         failures += 1U;
-        append_format(buffer, buffer_size, &used, "- " TSN_CLOCK_SYNC_PHC_DEVICE " cannot be read\n");
+        append_format(buffer, buffer_size, &used, "- " TSN_PLATFORM_PHC_DEVICE " cannot be read\n");
     }
 
     if (status->phc_readable && status->clock_tai_readable && !status->tai_matches_phc) {
@@ -197,14 +197,14 @@ size_t tsn_clock_sync_format_warning(
                 buffer,
                 buffer_size,
                 &used,
-                "- CLOCK_TAI and " TSN_CLOCK_SYNC_PHC_DEVICE " could not be sampled\n"
+                "- CLOCK_TAI and " TSN_PLATFORM_PHC_DEVICE " could not be sampled\n"
             );
         } else if (status->tai_phc_uncertainty_ns > TSN_CLOCK_SYNC_MAX_UNCERTAINTY_NS) {
             append_format(
                 buffer,
                 buffer_size,
                 &used,
-                "- CLOCK_TAI and " TSN_CLOCK_SYNC_PHC_DEVICE
+                "- CLOCK_TAI and " TSN_PLATFORM_PHC_DEVICE
                 " sampling uncertainty is %llu ns (limit: %llu ns)\n",
                 (unsigned long long)status->tai_phc_uncertainty_ns,
                 (unsigned long long)TSN_CLOCK_SYNC_MAX_UNCERTAINTY_NS
@@ -214,7 +214,7 @@ size_t tsn_clock_sync_format_warning(
                 buffer,
                 buffer_size,
                 &used,
-                "- CLOCK_TAI differs from " TSN_CLOCK_SYNC_PHC_DEVICE " by %lld ns (limit: %llu ns)\n",
+                "- CLOCK_TAI differs from " TSN_PLATFORM_PHC_DEVICE " by %lld ns (limit: %llu ns)\n",
                 (long long)status->tai_phc_offset_ns,
                 (unsigned long long)TSN_CLOCK_SYNC_TAI_PHC_LIMIT_NS
             );
@@ -400,7 +400,7 @@ static void check_tai_phc(tsn_clock_sync_status_t *status)
     uint64_t uncertainty = 0U;
     bool found;
 
-    phc_fd = open(TSN_CLOCK_SYNC_PHC_DEVICE, O_RDONLY | O_CLOEXEC);
+    phc_fd = open(TSN_PLATFORM_PHC_DEVICE, O_RDONLY | O_CLOEXEC);
     if (phc_fd < 0) {
         return;
     }
