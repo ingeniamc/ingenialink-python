@@ -1,6 +1,30 @@
 # Native TSN backend
 
-### Overview
+## Contents
+
+- [Overview](#overview)
+- [Backend lifecycle](#backend-lifecycle)
+  - [Lifecycle](#lifecycle)
+  - [Lifecycle states](#lifecycle-states)
+  - [Cleanup and failure handling](#cleanup-and-failure-handling)
+  - [Python execution context](#python-execution-context)
+- [Worker execution](#worker-execution)
+  - [Thread interaction](#thread-interaction)
+  - [Cyclic timing](#cyclic-timing)
+- [IPv6 UDP transport](#ipv6-udp-transport)
+  - [UDP transport](#udp-transport)
+  - [UDP configuration](#udp-configuration)
+  - [Startup](#startup)
+  - [Cycle](#cycle)
+  - [Feedback validation](#feedback-validation)
+  - [Feedback publication and reads](#feedback-publication-and-reads)
+  - [Stop, join, and cleanup](#stop-join-and-cleanup)
+- [Diagnostics and errors](#diagnostics-and-errors)
+  - [Diagnostics semantics](#diagnostics-semantics)
+  - [UDP error reference](#udp-error-reference)
+- [Command and feedback payloads](#command-and-feedback-payloads)
+
+## Overview
 
 The native TSN backend manages a cyclic worker, stores fixed-size command and feedback payloads, and exchanges them with a remote drive over IPv6 UDP.
 
@@ -15,6 +39,8 @@ Cython _Backend
     v
 Native TSN backend
 ```
+
+## Backend lifecycle
 
 ### Lifecycle
 
@@ -75,6 +101,8 @@ Leaving the context calls `tsn_backend_destroy()`, which requests worker termina
 - Nested contexts on the same backend are rejected.
 - A failed native destroy on context exit keeps ownership with the caller, so later contexts on that backend are rejected. Python deallocation does not retry the release.
 - The PDO manager remains independent. A later TSN-specific coordinator can own the context around its process-data loop.
+
+## Worker execution
 
 ### Thread interaction
 
@@ -144,6 +172,8 @@ sequenceDiagram
 
 The worker executes normally at `0 ms` and `1 ms`. The worker cannot run at the `2 ms` deadline. The additional `3 ms` deadline passes while it is still delayed and is counted as missed. When the worker resumes at `3.5 ms`, it executes one cycle. Normal execution continues at `4 ms`. Overdue cycles are not replayed.
 
+## IPv6 UDP transport
+
 ### UDP transport
 
 Each backend instance binds one local IPv6 UDP endpoint and exchanges fixed-size payloads with one remote drive endpoint. Datagrams from any other source address, port, or scope are discarded.
@@ -198,6 +228,8 @@ A datagram is accepted only if its source endpoint matches the configured remote
 
 Leaving `running()` calls `destroy()`, which performs the same stop and join, then releases the socket and synchronization objects. Every `running()` entry creates a new native handle, so each context starts with a new socket and its own counters.
 
+## Diagnostics and errors
+
 ### Diagnostics semantics
 
 | Counter | Incremented when |
@@ -224,10 +256,10 @@ Within one native handle, counters are cumulative. Python callers observe counte
 | `SOCKET_CLEANUP` | `RuntimeError` | Closing the socket fails during `stop()`. |
 | `SEND`, `POLL`, `RECEIVE` | Not raised | The worker failed and stopped. The error is stored in `last_error` and read through `diagnostics`. |
 
-### Command and feedback
+## Command and feedback payloads
 
 Command and feedback payloads are opaque fixed-size byte buffers. The backend does not interpret their contents.
 
-#### Command
+### Command
 
 The command size is fixed when the backend is created. Entering `running(initial_command)` stores the first complete command before the worker begins cyclic execution. While the backend is running, `write_command(command)` atomically replaces the stored command. Commands with an invalid size are rejected without changing the stored command.
