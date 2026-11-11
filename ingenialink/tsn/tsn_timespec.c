@@ -151,3 +151,71 @@ bool tsn_timespec_advance_deadline(
     *skipped_ticks = skipped;
     return true;
 }
+
+/** Adds two uint64_t values; result is unchanged on overflow. */
+static bool checked_add_u64(uint64_t left, uint64_t right, uint64_t *result)
+{
+    if (left > UINT64_MAX - right) {
+        return false;
+    }
+    *result = left + right;
+    return true;
+}
+
+/** Multiplies two uint64_t values; result is unchanged on overflow. */
+static bool checked_mul_u64(uint64_t left, uint64_t right, uint64_t *result)
+{
+    if (left != 0U && right > UINT64_MAX / left) {
+        return false;
+    }
+    *result = left * right;
+    return true;
+}
+
+bool tsn_timespec_next_cycle_deadline(
+    const struct timespec *now,
+    uint64_t cycle_period_ns,
+    uint64_t tx_offset_ns,
+    struct timespec *deadline
+)
+{
+    struct timespec result;
+    uint64_t now_ns;
+    uint64_t cycle_index;
+    uint64_t cycle_start;
+    uint64_t candidate;
+    uint64_t seconds;
+
+    if (deadline == NULL || !timespec_is_normalized(now) || cycle_period_ns == 0U ||
+        tx_offset_ns >= cycle_period_ns) {
+        return false;
+    }
+
+    if (!checked_mul_u64((uint64_t)now->tv_sec, NANOSECONDS_PER_SECOND, &now_ns) ||
+        !checked_add_u64(now_ns, (uint64_t)now->tv_nsec, &now_ns)) {
+        return false;
+    }
+
+    cycle_index = now_ns / cycle_period_ns;
+    if (!checked_mul_u64(cycle_index, cycle_period_ns, &cycle_start) ||
+        !checked_add_u64(cycle_start, tx_offset_ns, &candidate)) {
+        return false;
+    }
+
+    /* Equality is not strictly future, so the candidate moves to the next cycle. */
+    if (candidate <= now_ns) {
+        if (!checked_add_u64(candidate, cycle_period_ns, &candidate)) {
+            return false;
+        }
+    }
+
+    seconds = candidate / NANOSECONDS_PER_SECOND;
+    if (seconds > time_t_max_value()) {
+        return false;
+    }
+
+    result.tv_sec = (time_t)seconds;
+    result.tv_nsec = (long)(candidate % NANOSECONDS_PER_SECOND);
+    *deadline = result;
+    return true;
+}
