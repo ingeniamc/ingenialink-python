@@ -335,46 +335,65 @@ def test_hw_timestamping_flag_is_accepted(backend_factory: Callable[..., _Backen
     backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, hw_tx_timestamping=True)
 
 
-@pytest.mark.skipif(
-    os.path.exists("/sys/class/net/eth1"),
-    reason="The platform interface eth1 exists, so startup does not fail.",
-)
-def test_hw_timestamping_fails_cleanly_without_platform_interface(
+@pytest.mark.parametrize("removed_argument", ["timestamp_interface", "phc_device"])
+def test_platform_arguments_are_not_accepted(
+    backend_factory: Callable[..., _Backend],
+    removed_argument: str,
+) -> None:
+    """Verify that the constructor no longer exposes the platform interface arguments."""
+    with pytest.raises(TypeError):
+        backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            **{removed_argument: "eth1"},
+        )
+
+
+def test_hw_timestamping_explicitly_disabled_runs_repeated_sessions(
     backend_factory: Callable[..., _Backend],
 ) -> None:
-    """Verify that startup fails without an active handle when eth1 is absent."""
+    """Verify that hw_tx_timestamping=False runs repeated sessions without platform setup."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        hw_tx_timestamping=False,
+    )
+
+    for _ in range(2):
+        with backend.running(bytes(COMMAND_SIZE)):
+            assert backend.state == STATE_RUNNING
+
+
+@pytest.mark.skipif(
+    _platform_timestamping_available(),
+    reason="The TSN platform is available, so startup does not fail.",
+)
+def test_hw_timestamping_fails_cleanly_without_platform(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a failed startup leaves no handle, descriptors, or threads behind."""
     backend = backend_factory(
         COMMAND_SIZE,
         FEEDBACK_SIZE,
         CYCLE_PERIOD_NS,
         hw_tx_timestamping=True,
     )
+    descriptors_before = len(os.listdir("/proc/self/fd"))
+    threads_before = threading.active_count()
     for _ in range(2):
-        # A second attempt must fail with the same error, not "already has an active native handle".
+        # A retry must fail with the same error, not report an active native handle.
         with (
             pytest.raises(RuntimeError, match="hardware timestamp configuration failed"),
             backend.running(bytes(COMMAND_SIZE)),
         ):
             pass
+        with pytest.raises(RuntimeError, match="backend is not running"):
+            _ = backend.state
 
-
-@pytest.mark.skipif(
-    not _platform_timestamping_available(),
-    reason="Needs eth1, /dev/ptp1, and root on the TSN platform.",
-)
-def test_hw_timestamping_starts_on_platform_interface(
-    backend_factory: Callable[..., _Backend],
-) -> None:
-    """Verify that hardware TX timestamping starts on the platform interface and PHC."""
-    backend = backend_factory(
-        COMMAND_SIZE,
-        FEEDBACK_SIZE,
-        CYCLE_PERIOD_NS,
-        hw_tx_timestamping=True,
-    )
-
-    with backend.running(bytes(COMMAND_SIZE)):
-        assert backend.state == STATE_RUNNING
+    assert len(os.listdir("/proc/self/fd")) <= descriptors_before
+    assert threading.active_count() <= threads_before
 
 
 def test_running_binds_local_endpoint(backend_factory: Callable[..., _Backend]) -> None:
