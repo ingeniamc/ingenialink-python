@@ -129,14 +129,14 @@ typedef enum {
     TSN_BACKEND_ERROR_TIMESTAMP_THREAD,
 
     /**
-     * The TX timestamp collector failed to poll the socket error queue. Stored
-     * internally. The collector stops and the cyclic worker keeps running.
+     * The TX timestamp collector failed to poll the socket error queue. The collector
+     * stops and the cyclic worker keeps running.
      */
     TSN_BACKEND_ERROR_TIMESTAMP_POLL,
 
     /**
      * The TX timestamp collector failed to read the socket error queue with recvmsg().
-     * Stored internally. The collector keeps running, and the worker keeps running.
+     * The collector keeps running, and the worker keeps running.
      */
     TSN_BACKEND_ERROR_TIMESTAMP_RECEIVE
 } tsn_backend_error_t;
@@ -265,6 +265,40 @@ typedef struct {
      * Synchronous API errors do not update this field.
      */
     tsn_backend_error_t last_error;
+
+    /**
+     * Number of transmissions with a valid hardware TX timestamp and TAI mapping in the
+     * current run. Zero when hardware TX timestamping is disabled.
+     */
+    uint64_t tx_timestamp_count;
+
+    /**
+     * Successful transmissions of the current run without a valid TX timestamp, derived as
+     * the run's successful sends minus tx_timestamp_count. Includes completions still
+     * pending while the backend runs. Zero when hardware TX timestamping is disabled.
+     */
+    uint64_t tx_timestamp_missing_count;
+
+    /** True when the tx_error_* statistics contain at least one sample. */
+    uint8_t tx_error_available;
+
+    /**
+     * Smallest TX error of the current run, in nanoseconds. Negative values are early and
+     * positive values are late. Zero when tx_error_available is false.
+     */
+    int64_t tx_error_min_ns;
+
+    /**
+     * Mean TX error of the current run, in nanoseconds, with the same sign convention.
+     * Zero when tx_error_available is false.
+     */
+    int64_t tx_error_mean_ns;
+
+    /**
+     * Largest TX error of the current run, in nanoseconds, with the same sign convention.
+     * Zero when tx_error_available is false.
+     */
+    int64_t tx_error_max_ns;
 } tsn_backend_diagnostics_t;
 
 /**
@@ -365,9 +399,10 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *       created. A socket or bind failure returns TSN_BACKEND_ERROR_SOCKET or
  *       TSN_BACKEND_ERROR_BIND, closes the socket, and returns the backend to
  *       STOPPED without creating a worker.
- * @note Diagnostic counters are cumulative across runs. last_error and unread
- *       feedback are reset at the start of each run. Within a run, a timeout or a
- *       rejected datagram does not clear unread feedback.
+ * @note TX timing statistics and TX coverage are reset on every successful start. General
+ *       diagnostics remain cumulative for the lifetime of the handle. last_error and
+ *       unread feedback are also reset at the start of each run. Within a run, a timeout
+ *       or a rejected datagram does not clear unread feedback.
  * @note Each cycle sends at most one command datagram, then waits for at most one
  *       valid feedback datagram until receive_timeout_ns elapses or the next tick
  *       arrives, whichever comes first.
@@ -422,8 +457,8 @@ tsn_backend_error_t tsn_backend_start(
  *       Socket and timestamp resources are released only after both threads exit.
  * @note A worker failure recorded before the join is reported through last_error.
  * @note A collector creation or join error is returned synchronously by start()
- *       or stop(). Runtime poll and receive errors remain internal until TX
- *       timestamp diagnostics are exposed.
+ *       or stop(). Runtime poll and receive errors remain internal and do not
+ *       stop the cyclic worker.
  * @note Synchronous errors do not update last_error.
  */
 tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
@@ -506,7 +541,10 @@ tsn_backend_error_t tsn_backend_get_state(
  * @param diagnostics Receives the diagnostic snapshot.
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
  *
- * @note All fields are copied while holding the backend mutex.
+ * @note All fields are copied while holding the backend mutex. TX timing fields are
+ *       also copied while holding the dedicated TX timestamp mutex.
+ * @note tx_timestamp_missing_count is derived from the successful sends of the current run
+ *       and tx_timestamp_count, and is zero when hardware TX timestamping is disabled.
  */
 tsn_backend_error_t tsn_backend_get_diagnostics(
     const tsn_backend_t *backend,

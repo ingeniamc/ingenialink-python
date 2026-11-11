@@ -142,7 +142,7 @@ def test_new_backend_rejects_active_methods(backend: _Backend) -> None:
     """Verify that a new backend exposes no native operation before entering the context."""
     with pytest.raises(RuntimeError, match="backend is not running"):
         _ = backend.state
-    with pytest.raises(RuntimeError, match="backend is not running"):
+    with pytest.raises(RuntimeError, match="backend has no diagnostics"):
         _ = backend.diagnostics
     with pytest.raises(RuntimeError, match="backend is not running"):
         backend.write_command(bytes(COMMAND_SIZE))
@@ -484,6 +484,56 @@ def _wait_for_cycle_count(backend: _Backend, minimum: int) -> None:
         if time.monotonic() >= deadline:
             pytest.fail(f"cycle_count did not reach {minimum}")
         time.sleep(POLL_INTERVAL_S)
+
+
+def test_tx_timestamp_diagnostics_are_empty_when_disabled(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that TX timestamp diagnostics stay at zero when hardware TX timestamping is off."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        hw_tx_timestamping=False,
+    )
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        _wait_for_cycle_count(backend, 2)
+        diagnostics = backend.diagnostics
+
+    assert diagnostics["tx_timestamp_count"] == 0
+    assert diagnostics["tx_timestamp_missing_count"] == 0
+    assert diagnostics["tx_error_available"] is False
+    assert diagnostics["tx_error_min_ns"] == 0
+    assert diagnostics["tx_error_mean_ns"] == 0
+    assert diagnostics["tx_error_max_ns"] == 0
+
+
+def test_diagnostics_remain_available_after_context_exit(backend: _Backend) -> None:
+    """Verify that the final snapshot is readable after the running context has exited."""
+    with backend.running(bytes(COMMAND_SIZE)):
+        _wait_for_cycle_count(backend, 2)
+
+    diagnostics = backend.diagnostics
+
+    assert diagnostics["state"] == STATE_STOPPED
+    assert diagnostics["cycle_count"] >= 2
+
+
+def test_last_diagnostics_are_replaced_by_the_next_session(backend: _Backend) -> None:
+    """Verify that a new session starts with fresh counters and replaces the final snapshot."""
+    with backend.running(bytes(COMMAND_SIZE)):
+        backend.write_command(bytes(COMMAND_SIZE))
+        backend.write_command(bytes(COMMAND_SIZE))
+
+    assert backend.diagnostics["command_update_count"] == 3
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.diagnostics["state"] == STATE_RUNNING
+        assert backend.diagnostics["command_update_count"] == 1
+
+    assert backend.diagnostics["state"] == STATE_STOPPED
+    assert backend.diagnostics["command_update_count"] == 1
 
 
 def test_running_context_enters_and_exits_running_state(backend: _Backend) -> None:

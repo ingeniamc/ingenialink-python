@@ -388,25 +388,22 @@ static void check_system_clock(tsn_clock_sync_status_t *status)
     status->clock_tai_readable = clock_gettime(CLOCK_TAI, &tai_now) == 0;
 }
 
-static void check_tai_phc(tsn_clock_sync_status_t *status)
+/*
+ * Takes up to TSN_CLOCK_SYNC_SAMPLE_COUNT PHC-minus-TAI samples from an open PHC descriptor.
+ * A clock read failure ends sampling and clears the matching readable flag. Samples whose
+ * timespecs cannot be converted are skipped. Returns the number of usable samples.
+ */
+static size_t collect_phc_minus_tai_samples(
+    int phc_fd,
+    int64_t *offsets_ns,
+    uint64_t *uncertainties_ns,
+    bool *tai_readable,
+    bool *phc_readable
+)
 {
-    int64_t offsets[TSN_CLOCK_SYNC_SAMPLE_COUNT];
-    uint64_t uncertainties[TSN_CLOCK_SYNC_SAMPLE_COUNT];
+    clockid_t phc_clock = TSN_CLOCK_SYNC_FD_TO_CLOCKID(phc_fd);
     size_t valid = 0U;
     size_t attempt;
-    int phc_fd;
-    clockid_t phc_clock;
-    int64_t offset = 0;
-    uint64_t uncertainty = 0U;
-    bool found;
-
-    phc_fd = open(TSN_PLATFORM_PHC_DEVICE, O_RDONLY | O_CLOEXEC);
-    if (phc_fd < 0) {
-        return;
-    }
-
-    status->phc_readable = true;
-    phc_clock = TSN_CLOCK_SYNC_FD_TO_CLOCKID(phc_fd);
 
     for (attempt = 0U; attempt < TSN_CLOCK_SYNC_SAMPLE_COUNT; attempt++) {
         struct timespec before;
@@ -419,17 +416,17 @@ static void check_tai_phc(tsn_clock_sync_status_t *status)
         uint64_t sample_uncertainty;
 
         if (clock_gettime(CLOCK_TAI, &before) != 0) {
-            status->clock_tai_readable = false;
+            *tai_readable = false;
             break;
         }
 
         if (clock_gettime(phc_clock, &phc_time) != 0) {
-            status->phc_readable = false;
+            *phc_readable = false;
             break;
         }
 
         if (clock_gettime(CLOCK_TAI, &after) != 0) {
-            status->clock_tai_readable = false;
+            *tai_readable = false;
             break;
         }
 
@@ -442,10 +439,65 @@ static void check_tai_phc(tsn_clock_sync_status_t *status)
             continue;
         }
 
-        offsets[valid] = sample_offset;
-        uncertainties[valid] = sample_uncertainty;
+        offsets_ns[valid] = sample_offset;
+        uncertainties_ns[valid] = sample_uncertainty;
         valid += 1U;
     }
+
+    return valid;
+}
+
+bool tsn_clock_sync_measure_phc_minus_tai(int phc_fd, int64_t *offset_ns, uint64_t *uncertainty_ns)
+{
+    int64_t offsets[TSN_CLOCK_SYNC_SAMPLE_COUNT];
+    uint64_t uncertainties[TSN_CLOCK_SYNC_SAMPLE_COUNT];
+    int64_t offset = 0;
+    uint64_t uncertainty = 0U;
+    bool tai_readable = true;
+    bool phc_readable = true;
+    size_t valid;
+
+    if (phc_fd < 0 || offset_ns == NULL || uncertainty_ns == NULL) {
+        return false;
+    }
+
+    valid = collect_phc_minus_tai_samples(phc_fd, offsets, uncertainties, &tai_readable, &phc_readable);
+    if (!tai_readable || !phc_readable || valid == 0U) {
+        return false;
+    }
+
+    if (!tsn_clock_sync_select_sample(offsets, uncertainties, valid, &offset, &uncertainty)) {
+        return false;
+    }
+
+    *offset_ns = offset;
+    *uncertainty_ns = uncertainty;
+    return true;
+}
+
+static void check_tai_phc(tsn_clock_sync_status_t *status)
+{
+    int64_t offsets[TSN_CLOCK_SYNC_SAMPLE_COUNT];
+    uint64_t uncertainties[TSN_CLOCK_SYNC_SAMPLE_COUNT];
+    size_t valid;
+    int phc_fd;
+    int64_t offset = 0;
+    uint64_t uncertainty = 0U;
+    bool found;
+
+    phc_fd = open(TSN_PLATFORM_PHC_DEVICE, O_RDONLY | O_CLOEXEC);
+    if (phc_fd < 0) {
+        return;
+    }
+
+    status->phc_readable = true;
+    valid = collect_phc_minus_tai_samples(
+        phc_fd,
+        offsets,
+        uncertainties,
+        &status->clock_tai_readable,
+        &status->phc_readable
+    );
 
     (void)close(phc_fd);
 

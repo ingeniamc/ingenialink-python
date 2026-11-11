@@ -150,7 +150,7 @@ struct tsn_backend {
     tsn_tx_correlation_t tx_correlation;
 
     /**
-     * Protects the correlation table, collector flags, and latest TX timestamp. Lock order:
+     * Protects the correlation table, collector flags, and TX statistics. Lock order:
      * mutex, then tx_timestamp_mutex. The collector never takes mutex.
      */
     pthread_mutex_t tx_timestamp_mutex;
@@ -167,26 +167,18 @@ struct tsn_backend {
     /** Requests collector termination. Protected by tx_timestamp_mutex. */
     bool tx_timestamp_stop_requested;
 
-    /** First internal collector error of the run. Protected by tx_timestamp_mutex. */
-    tsn_backend_error_t tx_collector_error;
+    /** Latest internal TX collector error. Protected by tx_timestamp_mutex. */
+    tsn_backend_error_t tx_timestamp_last_error;
 
-    /** True when the latest fields hold a resolved TX timestamp. Protected by tx_timestamp_mutex. */
-    bool latest_tx_timestamp_available;
+    /** Successful sends in the current run. Protected by mutex. */
+    uint64_t tx_run_transmitted_payload_count;
 
-    /** Cycle sequence of the latest resolved TX timestamp. Protected by tx_timestamp_mutex. */
-    uint64_t latest_tx_cycle_sequence;
-
-    /** Scheduled TAI deadline of the latest resolved TX timestamp. Protected by tx_timestamp_mutex. */
-    struct timespec latest_tx_deadline_tai;
-
-    /** Raw hardware TX timestamp of the latest resolved TX timestamp. Protected by tx_timestamp_mutex. */
-    struct timespec latest_tx_timestamp_phc;
-
-    /** Internal counters of the run. Protected by tx_timestamp_mutex. */
-    uint64_t tx_unrecorded_count;
-    uint64_t tx_unmatched_count;
-    uint64_t tx_unknown_count;
-    uint64_t tx_duplicate_count;
+    /** Per-run TX statistics. Reset at each start. Protected by tx_timestamp_mutex. */
+    uint64_t tx_timestamp_count;
+    bool tx_error_available;
+    int64_t tx_error_min_ns;
+    int64_t tx_error_mean_ns;
+    int64_t tx_error_max_ns;
 };
 
 /**
@@ -255,6 +247,12 @@ static pthread_mutex_t *backend_mutex(const tsn_backend_t *backend)
     return (pthread_mutex_t *)&backend->mutex;
 }
 
+/** Returns the TX timestamp mutex for use by const getters. See backend_mutex(). */
+static pthread_mutex_t *tx_backend_mutex(const tsn_backend_t *backend)
+{
+    return (pthread_mutex_t *)&backend->tx_timestamp_mutex;
+}
+
 /** Returns value + addend, clamped to UINT64_MAX on overflow. */
 static uint64_t add_saturating_u64(uint64_t value, uint64_t addend)
 {
@@ -262,6 +260,144 @@ static uint64_t add_saturating_u64(uint64_t value, uint64_t addend)
         return UINT64_MAX;
     }
     return value + addend;
+}
+
+/** Converts a normalized timespec to int64_t nanoseconds. Returns false when it does not fit. */
+static bool timespec_to_ns_i64(const struct timespec *value, int64_t *nanoseconds)
+{
+    const int64_t per_second = 1000000000LL;
+    int64_t seconds;
+    int64_t remainder;
+
+    if (value->tv_sec < 0 || value->tv_nsec < 0 || value->tv_nsec >= per_second) {
+        return false;
+    }
+
+    seconds = (int64_t)value->tv_sec;
+    remainder = (int64_t)value->tv_nsec;
+    if (seconds > (INT64_MAX - remainder) / per_second) {
+        return false;
+    }
+
+    *nanoseconds = seconds * per_second + remainder;
+    return true;
+}
+
+/** Computes left - right into result. Returns false on int64_t overflow. */
+static bool subtract_i64_checked(int64_t left, int64_t right, int64_t *result)
+{
+    if ((right > 0 && left < INT64_MIN + right) || (right < 0 && left > INT64_MAX + right)) {
+        return false;
+    }
+
+    *result = left - right;
+    return true;
+}
+
+/** Adds one to a saturating counter. */
+static void increment_counter(uint64_t *counter)
+{
+    *counter = add_saturating_u64(*counter, 1U);
+}
+
+/* Rounds toward zero. Keeps the previous mean if sample - mean is not representable. */
+static int64_t update_mean_i64(int64_t mean, int64_t sample, uint64_t count)
+{
+    int64_t difference;
+
+    if (count == 0U || count > (uint64_t)INT64_MAX ||
+        !subtract_i64_checked(sample, mean, &difference)) {
+        return mean;
+    }
+
+    return mean + difference / (int64_t)count;
+}
+
+/** Clears the per-run TX statistics. Caller must hold mutex and tx_timestamp_mutex. */
+static void reset_tx_statistics(tsn_backend_t *backend)
+{
+    backend->tx_run_transmitted_payload_count = 0U;
+    backend->tx_timestamp_count = 0U;
+    backend->tx_error_available = false;
+    backend->tx_error_min_ns = 0;
+    backend->tx_error_mean_ns = 0;
+    backend->tx_error_max_ns = 0;
+}
+
+/** Adds one valid TX error sample. Caller must hold tx_timestamp_mutex. */
+static void record_tx_error_sample(tsn_backend_t *backend, int64_t error_ns)
+{
+    uint64_t next_count = add_saturating_u64(backend->tx_timestamp_count, 1U);
+
+    if (!backend->tx_error_available) {
+        backend->tx_error_min_ns = error_ns;
+        backend->tx_error_mean_ns = error_ns;
+        backend->tx_error_max_ns = error_ns;
+        backend->tx_error_available = true;
+    } else {
+        if (error_ns < backend->tx_error_min_ns) {
+            backend->tx_error_min_ns = error_ns;
+        }
+        if (error_ns > backend->tx_error_max_ns) {
+            backend->tx_error_max_ns = error_ns;
+        }
+        backend->tx_error_mean_ns = update_mean_i64(backend->tx_error_mean_ns, error_ns, next_count);
+    }
+
+    backend->tx_timestamp_count = next_count;
+}
+
+/* Run sends without a valid TX timestamp, clamped at zero during a live read. */
+static uint64_t tx_timestamp_missing_count(
+    uint64_t run_transmitted_payload_count,
+    uint64_t tx_timestamp_count
+)
+{
+    if (tx_timestamp_count >= run_transmitted_payload_count) {
+        return 0U;
+    }
+
+    return run_transmitted_payload_count - tx_timestamp_count;
+}
+
+/**
+ * Maps a hardware TX timestamp from PHC to TAI and computes its error against the scheduled
+ * deadline. Reads the PHC through the open descriptor, so the caller must not hold
+ * tx_timestamp_mutex. Returns false when the clock sync rejects the measurement or a value
+ * overflows.
+ */
+static bool measure_tx_error_ns(
+    const tsn_backend_t *backend,
+    const struct timespec *hardware_timestamp,
+    const struct timespec *scheduled_deadline,
+    int64_t *error_ns
+)
+{
+    int64_t timestamp_phc_ns;
+    int64_t deadline_tai_ns;
+    int64_t phc_minus_tai_ns;
+    uint64_t uncertainty_ns;
+    int64_t physical_tx_tai_ns;
+
+    if (!timespec_to_ns_i64(hardware_timestamp, &timestamp_phc_ns) ||
+        !timespec_to_ns_i64(scheduled_deadline, &deadline_tai_ns)) {
+        return false;
+    }
+
+    if (!tsn_clock_sync_measure_phc_minus_tai(
+            backend->timestamping.phc_fd,
+            &phc_minus_tai_ns,
+            &uncertainty_ns
+        )) {
+        return false;
+    }
+
+    if (!subtract_i64_checked(timestamp_phc_ns, phc_minus_tai_ns, &physical_tx_tai_ns) ||
+        !subtract_i64_checked(physical_tx_tai_ns, deadline_tai_ns, error_ns)) {
+        return false;
+    }
+
+    return true;
 }
 
 /**
@@ -423,8 +559,9 @@ static bool send_command_snapshot(const tsn_backend_t *backend, int descriptor)
 /**
  * Sends the command snapshot and, with hardware TX timestamping enabled, records its ID.
  * Called without the mutex. tx_timestamp_mutex is held across sendto() and record(), so
- * the collector cannot resolve the ID before it is recorded. A record failure is counted
- * and does not fail the send. A lock failure is reported as a send failure.
+ * the collector cannot resolve the ID before it is recorded. A refused record leaves the
+ * send without a measurement and does not fail it. A lock failure is reported as a send
+ * failure.
  */
 static bool send_and_record(
     tsn_backend_t *backend,
@@ -445,14 +582,13 @@ static bool send_and_record(
     }
 
     sent = send_command_snapshot(backend, descriptor);
-    if (sent &&
-        tsn_tx_correlation_record(
+    if (sent) {
+        (void)tsn_tx_correlation_record(
             &backend->tx_correlation,
             cycle_sequence,
             scheduled_deadline,
             &timestamp_id
-        ) != TSN_TX_CORRELATION_OK) {
-        backend->tx_unrecorded_count = add_saturating_u64(backend->tx_unrecorded_count, 1U);
+        );
     }
 
     pthread_mutex_unlock(&backend->tx_timestamp_mutex);
@@ -498,6 +634,12 @@ static tsn_backend_error_t run_cycle(tsn_backend_t *backend, const struct timesp
             backend->transmitted_payload_count,
             1U
         );
+        if (backend->timestamping.enabled) {
+            backend->tx_run_transmitted_payload_count = add_saturating_u64(
+                backend->tx_run_transmitted_payload_count,
+                1U
+            );
+        }
     } else {
         backend->socket_error_count = add_saturating_u64(backend->socket_error_count, 1U);
         worker_fail(backend, TSN_BACKEND_ERROR_SEND);
@@ -857,24 +999,22 @@ static void record_worker_result(tsn_backend_t *backend, void *worker_result)
     }
 }
 
-/** Keeps the first internal collector error of the run. Takes tx_timestamp_mutex. */
+/** Stores the latest internal collector error. Takes tx_timestamp_mutex. */
 static void record_tx_collector_error(tsn_backend_t *backend, tsn_backend_error_t error)
 {
     if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
         return;
     }
 
-    if (backend->tx_collector_error == TSN_BACKEND_OK) {
-        backend->tx_collector_error = error;
-    }
+    backend->tx_timestamp_last_error = error;
 
     pthread_mutex_unlock(&backend->tx_timestamp_mutex);
 }
 
 /**
- * Resolves one parsed completion under tx_timestamp_mutex. Events without a timestamp or
- * an ID, unknown IDs, and duplicate IDs are counted and dropped. Returns an error only
- * when the lock fails.
+ * Handles one parsed completion. Only a completion with a valid mapped timestamp is
+ * counted. Any other outcome leaves its send counted as missing. The mapping is measured
+ * without tx_timestamp_mutex. Returns an error only when a lock fails.
  */
 static tsn_backend_error_t publish_tx_event(
     tsn_backend_t *backend,
@@ -883,36 +1023,51 @@ static tsn_backend_error_t publish_tx_event(
 {
     uint64_t cycle_sequence = 0U;
     struct timespec scheduled_deadline = {0, 0};
+    struct timespec hardware_timestamp;
     tsn_tx_correlation_result_t result;
+    int64_t error_ns = 0;
 
     if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
         return TSN_BACKEND_ERROR_SYNC;
     }
 
-    if (!event->has_timestamp || !event->has_id) {
-        backend->tx_unmatched_count = add_saturating_u64(backend->tx_unmatched_count, 1U);
-    } else {
-        result = tsn_tx_correlation_resolve(
-            &backend->tx_correlation,
-            event->timestamp_id,
-            &cycle_sequence,
-            &scheduled_deadline
-        );
-
-        if (result == TSN_TX_CORRELATION_OK) {
-            backend->latest_tx_timestamp_available = true;
-            backend->latest_tx_cycle_sequence = cycle_sequence;
-            backend->latest_tx_deadline_tai = scheduled_deadline;
-            backend->latest_tx_timestamp_phc = event->hardware_timestamp;
-        } else if (result == TSN_TX_CORRELATION_UNKNOWN_ID) {
-            backend->tx_unknown_count = add_saturating_u64(backend->tx_unknown_count, 1U);
-        } else if (result == TSN_TX_CORRELATION_DUPLICATE_ID) {
-            backend->tx_duplicate_count = add_saturating_u64(backend->tx_duplicate_count, 1U);
-        } else if (backend->tx_collector_error == TSN_BACKEND_OK) {
-            backend->tx_collector_error = TSN_BACKEND_ERROR_INVALID_ARGUMENT;
-        }
+    if (!event->has_id) {
+        pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+        return TSN_BACKEND_OK;
     }
 
+    result = tsn_tx_correlation_resolve(
+        &backend->tx_correlation,
+        event->timestamp_id,
+        &cycle_sequence,
+        &scheduled_deadline
+    );
+
+    if (result != TSN_TX_CORRELATION_OK) {
+        /* Duplicate and unknown IDs are not counted, so each send is counted at most once. */
+        if (result != TSN_TX_CORRELATION_DUPLICATE_ID && result != TSN_TX_CORRELATION_UNKNOWN_ID) {
+            backend->tx_timestamp_last_error = TSN_BACKEND_ERROR_INVALID_ARGUMENT;
+        }
+        pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+        return TSN_BACKEND_OK;
+    }
+
+    if (!event->has_timestamp) {
+        pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+        return TSN_BACKEND_OK;
+    }
+
+    hardware_timestamp = event->hardware_timestamp;
+    pthread_mutex_unlock(&backend->tx_timestamp_mutex);
+
+    if (!measure_tx_error_ns(backend, &hardware_timestamp, &scheduled_deadline, &error_ns)) {
+        return TSN_BACKEND_OK;
+    }
+
+    if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+    record_tx_error_sample(backend, error_ns);
     pthread_mutex_unlock(&backend->tx_timestamp_mutex);
     return TSN_BACKEND_OK;
 }
@@ -949,7 +1104,7 @@ static tsn_backend_error_t drain_error_queue(tsn_backend_t *backend, bool *drain
 
 /**
  * TX collector entry point. Polls the socket for POLLERR and drains the error queue.
- * Internal errors are stored in tx_collector_error and never stop the worker. A poll
+ * Internal errors are stored in tx_timestamp_last_error and never stop the worker. A poll
  * failure ends the collector. A recvmsg failure keeps it running with a short pause.
  * On stop, it drains for at most TX_COLLECTOR_FINAL_DRAIN_NS.
  */
@@ -1063,12 +1218,8 @@ static tsn_backend_error_t start_tx_collector(tsn_backend_t *backend)
     }
     tsn_tx_correlation_reset(&backend->tx_correlation);
     backend->tx_timestamp_stop_requested = false;
-    backend->tx_collector_error = TSN_BACKEND_OK;
-    backend->latest_tx_timestamp_available = false;
-    backend->tx_unrecorded_count = 0U;
-    backend->tx_unmatched_count = 0U;
-    backend->tx_unknown_count = 0U;
-    backend->tx_duplicate_count = 0U;
+    backend->tx_timestamp_last_error = TSN_BACKEND_OK;
+    reset_tx_statistics(backend);
     pthread_mutex_unlock(&backend->tx_timestamp_mutex);
 
     create_result = pthread_create(
@@ -1544,6 +1695,28 @@ tsn_backend_error_t tsn_backend_get_diagnostics(
     diagnostics->feedback_timeout_count = backend->feedback_timeout_count;
     diagnostics->socket_error_count = backend->socket_error_count;
     diagnostics->last_error = backend->last_error;
+
+    /* Lock order is mutex, then tx_timestamp_mutex. Both are released on every path below. */
+    if (pthread_mutex_lock(tx_backend_mutex(backend)) != 0) {
+        pthread_mutex_unlock(backend_mutex(backend));
+        return TSN_BACKEND_ERROR_SYNC;
+    }
+
+    diagnostics->tx_timestamp_count = backend->tx_timestamp_count;
+    /* Derived from the run's sends and valid TX timestamps. Includes pending completions. */
+    diagnostics->tx_timestamp_missing_count = 0U;
+    if (backend->timestamping.enabled) {
+        diagnostics->tx_timestamp_missing_count = tx_timestamp_missing_count(
+            backend->tx_run_transmitted_payload_count,
+            backend->tx_timestamp_count
+        );
+    }
+    diagnostics->tx_error_available = backend->tx_error_available;
+    diagnostics->tx_error_min_ns = backend->tx_error_min_ns;
+    diagnostics->tx_error_mean_ns = backend->tx_error_mean_ns;
+    diagnostics->tx_error_max_ns = backend->tx_error_max_ns;
+
+    pthread_mutex_unlock(tx_backend_mutex(backend));
     pthread_mutex_unlock(backend_mutex(backend));
     return TSN_BACKEND_OK;
 }

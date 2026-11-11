@@ -1,6 +1,6 @@
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
 from libc.stddef cimport size_t
-from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t
+from libc.stdint cimport int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 
 
 cdef extern from "tsn_backend.h":
@@ -60,7 +60,12 @@ cdef extern from "tsn_backend.h":
         uint64_t feedback_timeout_count
         uint64_t socket_error_count
         tsn_backend_error_t last_error
-
+        uint64_t tx_timestamp_count
+        uint64_t tx_timestamp_missing_count
+        uint8_t tx_error_available  # C bool, one byte
+        int64_t tx_error_min_ns
+        int64_t tx_error_mean_ns
+        int64_t tx_error_max_ns
     tsn_backend_error_t tsn_backend_create(
         size_t command_size,
         size_t feedback_size,
@@ -70,6 +75,7 @@ cdef extern from "tsn_backend.h":
         const tsn_backend_hw_tx_timestamp_config_t *timestamp_config,
         tsn_backend_t **backend
     )
+    tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend)
     tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend)
     tsn_backend_error_t tsn_backend_start(
         tsn_backend_t *backend,
@@ -136,6 +142,7 @@ cdef class _Backend:
     cdef uint64_t _receive_timeout_ns
     cdef uint64_t _tx_offset_ns
     cdef bint _hw_tx_timestamping
+    cdef object _last_diagnostics
 
     def __cinit__(
         self,
@@ -152,6 +159,7 @@ cdef class _Backend:
         bint hw_tx_timestamping=False,
     ):
         self._handle = NULL
+        self._last_diagnostics = None
         self._command_size = command_size
         self._feedback_size = feedback_size
         self._cycle_period_ns = cycle_period_ns
@@ -189,6 +197,7 @@ cdef class _Backend:
         if self._handle != NULL:
             raise RuntimeError("backend already has an active native handle")
 
+        self._last_diagnostics = None
         udp_config.local_address = PyBytes_AsString(self._local_address)
         udp_config.local_port = self._local_port
         udp_config.remote_address = PyBytes_AsString(self._remote_address)
@@ -229,20 +238,17 @@ cdef class _Backend:
         raise entry_error
 
     cdef void _close(self) except *:
+        cdef object final_diagnostics
+
+        # Stop first so the snapshot reflects the final counts, including the last collector pass.
+        _raise_on_error(tsn_backend_stop(self._handle))
+        final_diagnostics = self._diagnostics_snapshot()
         _raise_on_error(tsn_backend_destroy(self._handle))
         self._handle = NULL
+        self._last_diagnostics = final_diagnostics
 
-    @property
-    def state(self):
-        cdef tsn_backend_state_t current_state
-        self._ensure_running()
-        _raise_on_error(tsn_backend_get_state(self._handle, &current_state))
-        return current_state
-
-    @property
-    def diagnostics(self):
+    cdef object _diagnostics_snapshot(self):
         cdef tsn_backend_diagnostics_t snapshot
-        self._ensure_running()
         _raise_on_error(tsn_backend_get_diagnostics(self._handle, &snapshot))
         return {
             "state": snapshot.state,
@@ -256,7 +262,28 @@ cdef class _Backend:
             "feedback_timeout_count": snapshot.feedback_timeout_count,
             "socket_error_count": snapshot.socket_error_count,
             "last_error": snapshot.last_error,
+            "tx_timestamp_count": snapshot.tx_timestamp_count,
+            "tx_timestamp_missing_count": snapshot.tx_timestamp_missing_count,
+            "tx_error_available": bool(snapshot.tx_error_available),
+            "tx_error_min_ns": snapshot.tx_error_min_ns,
+            "tx_error_mean_ns": snapshot.tx_error_mean_ns,
+            "tx_error_max_ns": snapshot.tx_error_max_ns,
         }
+
+    @property
+    def state(self):
+        cdef tsn_backend_state_t current_state
+        self._ensure_running()
+        _raise_on_error(tsn_backend_get_state(self._handle, &current_state))
+        return current_state
+
+    @property
+    def diagnostics(self):
+        if self._handle != NULL:
+            return self._diagnostics_snapshot()
+        if self._last_diagnostics is not None:
+            return dict(self._last_diagnostics)
+        raise RuntimeError("backend has no diagnostics")
 
     def write_command(self, bytes command):
         cdef const char *data = command

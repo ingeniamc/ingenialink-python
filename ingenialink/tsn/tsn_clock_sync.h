@@ -70,6 +70,13 @@ bool tsn_clock_sync_select_sample(
 /* Returns true when the magnitude of offset_ns is at most limit_ns. */
 bool tsn_clock_sync_offset_within(int64_t offset_ns, uint64_t limit_ns);
 
+/*
+ * Measures PHC minus CLOCK_TAI on an already open PHC descriptor using the same sampling as
+ * the startup check. Outputs are written only on success. Fails when a clock read fails, no
+ * sample converts, or no sample is within the uncertainty limit. Does not open the device.
+ */
+bool tsn_clock_sync_measure_phc_minus_tai(int phc_fd, int64_t *offset_ns, uint64_t *uncertainty_ns);
+
 /* Parses one pmc line. Returns false only for a malformed gmPresent or master_offset value. */
 bool tsn_clock_sync_parse_pmc_line(const char *line, tsn_clock_sync_pmc_fields_t *fields);
 
