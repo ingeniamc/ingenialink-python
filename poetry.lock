@@ -3897,13 +3897,13 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 
 [[package]]
 name = "virtual-drive"
-version = "0.1.2.post104+develop.836548f"
+version = "0.1.2.post110+develop.00b96b3"
 description = "Emulates a Summit drive for development and testing purposes."
 optional = false
 python-versions = ">=3.11"
 groups = ["tests"]
 files = [
-    {file = "virtual_drive-0.1.2.post104+develop.836548f-py3-none-any.whl", hash = "sha256:ac89c46f63274961cade967fab48ca88204fecb77a6a65682a3cdb0938d56778"},
+    {file = "virtual_drive-0.1.2.post110+develop.00b96b3-py3-none-any.whl", hash = "sha256:a96a1314499ee3a148cbc90a6c576638952c124275847fd7cc2456a211b9e5cd"},
 ]
 
 [package.dependencies]
@@ -4194,4 +4194,4 @@ testing = ["coverage[toml]", "zope.event", "zope.testing"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11"
-content-hash = "514e42173f36d6b5b7d6d689d4e63400c8715c2512d7c43e8376bcd1cd0a703f"
+content-hash = "51d2f6eaa1294a6860bd995b5dfeaa3e0813ac2a18037957a90be05cb364c689"
