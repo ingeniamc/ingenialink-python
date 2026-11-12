@@ -1576,6 +1576,45 @@ def test_concurrent_command_writes_never_produce_partial_payloads(
     assert all(datagram in patterns for datagram in received)
 
 
+def _task_snapshot() -> dict[int, str]:
+    """Return the current process threads indexed by task ID."""
+    tasks: dict[int, str] = {}
+
+    with os.scandir("/proc/self/task") as entries:
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+
+            task_id = int(entry.name)
+            try:
+                with open(f"/proc/self/task/{task_id}/comm", encoding="utf-8") as stream:
+                    tasks[task_id] = stream.read().strip()
+            except FileNotFoundError:
+                # The thread ended between scandir() and open().
+                continue
+
+    return tasks
+
+
+def _wait_for_task_count_at_most(
+    expected_count: int,
+    timeout_s: float = 1.0,
+) -> dict[int, str]:
+    """Wait briefly for transient process threads to finish.
+
+    Returns:
+        The last task snapshot, taken when the count reached the limit or the timeout expired.
+    """
+    deadline = time.monotonic() + timeout_s
+    snapshot = _task_snapshot()
+
+    while len(snapshot) > expected_count and time.monotonic() < deadline:
+        time.sleep(0.01)
+        snapshot = _task_snapshot()
+
+    return snapshot
+
+
 def test_repeated_sessions_do_not_grow_descriptors_or_threads(
     backend_factory: Callable[..., _Backend],
 ) -> None:
@@ -1593,12 +1632,22 @@ def test_repeated_sessions_do_not_grow_descriptors_or_threads(
                 pass
 
         descriptors_before = len(os.listdir("/proc/self/fd"))
-        threads_before = len(os.listdir("/proc/self/task"))
+        tasks_before = _task_snapshot()
+
         for _ in range(SESSION_LEAK_ROUNDS):
             with backend.running(bytes(COMMAND_SIZE)):
                 pass
+
         descriptors_after = len(os.listdir("/proc/self/fd"))
-        threads_after = len(os.listdir("/proc/self/task"))
+        tasks_after = _wait_for_task_count_at_most(len(tasks_before))
+
+    new_tasks = {
+        task_id: name for task_id, name in tasks_after.items() if task_id not in tasks_before
+    }
 
     assert descriptors_after <= descriptors_before
-    assert threads_after <= threads_before
+    assert len(tasks_after) <= len(tasks_before), {
+        "before": tasks_before,
+        "after": tasks_after,
+        "new": new_tasks,
+    }
