@@ -12,4 +12,8 @@ class BackendDiagnostics(TypedDict):
     command_update_count: int
     feedback_update_count: int
     missed_cycle_count: int
+    transmitted_payload_count: int
+    rejected_feedback_count: int
+    feedback_timeout_count: int
+    socket_error_count: int
     last_error: int
