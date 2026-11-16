@@ -6,9 +6,7 @@ from typing import Any, Callable, Optional
 import pytest
 import xmlschema
 from summit_testing_framework import dynamic_loader
-from summit_testing_framework.pytest_helpers.marker_helper import (
-    apply_firmware_version_markers_to_items,
-)
+from summit_testing_framework.pytest_selection.pytest_adapter import apply_marker_results_to_items
 from virtual_drive.core import VirtualDrive
 from virtual_drive.resources import VIRTUAL_DRIVE_CAN_V2_XDF
 
@@ -68,16 +66,17 @@ def pytest_collection_modifyitems(
     config: pytest.Config,
     items: list[pytest.Item],
 ) -> None:
-    """Modifies collected tests to skip those that do not meet firmware version restrictions.
+    """Modifies collected tests to skip those that do not meet setup compatibility restrictions.
 
-    Only runs if --enable_firmware_version_check is passed.
+    Only runs if --enable_setup_compatibility_check is passed.
 
     Args:
         session: pytest session.
         config: pytest configuration.
         items: collected test items.
     """
-    apply_firmware_version_markers_to_items(config=config, items=items)
+    # Apply setup compatibility markers to items, skipping tests that do not meet the requirements
+    apply_marker_results_to_items(config=config, items=items)
 
 
 def _create_virtual_drive_connection(

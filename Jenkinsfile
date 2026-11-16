@@ -1,4 +1,4 @@
-@Library('cicd-lib@bc76f39') _
+@Library('cicd-lib@5a17b66') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -56,12 +56,6 @@ def withGithubCredentials = { Closure body ->
 /* List of markers that require hardware */
 def HARDWARE_MARKERS = ["ethernet", "ethercat", "canopen", "multislave", "fsoe", "eoe"]
 
-def reassignFilePermissions() {
-    if (isUnix()) {
-        sh 'chmod -R 777 .'
-    }
-}
-
 VEnvManager venvManager = new VEnvManager(
     pipeline: this,
     default_python_version: DEFAULT_PYTHON_VERSION,
@@ -76,7 +70,8 @@ TestSession TEST_SESSIONS = new TestSession(
     covFromSitePackages: false,
     startWiresharkTimeoutS: 10.0,
     importMode: "importlib",
-    setAttApiToken: true
+    setAttApiToken: true,
+    enableSetupCompatibilityCheck: true,
 )
 TestSession HW_TEST_SESSIONS = TEST_SESSIONS.override()
 TestGroup CAN_TESTS = testManager.createGroup("CAN_TEST_SESSIONS", HW_TEST_SESSIONS.override())
@@ -175,7 +170,6 @@ pipeline {
                 docker {
                     label 'lin-worker'
                     image LIN_DOCKER_IMAGE
-                    args '-u root:root'
                 }
             }
             environment {
@@ -183,6 +177,8 @@ pipeline {
             }
             steps {
                 script {
+                    cleanUntracked(excludePatterns: ['.venv*'])
+
                     // Determine which Python versions to run tests against based on branch and parameters
                     Set pythonVersions
                     if (env.BRANCH_NAME == 'master') {
@@ -272,13 +268,9 @@ pipeline {
 
                     testManager.echoTestGroupsSummary()
                     testManager.collectTestsForDashboard()
-                    testManager.generateTestDashboard()
                     testManager.resolveSessions()
-                }
-            }
-            post {
-                always {
-                    reassignFilePermissions()
+                    testManager.calculateSelectionCoverage()
+                    testManager.generateTestDashboard()
                 }
             }
         }
@@ -333,7 +325,6 @@ pipeline {
                         docker {
                             label 'lin-worker'
                             image LIN_DOCKER_IMAGE
-                            args '-u root:root'
                         }
                     }
                     environment {
@@ -440,11 +431,6 @@ pipeline {
                             steps {
                                 publishDistExt('_docs', DISTEXT_PROJECT_DIR, true)
                             }
-                        }
-                    }
-                    post {
-                        always {
-                            reassignFilePermissions()
                         }
                     }
                 }
