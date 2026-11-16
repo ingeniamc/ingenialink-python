@@ -1026,6 +1026,8 @@ class DictionaryV3(Dictionary):
             return Interface.ECAT
         if interface == "EoEDevice":
             return Interface.EoE
+        if interface == "ETH-SDCP":
+            return Interface.SDCP
         raise ILDictionaryParseError(f"{interface=} element has no interface associated.")
 
     @staticmethod
