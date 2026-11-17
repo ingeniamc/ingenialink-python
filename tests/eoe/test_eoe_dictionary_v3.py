@@ -1,3 +1,5 @@
+from xml.etree import ElementTree
+
 import pytest
 
 import tests.resources
@@ -50,6 +52,26 @@ def test_read_dictionary_registers():
 
     for subnode in expected_regs_per_subnode:
         assert expected_regs_per_subnode[subnode] == list(ethercat_dict.registers(subnode))
+
+
+def test_read_mcb_register_tags(tmp_path):
+    """MCB tags preserve unknown strings and default to empty when absent."""
+    tree = ElementTree.parse(tests.resources.TEST_DICT_ECAT_EOE_v3)
+    register_element = tree.find(".//EoEDevice/MCBRegisters/MCBRegister")
+    assert register_element is not None
+    tags_element = ElementTree.SubElement(register_element, "Tags")
+    for tag_value in ("events", " vendor-specific ", "events"):
+        ElementTree.SubElement(tags_element, "Tag").text = tag_value
+
+    dictionary_path = tmp_path / "tagged-eoe.xdf"
+    tree.write(dictionary_path, encoding="utf-8", xml_declaration=True)
+    dictionary = EoEDictionaryV3(dictionary_path.as_posix())
+
+    assert dictionary.registers(0)["DRV_DIAG_ERROR_LAST_COM"].tags == frozenset({
+        "events",
+        "vendor-specific",
+    })
+    assert dictionary.registers(0)["DRV_AXIS_NUMBER"].tags == frozenset()
 
 
 def test_read_dictionary_categories():

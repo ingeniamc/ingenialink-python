@@ -5,6 +5,7 @@ from ingenialink.register import RegAccess, RegDtype, Register, RegPhy
 
 
 def test_getters_register():
+    """Register getters return configured values and an empty default tag set."""
     reg_dtype = RegDtype.U32
     reg_access = RegAccess.RW
     reg_kwargs = {
@@ -39,6 +40,18 @@ def test_getters_register():
     assert register.enums == reg_kwargs["enums"]
     assert register.enums_count == 2
     assert register.storage_valid
+    assert register.tags == frozenset()
+
+
+def test_register_tags_are_immutable():
+    """Register tags are copied into an immutable set on initialization."""
+    tags = ["events"]
+    register = Register(RegDtype.U32, RegAccess.RW, identifier="MOCK", tags=tags)
+
+    tags.append("vendor-specific")
+
+    assert isinstance(register.tags, frozenset)
+    assert register.tags == frozenset({"events"})
 
 
 def test_register_type_errors():
