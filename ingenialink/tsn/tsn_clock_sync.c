@@ -23,8 +23,9 @@
 #define TSN_CLOCK_SYNC_NANOSECONDS_PER_SECOND 1000000000LL
 #define TSN_CLOCK_SYNC_LINE_SIZE 256U
 #define TSN_CLOCK_SYNC_CLOCKFD 3U
-/* Confirm on the EVK whether the tsncfg-managed ptp4l requires "-s /run/tsncfg/ptp4l.sock". */
-#define TSN_CLOCK_SYNC_PMC_COMMAND "timeout 2 pmc -u -b 0 -t 1 \"GET TIME_STATUS_NP\" 2>&1"
+/* pmc's default socket (/var/run/ptp4l) does not exist when ptp4l is started by tsncfg. */
+#define TSN_CLOCK_SYNC_PMC_COMMAND "timeout 2 pmc -u -b 0 -d 0 -t 1 -s /run/tsncfg/ptp4l.sock \"GET TIME_STATUS_NP\" 2>&1"
+#define TSN_CLOCK_SYNC_TIME_STATUS_HEADER "RESPONSE MANAGEMENT TIME_STATUS_NP"
 /* Linux dynamic PHC clock id, as defined by the kernel for an open character device. */
 #define TSN_CLOCK_SYNC_FD_TO_CLOCKID(fd) ((clockid_t)((~(unsigned int)(fd) << 3) | TSN_CLOCK_SYNC_CLOCKFD))
 
@@ -518,6 +519,7 @@ static void check_grandmaster(tsn_clock_sync_status_t *status)
     char line[TSN_CLOCK_SYNC_LINE_SIZE];
     tsn_clock_sync_pmc_fields_t fields;
     bool malformed = false;
+    bool time_status_seen = false;
     int wait_status;
 
     memset(&fields, 0, sizeof(fields));
@@ -527,6 +529,10 @@ static void check_grandmaster(tsn_clock_sync_status_t *status)
     }
 
     while (fgets(line, (int)sizeof(line), pmc_pipe) != NULL) {
+        if (strstr(line, TSN_CLOCK_SYNC_TIME_STATUS_HEADER) != NULL) {
+            time_status_seen = true;
+        }
+
         if (!tsn_clock_sync_parse_pmc_line(line, &fields)) {
             malformed = true;
         }
@@ -535,7 +541,8 @@ static void check_grandmaster(tsn_clock_sync_status_t *status)
     wait_status = pclose(pmc_pipe);
 
     status->pmc_executed = wait_status != -1 && WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0 &&
-                           !malformed && fields.grandmaster_present_seen && fields.master_offset_seen;
+                           time_status_seen && !malformed && fields.grandmaster_present_seen &&
+                           fields.master_offset_seen;
     status->grandmaster_present = fields.grandmaster_present_seen && fields.grandmaster_present;
     status->master_offset_available = fields.master_offset_seen;
     status->phc_grandmaster_offset_ns = fields.master_offset_ns;
