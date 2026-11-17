@@ -213,7 +213,7 @@ The check reads three sources:
 
 - **System clock**: `adjtimex()` must succeed, must not report `TIME_ERROR` or `STA_UNSYNC`, and the kernel TAI offset must be configured. `CLOCK_TAI` must be readable.
 - **`CLOCK_TAI` against `/dev/ptp1`**: five samples are taken as `CLOCK_TAI`, PHC, `CLOCK_TAI`. Each offset is the PHC time minus the midpoint of the `CLOCK_TAI` pair, and its uncertainty is the span of that pair. The lowest-uncertainty sample within 10000 ns is used. The offset must be within 5000 ns.
-- **`ptp4l` grandmaster**: `timeout 2 pmc -u -b 0 -t 1 "GET TIME_STATUS_NP"` is run. `gmPresent` must be true, and `master_offset` must be within 1000 ns. If the command fails, times out, or returns a malformed or incomplete value, the check reports it as unavailable.
+- **`ptp4l` grandmaster**: `timeout 2 pmc -u -b 0 -d 0 -t 1 -s /run/tsncfg/ptp4l.sock "GET TIME_STATUS_NP"` is run (domain 0, transportSpecific 1, the UDS created by `tsncfg`). The output must contain a `RESPONSE MANAGEMENT TIME_STATUS_NP` block, `gmPresent` must be true, and `master_offset` must be within 1000 ns. If the command fails, times out, or returns a malformed or incomplete value, the check reports it as unavailable. The check is informative and does not block the backend. The socket path is not replaced by `/var/run/ptp4l`.
 
 If any condition fails, `start()` writes one message to `stderr` that lists each failed condition, followed by a line stating that cycle timing relative to the network cannot be guaranteed. Nothing is written when all conditions pass.
 
@@ -221,7 +221,7 @@ Notes:
 
 - The check assumes this node is a follower of the grandmaster. A `ptp4l` instance that is not a follower can report a different offset.
 - The `pmc` query runs while the mutex is held in `STARTING`, so `start()` can take up to about 2 s longer in the worst case. Other callers wait during this time.
-- The `pmc` command uses the default socket. Whether `-s /run/tsncfg/ptp4l.sock` is needed is to be confirmed on the EVK.
+- The `pmc` command targets the socket created by `tsncfg` (`/run/tsncfg/ptp4l.sock`). The default `pmc` socket is not used, because it does not exist when `ptp4l` is started by `tsncfg`; the socket must match the one used by `tsncfg`.
 
 ### Cycle
 
