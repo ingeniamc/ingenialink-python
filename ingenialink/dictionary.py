@@ -3,7 +3,7 @@ import enum
 import math
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from functools import cached_property
@@ -618,6 +618,35 @@ class Dictionary(XMLBase, ABC):
             raise ValueError(f"Register {uid} found in multiple axis. Axis should be specified.")
 
         return matching_registers[0]
+
+    def get_registers_by_tag(self, tag: str, axis: Optional[int] = None) -> Iterator[Register]:
+        """Gets all registers with the targeted tag.
+
+        Args:
+            tag: register tag.
+            axis: axis. Should be specified if multiaxis, None otherwise.
+
+        Returns:
+            Iterator over registers with the targeted tag.
+        """
+        return iter(self._get_registers_by_tag(tag, axis))
+
+    @weak_lru()
+    def _get_registers_by_tag(self, tag: str, axis: Optional[int] = None) -> tuple[Register, ...]:
+        """Return a cached tuple of registers matching a tag and optional axis.
+
+        Raises:
+            KeyError: if the requested axis does not exist.
+        """
+        registers: Iterable[Register]
+        if axis is not None:
+            if axis not in self._registers:
+                raise KeyError(f"{axis=} does not exist.")
+            registers = self._registers[axis].values()
+        else:
+            registers = self.all_registers()
+
+        return tuple(register for register in registers if tag in register.tags)
 
     @weak_lru()
     def get_table(self, uid: str, axis: Optional[int] = None) -> DictionaryTable:
