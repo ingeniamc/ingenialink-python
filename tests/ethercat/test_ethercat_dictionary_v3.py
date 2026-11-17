@@ -69,7 +69,7 @@ def test_read_canopen_subitem_tags(tmp_path):
     subitem = tree.find('.//ECATDevice//Subitem[@id="DRV_DIAG_ERROR_LAST_COM"]')
     assert subitem is not None
     tags_element = ElementTree.SubElement(subitem, "Tags")
-    for tag_value in ("events", " vendor-specific ", "events"):
+    for tag_value in ("vendor-extension", " vendor-specific ", "vendor-extension"):
         ElementTree.SubElement(tags_element, "Tag").text = tag_value
 
     dictionary_path = tmp_path / "tagged-ethercat.xdf"
@@ -77,7 +77,7 @@ def test_read_canopen_subitem_tags(tmp_path):
     dictionary = EthercatDictionaryV3(dictionary_path.as_posix())
 
     assert dictionary.registers(0)["DRV_DIAG_ERROR_LAST_COM"].tags == frozenset({
-        "events",
+        "vendor-extension",
         "vendor-specific",
     })
     assert dictionary.registers(0)["TEST_SISO_REGISTER"].tags == frozenset()

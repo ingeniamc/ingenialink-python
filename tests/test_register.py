@@ -45,13 +45,13 @@ def test_getters_register():
 
 def test_register_tags_are_immutable():
     """Register tags are copied into an immutable set on initialization."""
-    tags = ["events"]
+    tags = ["vendor-extension"]
     register = Register(RegDtype.U32, RegAccess.RW, identifier="MOCK", tags=tags)
 
     tags.append("vendor-specific")
 
     assert isinstance(register.tags, frozenset)
-    assert register.tags == frozenset({"events"})
+    assert register.tags == frozenset({"vendor-extension"})
 
 
 def test_register_type_errors():

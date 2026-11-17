@@ -767,8 +767,8 @@ class TestGetRegistersByTag:
     def _tagged_ecat_dict(self, tmp_path):
         tree = ElementTree.parse(tests.resources.TEST_DICT_ECAT_EOE_v3)
         register_tags = {
-            "DRV_DIAG_ERROR_LAST_COM": ("events",),
-            "COMMU_ANGLE_SENSOR": ("events", "vendor-specific"),
+            "DRV_DIAG_ERROR_LAST_COM": ("vendor-extension",),
+            "COMMU_ANGLE_SENSOR": ("vendor-extension", "vendor-specific"),
         }
         for uid, tag_values in register_tags.items():
             register = tree.find(f'.//ECATDevice//Subitem[@id="{uid}"]')
@@ -785,7 +785,7 @@ class TestGetRegistersByTag:
         """Return all tagged registers from each axis when no axis is specified."""
         dictionary = self._tagged_ecat_dict(tmp_path)
 
-        registers = list(dictionary.get_registers_by_tag("events"))
+        registers = list(dictionary.get_registers_by_tag("vendor-extension"))
 
         assert [(register.identifier, register.subnode) for register in registers] == [
             ("DRV_DIAG_ERROR_LAST_COM", 0),
@@ -796,7 +796,7 @@ class TestGetRegistersByTag:
         """Only return matching tagged registers for the requested axis."""
         dictionary = self._tagged_ecat_dict(tmp_path)
 
-        registers = list(dictionary.get_registers_by_tag("events", axis=1))
+        registers = list(dictionary.get_registers_by_tag("vendor-extension", axis=1))
 
         assert [register.identifier for register in registers] == ["COMMU_ANGLE_SENSOR"]
 
@@ -811,13 +811,13 @@ class TestGetRegistersByTag:
         dictionary = self._tagged_ecat_dict(tmp_path)
 
         with pytest.raises(KeyError, match="axis=2 does not exist"):
-            list(dictionary.get_registers_by_tag("events", axis=2))
+            list(dictionary.get_registers_by_tag("vendor-extension", axis=2))
 
     def test_returns_fresh_iterator_for_cached_matches(self, tmp_path):
         """Repeated cached queries return fresh iterators over the same matches."""
         dictionary = self._tagged_ecat_dict(tmp_path)
 
-        first_result = list(dictionary.get_registers_by_tag("events"))
-        second_result = list(dictionary.get_registers_by_tag("events"))
+        first_result = list(dictionary.get_registers_by_tag("vendor-extension"))
+        second_result = list(dictionary.get_registers_by_tag("vendor-extension"))
 
         assert second_result == first_result

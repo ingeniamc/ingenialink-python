@@ -537,6 +537,11 @@ class Dictionary(XMLBase, ABC):
         for subnode_registers in self._registers.values():
             yield from subnode_registers.values()
 
+    @property
+    def has_tags(self) -> bool:
+        """Whether any register in the dictionary has at least one tag."""
+        return any(register.tags for register in self.all_registers())
+
     def find_registers(self, *patterns: str) -> Iterator[Register]:
         """Yield registers whose identifier matches any of the given patterns.
 
