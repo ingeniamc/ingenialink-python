@@ -13,9 +13,8 @@
 
 #define NANOSECONDS_PER_SECOND 1000000000L
 
-/* Room for one SCM_TIMESTAMPING and one IPV6_RECVERR control message. */
-#define ERROR_QUEUE_CONTROL_SIZE \
-    (CMSG_SPACE(sizeof(struct scm_timestamping)) + CMSG_SPACE(sizeof(struct sock_extended_err)))
+/* Holds the timestamping and IPV6_RECVERR control messages, including the offender address. */
+#define ERROR_QUEUE_CONTROL_SIZE 512
 
 /** Returns true for a normalized, nonzero timestamp. */
 static bool hardware_timestamp_is_valid(const struct timespec *timestamp)
