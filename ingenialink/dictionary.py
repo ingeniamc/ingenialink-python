@@ -932,6 +932,9 @@ class DictionaryV3(Dictionary):
     __BITFIELD_START = "start"
     __BITFIELD_END = "end"
 
+    __TAGS_ELEMENT = "Tags"
+    __TAG_ELEMENT = "Tag"
+
     __RANGE_ELEMENT = "Range"
     __RANGE_MIN_ATTR = "min"
     __RANGE_MAX_ATTR = "max"
@@ -1468,6 +1471,28 @@ class DictionaryV3(Dictionary):
 
         return None
 
+    def __read_tags(self, tags_element: Optional[ElementTree.Element]) -> Optional[set[str]]:
+        """Process Tags possible element.
+
+        Args:
+            tags_element: Tags element, also accepts None.
+
+        Returns:
+            Tag strings, or None if the element is absent.
+
+        """
+        if tags_element is None:
+            return None
+
+        tag_list = self._findall_and_check(tags_element, self.__TAG_ELEMENT)
+        tags = set()
+        for tag_element in tag_list:
+            if tag_element.text is not None:
+                tag = tag_element.text.strip()
+                if tag:
+                    tags.add(tag)
+        return tags
+
     def __add_register(self, register: Register, axis: int) -> None:
         """Adds a register to register list.
 
@@ -1523,6 +1548,9 @@ class DictionaryV3(Dictionary):
         # Bitfields
         bitfields_element = register.find(self.__BITFIELDS_ELEMENT)
         bitfields = self.__read_bitfields(bitfields_element)
+        # Tags
+        tags_element = register.find(self.__TAGS_ELEMENT)
+        tags = self.__read_tags(tags_element)
 
         ethernet_register = EthernetRegister(
             reg_address,
@@ -1541,6 +1569,7 @@ class DictionaryV3(Dictionary):
             default=default,
             bitfields=bitfields,
             monitoring=monitoring,
+            tags=tags,
         )
         self.__add_register(register=ethernet_register, axis=subnode)
 
@@ -1621,6 +1650,9 @@ class DictionaryV3(Dictionary):
         # Bitfields
         bitfields_element = subitem.find(self.__BITFIELDS_ELEMENT)
         bitfields = self.__read_bitfields(bitfields_element)
+        # Tags
+        tags_element = subitem.find(self.__TAGS_ELEMENT)
+        tags = self.__read_tags(tags_element)
 
         if self.interface == Interface.CAN:
             register_instance = CanopenRegister
@@ -1652,6 +1684,7 @@ class DictionaryV3(Dictionary):
             bitfields=bitfields,
             monitoring=monitoring,
             is_node_id_dependent=is_node_id_dependent,
+            tags=tags,
         )
         self.__add_register(register=reg, axis=subnode)
         return reg

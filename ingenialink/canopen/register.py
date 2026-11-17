@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 from ingenialink.bitfield import BitField
@@ -40,6 +41,7 @@ class CanopenRegister(Register):
         bitfields: Fields that specify groups of bits.
         monitoring: monitoring information (address, subnode, cyclic access),
             None if register is not monitoreable.
+        tags: Tags associated with the register.
 
     Raises:
         TypeError: If any of the parameters has invalid type.
@@ -75,6 +77,7 @@ class CanopenRegister(Register):
         monitoring: Optional[MonDistV3] = None,
         is_node_id_dependent: bool = False,
         obj: Optional["CanOpenObject"] = None,
+        tags: Optional[Iterable[str]] = None,
     ):
         super().__init__(
             dtype,
@@ -96,6 +99,7 @@ class CanopenRegister(Register):
             default,
             bitfields,
             monitoring=monitoring,
+            tags=tags,
         )
 
         self.__idx = idx

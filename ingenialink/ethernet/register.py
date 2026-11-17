@@ -1,3 +1,4 @@
+from collections.abc import Iterable
 from typing import Any, Optional, Union
 
 from ingenialink.bitfield import BitField
@@ -37,6 +38,7 @@ class EthernetRegister(Register):
         bitfields: Fields that specify groups of bits.
         monitoring: monitoring information (address, subnode, cyclic access),
             None if register is not monitoreable.
+        tags: Tags associated with the register.
 
     Raises:
         TypeError: If any of the parameters has invalid type.
@@ -69,6 +71,7 @@ class EthernetRegister(Register):
         default: Optional[bytes] = None,
         bitfields: Optional[dict[str, BitField]] = None,
         monitoring: Optional[MonDistV3] = None,
+        tags: Optional[Iterable[str]] = None,
     ):
         super().__init__(
             dtype,
@@ -90,6 +93,7 @@ class EthernetRegister(Register):
             default,
             bitfields,
             monitoring=monitoring,
+            tags=tags,
         )
 
         self.__address = address
