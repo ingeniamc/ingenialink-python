@@ -559,9 +559,8 @@ static bool send_command_snapshot(const tsn_backend_t *backend, int descriptor)
 /**
  * Sends the command snapshot and, with hardware TX timestamping enabled, records its ID.
  * Called without the mutex. tx_timestamp_mutex is held across sendto() and record(), so
- * the collector cannot resolve the ID before it is recorded. A refused record leaves the
- * send without a measurement and does not fail it. A lock failure is reported as a send
- * failure.
+ * the collector cannot resolve the ID before it is recorded. A record that evicts a
+ * pending entry does not fail the send. A lock failure is reported as a send failure.
  */
 static bool send_and_record(
     tsn_backend_t *backend,

@@ -8,9 +8,8 @@
  * Private bounded table of pending TX transmissions, keyed by timestamp ID.
  * Capacity is fixed. The caller must serialize record, resolve, and reset.
  * INVALID_ARGUMENT, UNKNOWN_ID, and DUPLICATE_ID preserve state and outputs.
- * FULL consumes and returns the next timestamp ID without creating a pending
- * entry, because the corresponding send was already accepted by the kernel.
- * Deadlines must be normalized. IDs wrap from UINT32_MAX to 0. Duplicate
+ * Recording over a pending slot evicts its entry, so a lost completion cannot block
+ * later sends. Deadlines must be normalized. IDs wrap from UINT32_MAX to 0. Duplicate
  * detection holds only until a slot is reused. No physical timestamp is stored.
  */
 
@@ -44,7 +43,6 @@ typedef struct {
 typedef enum {
     TSN_TX_CORRELATION_OK = 0,
     TSN_TX_CORRELATION_INVALID_ARGUMENT,
-    TSN_TX_CORRELATION_FULL,
     TSN_TX_CORRELATION_UNKNOWN_ID,
     TSN_TX_CORRELATION_DUPLICATE_ID,
 } tsn_tx_correlation_result_t;
@@ -55,11 +53,7 @@ void tsn_tx_correlation_init(tsn_tx_correlation_t *correlation);
 /* Drops all pending and resolved entries and restarts IDs at zero. Tolerates NULL. */
 void tsn_tx_correlation_reset(tsn_tx_correlation_t *correlation);
 
-/*
- * Registers a transmission and returns its ID. Returns FULL when the slot for the next
- * ID still holds a pending entry. FULL still consumes and returns that ID, but does not
- * overwrite the slot or increment pending_count.
- */
+/* Registers a transmission and returns its ID. Evicts any pending entry in the target slot. */
 tsn_tx_correlation_result_t tsn_tx_correlation_record(
     tsn_tx_correlation_t *correlation,
     uint64_t cycle_sequence,
