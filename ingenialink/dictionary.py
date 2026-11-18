@@ -3,7 +3,7 @@ import enum
 import math
 import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from fnmatch import fnmatch
 from functools import cached_property
@@ -537,6 +537,11 @@ class Dictionary(XMLBase, ABC):
         for subnode_registers in self._registers.values():
             yield from subnode_registers.values()
 
+    @property
+    def has_tags(self) -> bool:
+        """Whether any register in the dictionary has at least one tag."""
+        return any(register.tags for register in self.all_registers())
+
     def find_registers(self, *patterns: str) -> Iterator[Register]:
         """Yield registers whose identifier matches any of the given patterns.
 
@@ -618,6 +623,35 @@ class Dictionary(XMLBase, ABC):
             raise ValueError(f"Register {uid} found in multiple axis. Axis should be specified.")
 
         return matching_registers[0]
+
+    def get_registers_by_tag(self, tag: str, axis: Optional[int] = None) -> Iterator[Register]:
+        """Gets all registers with the targeted tag.
+
+        Args:
+            tag: register tag.
+            axis: axis. Should be specified if multiaxis, None otherwise.
+
+        Returns:
+            Iterator over registers with the targeted tag.
+        """
+        return iter(self._get_registers_by_tag(tag, axis))
+
+    @weak_lru()
+    def _get_registers_by_tag(self, tag: str, axis: Optional[int] = None) -> tuple[Register, ...]:
+        """Return a cached tuple of registers matching a tag and optional axis.
+
+        Raises:
+            KeyError: if the requested axis does not exist.
+        """
+        registers: Iterable[Register]
+        if axis is not None:
+            if axis not in self._registers:
+                raise KeyError(f"{axis=} does not exist.")
+            registers = self._registers[axis].values()
+        else:
+            registers = self.all_registers()
+
+        return tuple(register for register in registers if tag in register.tags)
 
     @weak_lru()
     def get_table(self, uid: str, axis: Optional[int] = None) -> DictionaryTable:
@@ -931,6 +965,9 @@ class DictionaryV3(Dictionary):
     __BITFIELD_NAME = "name"
     __BITFIELD_START = "start"
     __BITFIELD_END = "end"
+
+    __TAGS_ELEMENT = "Tags"
+    __TAG_ELEMENT = "Tag"
 
     __RANGE_ELEMENT = "Range"
     __RANGE_MIN_ATTR = "min"
@@ -1468,6 +1505,28 @@ class DictionaryV3(Dictionary):
 
         return None
 
+    def __read_tags(self, tags_element: Optional[ElementTree.Element]) -> Optional[set[str]]:
+        """Process Tags possible element.
+
+        Args:
+            tags_element: Tags element, also accepts None.
+
+        Returns:
+            Tag strings, or None if the element is absent.
+
+        """
+        if tags_element is None:
+            return None
+
+        tag_list = self._findall_and_check(tags_element, self.__TAG_ELEMENT)
+        tags = set()
+        for tag_element in tag_list:
+            if tag_element.text is not None:
+                tag = tag_element.text.strip()
+                if tag:
+                    tags.add(tag)
+        return tags
+
     def __add_register(self, register: Register, axis: int) -> None:
         """Adds a register to register list.
 
@@ -1523,6 +1582,9 @@ class DictionaryV3(Dictionary):
         # Bitfields
         bitfields_element = register.find(self.__BITFIELDS_ELEMENT)
         bitfields = self.__read_bitfields(bitfields_element)
+        # Tags
+        tags_element = register.find(self.__TAGS_ELEMENT)
+        tags = self.__read_tags(tags_element)
 
         ethernet_register = EthernetRegister(
             reg_address,
@@ -1541,6 +1603,7 @@ class DictionaryV3(Dictionary):
             default=default,
             bitfields=bitfields,
             monitoring=monitoring,
+            tags=tags,
         )
         self.__add_register(register=ethernet_register, axis=subnode)
 
@@ -1621,6 +1684,9 @@ class DictionaryV3(Dictionary):
         # Bitfields
         bitfields_element = subitem.find(self.__BITFIELDS_ELEMENT)
         bitfields = self.__read_bitfields(bitfields_element)
+        # Tags
+        tags_element = subitem.find(self.__TAGS_ELEMENT)
+        tags = self.__read_tags(tags_element)
 
         if self.interface == Interface.CAN:
             register_instance = CanopenRegister
@@ -1652,6 +1718,7 @@ class DictionaryV3(Dictionary):
             bitfields=bitfields,
             monitoring=monitoring,
             is_node_id_dependent=is_node_id_dependent,
+            tags=tags,
         )
         self.__add_register(register=reg, axis=subnode)
         return reg
