@@ -898,9 +898,10 @@ static tsn_backend_error_t wait_for_deadline(tsn_backend_t *backend, const struc
  * The first deadline is the first global CLOCK_TAI tick strictly after the worker
  * starts, so the first command is not sent immediately. Each cycle waits for its
  * deadline, sends, receives feedback until the earlier of receive_timeout_ns and the
- * next tick, and then moves to the next tick. A late wake-up sends once and skips the
- * ticks it has passed, which are counted but not replayed. Exits after a stop request
- * or an internal failure.
+ * next tick, and then moves to the next tick. A wake-up within the current cycle sends
+ * once. Once a later tick has passed, the expired transmission is dropped, the skipped
+ * ticks are counted, and the worker waits for the next future deadline. Missed cycles
+ * are never replayed. Exits after a stop request or an internal failure.
  */
 static void *worker_main(void *argument)
 {
@@ -943,12 +944,19 @@ static void *worker_main(void *argument)
             worker_fail(backend, TSN_BACKEND_ERROR_CLOCK);
             break;
         }
+        skipped_ticks = 0U;
         next_deadline = deadline;
         if (!tsn_timespec_advance_deadline(&next_deadline, &now, backend->cycle_period_ns, &skipped_ticks)) {
             worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
             break;
         }
         backend->missed_cycle_count = add_saturating_u64(backend->missed_cycle_count, skipped_ticks);
+
+        if (skipped_ticks > 0U) {
+            /* The expired transmission is dropped; missed cycles are never replayed. */
+            deadline = next_deadline;
+            continue;
+        }
 
         step_error = run_cycle(backend, &deadline);
         if (step_error != TSN_BACKEND_OK) {

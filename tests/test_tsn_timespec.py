@@ -254,6 +254,40 @@ def test_advance_deadline_before_current_deadline(timespec_library: ctypes.CDLL)
     assert skipped.value == 0
 
 
+@pytest.mark.parametrize(
+    ("deadline_ns", "now_ns", "expected_next_ns", "expected_skipped"),
+    [
+        (10_000_000, 10_000_000, 11_000_000, 0),
+        (10_000_000, 10_050_000, 11_000_000, 0),
+        (10_000_000, 10_999_999, 11_000_000, 0),
+        (10_000_000, 11_000_000, 12_000_000, 1),
+        (10_000_000, 11_050_000, 12_000_000, 1),
+        (10_000_000, 13_200_000, 14_000_000, 3),
+        # Same boundaries on a grid shifted by a 500 us TX offset.
+        (10_500_000, 10_550_000, 11_500_000, 0),
+        (10_500_000, 11_500_000, 12_500_000, 1),
+    ],
+)
+def test_advance_deadline_reports_skipped_cycle_boundaries(
+    timespec_library: ctypes.CDLL,
+    deadline_ns: int,
+    now_ns: int,
+    expected_next_ns: int,
+    expected_skipped: int,
+) -> None:
+    """Verify the skipped-tick boundaries used by the worker's send-or-skip policy."""
+    period_ns = 1_000_000
+    deadline = _ts(*divmod(deadline_ns, NANOSECONDS_PER_SECOND))
+    now = _ts(*divmod(now_ns, NANOSECONDS_PER_SECOND))
+    skipped = ctypes.c_uint64(7)
+
+    assert timespec_library.tsn_timespec_advance_deadline(
+        ctypes.byref(deadline), ctypes.byref(now), period_ns, ctypes.byref(skipped)
+    )
+    assert (deadline.tv_sec, deadline.tv_nsec) == divmod(expected_next_ns, NANOSECONDS_PER_SECOND)
+    assert skipped.value == expected_skipped
+
+
 def test_helpers_reject_null_pointers(timespec_library: ctypes.CDLL) -> None:
     """Verify that NULL pointer arguments are rejected without modifying valid outputs."""
     valid = _ts(1, 0)
