@@ -167,13 +167,26 @@ sequenceDiagram
     Clock--xWorker: 4 ms · deadline skipped
 
     Note over Clock,Worker: Worker resumes at 4.5 ms
-    Worker->>Worker: Cycle 3<br/>cycle_count = 3<br/>missed_cycle_count = 1
+    Worker->>Worker: 3 ms deadline expired<br/>not sent, missed_cycle_count = 1
 
     Clock->>Worker: 5 ms · next deadline
+    Worker->>Worker: Cycle 3<br/>cycle_count = 3<br/>missed_cycle_count = 1
+
+    Clock->>Worker: 6 ms · deadline
     Worker->>Worker: Cycle 4<br/>cycle_count = 4<br/>missed_cycle_count = 1
 ```
 
-The worker executes at `1 ms` and `2 ms`. It cannot wake at the `3 ms` deadline, and the `4 ms` tick also passes while it is delayed, so it is counted as missed. When the worker resumes at `4.5 ms`, it sends one cycle for the `3 ms` tick and then waits for the `5 ms` tick. Overdue ticks are not replayed.
+The worker executes at `1 ms` and `2 ms`. It cannot wake at the `3 ms` deadline, and the `4 ms` tick also passes while it is delayed. When the worker resumes at `4.5 ms`, the expired `3 ms` transmission is dropped, the `4 ms` tick is counted as missed, and the worker waits for the `5 ms` tick. Missed transmissions are never replayed in a later cycle.
+
+The contract for each wake-up is:
+
+- A wake-up late within the same cycle still transmits once.
+- Once the next cycle boundary has passed, the expired transmission is dropped.
+- Missed ticks increment `missed_cycle_count`.
+- Missed transmissions are never replayed in a later cycle.
+- The worker transmits at most one command datagram per TSN cycle.
+
+A cycle without a transmission is expected after a missed deadline, so empty cycles are not a failure of this contract.
 
 The deadline controls when the worker calls `sendto()`. It does not guarantee physical wire transmission at that exact instant; hardware TX verification is outside this backend stage.
 
