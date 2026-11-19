@@ -299,6 +299,12 @@ typedef struct {
      * Zero when tx_error_available is false.
      */
     int64_t tx_error_max_ns;
+
+    /**
+     * True when the current worker runs with SCHED_FIFO. False when the process lacked the
+     * privilege and the worker was started with the default scheduling policy instead.
+     */
+    uint8_t worker_realtime_scheduling;
 } tsn_backend_diagnostics_t;
 
 /**

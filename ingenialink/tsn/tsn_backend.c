@@ -36,6 +36,12 @@
 /** Time budget for draining completions of the last command after a stop request. */
 #define TX_COLLECTOR_FINAL_DRAIN_NS 20000000ULL
 
+/**
+ * SCHED_FIFO priority of the cyclic worker. Kept below the default PREEMPT_RT IRQ thread
+ * priority (50), so the NIC interrupt threads can still preempt the worker.
+ */
+#define WORKER_REALTIME_PRIORITY 49
+
 /** @brief Private state owned by one native backend instance. */
 struct tsn_backend {
     /** Worker identifier, valid while thread_created is true. */
@@ -145,6 +151,9 @@ struct tsn_backend {
 
     /** Latest asynchronous or internal worker error. */
     tsn_backend_error_t last_error;
+
+    /** True when the current worker runs with SCHED_FIFO. Set at each start. Protected by mutex. */
+    bool worker_realtime_scheduling;
 
     /** TX timestamp correlation table. Protected by tx_timestamp_mutex. */
     tsn_tx_correlation_t tx_correlation;
@@ -994,6 +1003,42 @@ static void *worker_main(void *argument)
 }
 
 /**
+ * Creates the worker with SCHED_FIFO at WORKER_REALTIME_PRIORITY. When the process lacks
+ * the privilege (EPERM), the worker is created with the default attributes instead, so the
+ * backend still runs without real-time scheduling. Returns the pthread_create() result and
+ * reports in realtime whether the worker runs with SCHED_FIFO.
+ */
+static int create_worker_thread(pthread_t *thread, tsn_backend_t *backend, bool *realtime)
+{
+    pthread_attr_t attributes;
+    struct sched_param parameters;
+    int create_result = EPERM;
+
+    *realtime = false;
+    memset(&parameters, 0, sizeof(parameters));
+    parameters.sched_priority = WORKER_REALTIME_PRIORITY;
+
+    if (pthread_attr_init(&attributes) == 0) {
+        if (pthread_attr_setinheritsched(&attributes, PTHREAD_EXPLICIT_SCHED) == 0 &&
+            pthread_attr_setschedpolicy(&attributes, SCHED_FIFO) == 0 &&
+            pthread_attr_setschedparam(&attributes, &parameters) == 0) {
+            create_result = pthread_create(thread, &attributes, worker_main, backend);
+        }
+        (void)pthread_attr_destroy(&attributes);
+    }
+
+    if (create_result == 0) {
+        *realtime = true;
+        return 0;
+    }
+    if (create_result != EPERM) {
+        return create_result;
+    }
+
+    return pthread_create(thread, NULL, worker_main, backend);
+}
+
+/**
  * Records a joined worker's result in last_error. The caller must hold the mutex. The
  * state changes later, after the collector and the run resources are released.
  */
@@ -1493,6 +1538,7 @@ tsn_backend_error_t tsn_backend_start(
     tsn_backend_error_t timestamp_error;
     tsn_clock_sync_status_t clock_sync_status;
     tsn_backend_error_t collector_error;
+    bool worker_realtime = false;
     int create_result;
 
     if (backend == NULL) {
@@ -1522,6 +1568,7 @@ tsn_backend_error_t tsn_backend_start(
     backend->stop_requested = false;
     backend->feedback_available = false;
     backend->last_error = TSN_BACKEND_OK;
+    backend->worker_realtime_scheduling = false;
     backend->state = TSN_BACKEND_STATE_STARTING;
 
     /* A bind failure leaves no descriptor open, so the caller can retry after freeing the port. */
@@ -1555,7 +1602,7 @@ tsn_backend_error_t tsn_backend_start(
     tsn_clock_sync_report_warning(&clock_sync_status);
 
     /* Held across pthread_create(): the worker blocks on its first lock until this call returns. */
-    create_result = pthread_create(&thread, NULL, worker_main, backend);
+    create_result = create_worker_thread(&thread, backend, &worker_realtime);
     if (create_result != 0) {
         (void)stop_tx_collector(backend);
         if (backend->tx_timestamp_thread_created) {
@@ -1571,6 +1618,7 @@ tsn_backend_error_t tsn_backend_start(
 
     backend->thread = thread;
     backend->thread_created = true;
+    backend->worker_realtime_scheduling = worker_realtime;
     backend->state = TSN_BACKEND_STATE_RUNNING;
     backend->command_update_count += 1;
     pthread_mutex_unlock(&backend->mutex);
@@ -1702,6 +1750,7 @@ tsn_backend_error_t tsn_backend_get_diagnostics(
     diagnostics->feedback_timeout_count = backend->feedback_timeout_count;
     diagnostics->socket_error_count = backend->socket_error_count;
     diagnostics->last_error = backend->last_error;
+    diagnostics->worker_realtime_scheduling = backend->worker_realtime_scheduling;
 
     /* Lock order is mutex, then tx_timestamp_mutex. Both are released on every path below. */
     if (pthread_mutex_lock(tx_backend_mutex(backend)) != 0) {

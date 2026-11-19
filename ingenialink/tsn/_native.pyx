@@ -66,6 +66,7 @@ cdef extern from "tsn_backend.h":
         int64_t tx_error_min_ns
         int64_t tx_error_mean_ns
         int64_t tx_error_max_ns
+        uint8_t worker_realtime_scheduling  # C bool, one byte
     tsn_backend_error_t tsn_backend_create(
         size_t command_size,
         size_t feedback_size,
@@ -268,6 +269,7 @@ cdef class _Backend:
             "tx_error_min_ns": snapshot.tx_error_min_ns,
             "tx_error_mean_ns": snapshot.tx_error_mean_ns,
             "tx_error_max_ns": snapshot.tx_error_max_ns,
+            "worker_realtime_scheduling": bool(snapshot.worker_realtime_scheduling),
         }
 
     @property

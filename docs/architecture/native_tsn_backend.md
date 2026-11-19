@@ -119,6 +119,8 @@ The main mutex protects lifecycle state, command and feedback buffers, and the e
 
 The worker sleeps until each deadline without holding the mutex, in slices of at most 10 ms. `stop()` sets the stop request, and the worker observes it at the end of the current slice.
 
+The worker is created with `SCHED_FIFO` at a fixed priority of 49, so ordinary (`SCHED_OTHER`) threads, including the caller, the TX timestamp collector, `ptp4l`, and `phc2sys`, cannot delay its wake-ups. Priority 49 stays below the default PREEMPT_RT IRQ thread priority (50), so the NIC interrupt threads can still preempt the worker. Without the privilege to use `SCHED_FIFO` (root, `CAP_SYS_NICE`, or a non-zero `RLIMIT_RTPRIO`), the worker is created with the default policy instead and the backend runs normally. `diagnostics["worker_realtime_scheduling"]` reports which case applies. The caller and collector threads keep the caller's scheduling policy.
+
 The following diagram focuses on caller and cyclic-worker interaction and omits the optional TX timestamp collector. It does not represent exact cycle timing.
 
 ```mermaid
@@ -330,6 +332,8 @@ Leaving `running()` calls `stop()`, which performs the stop and join described a
 | `rejected_feedback_count` | A datagram fails source or size validation. |
 | `feedback_timeout_count` | A receive window closes without an accepted datagram, excluding stop-ended windows. |
 | `socket_error_count` | A fatal socket condition is detected by the worker. |
+
+`worker_realtime_scheduling` is not a counter. It is `True` when the worker of the current run uses `SCHED_FIFO`, and `False` when it fell back to the default policy.
 
 Within one native handle, general counters are cumulative. TX timing statistics and TX coverage describe only the current run and are reset by `start()`. Python callers observe general counters from zero in each `running()` context, because each context creates a new handle. `last_error` is cleared on start. Synchronous errors do not change `last_error`.
 
