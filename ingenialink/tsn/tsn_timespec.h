@@ -59,6 +59,27 @@ bool tsn_timespec_advance_deadline(
     uint64_t *skipped_ticks
 );
 
+/**
+ * @brief Return the first grid deadline strictly after now.
+ *
+ * Deadlines follow deadline[n] = n * cycle_period_ns + tx_offset_ns in the
+ * clock domain supplied by the caller. The function reads no clock.
+ *
+ * @param now Normalized current time point.
+ * @param cycle_period_ns Non-zero cycle period in nanoseconds.
+ * @param tx_offset_ns TX phase within the cycle. Must be less than cycle_period_ns.
+ * @param deadline Receives the deadline. Unchanged on failure.
+ * @return true on success. False when an input pointer is NULL, now is not
+ *         normalized, the period is zero, the offset is not below the period,
+ *         or the result cannot be represented.
+ */
+bool tsn_timespec_next_cycle_deadline(
+    const struct timespec *now,
+    uint64_t cycle_period_ns,
+    uint64_t tx_offset_ns,
+    struct timespec *deadline
+);
+
 #ifdef __cplusplus
 }
 #endif

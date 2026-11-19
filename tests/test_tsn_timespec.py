@@ -84,6 +84,13 @@ def _declare_signatures(library: ctypes.CDLL) -> None:
         ctypes.POINTER(ctypes.c_uint64),
     ]
     library.tsn_timespec_advance_deadline.restype = ctypes.c_bool
+    library.tsn_timespec_next_cycle_deadline.argtypes = [
+        ctypes.POINTER(Timespec),
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.POINTER(Timespec),
+    ]
+    library.tsn_timespec_next_cycle_deadline.restype = ctypes.c_bool
 
 
 def _ts(seconds: int, nanoseconds: int = 0) -> Timespec:
@@ -247,6 +254,40 @@ def test_advance_deadline_before_current_deadline(timespec_library: ctypes.CDLL)
     assert skipped.value == 0
 
 
+@pytest.mark.parametrize(
+    ("deadline_ns", "now_ns", "expected_next_ns", "expected_skipped"),
+    [
+        (10_000_000, 10_000_000, 11_000_000, 0),
+        (10_000_000, 10_050_000, 11_000_000, 0),
+        (10_000_000, 10_999_999, 11_000_000, 0),
+        (10_000_000, 11_000_000, 12_000_000, 1),
+        (10_000_000, 11_050_000, 12_000_000, 1),
+        (10_000_000, 13_200_000, 14_000_000, 3),
+        # Same boundaries on a grid shifted by a 500 us TX offset.
+        (10_500_000, 10_550_000, 11_500_000, 0),
+        (10_500_000, 11_500_000, 12_500_000, 1),
+    ],
+)
+def test_advance_deadline_reports_skipped_cycle_boundaries(
+    timespec_library: ctypes.CDLL,
+    deadline_ns: int,
+    now_ns: int,
+    expected_next_ns: int,
+    expected_skipped: int,
+) -> None:
+    """Verify the skipped-tick boundaries used by the worker's send-or-skip policy."""
+    period_ns = 1_000_000
+    deadline = _ts(*divmod(deadline_ns, NANOSECONDS_PER_SECOND))
+    now = _ts(*divmod(now_ns, NANOSECONDS_PER_SECOND))
+    skipped = ctypes.c_uint64(7)
+
+    assert timespec_library.tsn_timespec_advance_deadline(
+        ctypes.byref(deadline), ctypes.byref(now), period_ns, ctypes.byref(skipped)
+    )
+    assert (deadline.tv_sec, deadline.tv_nsec) == divmod(expected_next_ns, NANOSECONDS_PER_SECOND)
+    assert skipped.value == expected_skipped
+
+
 def test_helpers_reject_null_pointers(timespec_library: ctypes.CDLL) -> None:
     """Verify that NULL pointer arguments are rejected without modifying valid outputs."""
     valid = _ts(1, 0)
@@ -300,3 +341,160 @@ def test_advance_deadline_rejects_saturated_difference_and_preserves_outputs(
     )
     assert (deadline.tv_sec, deadline.tv_nsec) == (0, 0)
     assert skipped.value == 7
+
+
+def _timespec_from_ns(nanoseconds: int) -> Timespec:
+    """Build a normalized timespec from an absolute nanosecond count.
+
+    Returns:
+        The timespec representing the given instant.
+    """
+    seconds, nanos = divmod(nanoseconds, NANOSECONDS_PER_SECOND)
+    return _ts(seconds, nanos)
+
+
+def _next_cycle_deadline(
+    library: ctypes.CDLL,
+    now: Timespec,
+    period_ns: int,
+    offset_ns: int,
+    deadline: Timespec,
+) -> bool:
+    """Call the next-deadline helper with pointers to the given timespecs.
+
+    Returns:
+        The helper's success flag.
+    """
+    return bool(
+        library.tsn_timespec_next_cycle_deadline(
+            ctypes.byref(now), period_ns, offset_ns, ctypes.byref(deadline)
+        )
+    )
+
+
+def _reference_next_deadline(now_ns: int, period_ns: int, offset_ns: int) -> int:
+    """Find the smallest grid deadline strictly after now by linear search.
+
+    Returns:
+        The reference deadline in nanoseconds.
+    """
+    index = max(0, (now_ns - offset_ns) // period_ns - 1)
+    while index * period_ns + offset_ns <= now_ns:
+        index += 1
+    return index * period_ns + offset_ns
+
+
+@pytest.mark.parametrize(
+    ("now_ns", "period_ns", "offset_ns", "expected_ns"),
+    [
+        (1_150_000, 1_000_000, 200_000, 1_200_000),
+        (1_200_000, 1_000_000, 200_000, 2_200_000),
+        (1_250_000, 1_000_000, 200_000, 2_200_000),
+        (1_500_000, 1_000_000, 0, 2_000_000),
+        (0, 1_000_000, 999_999, 999_999),
+        (999_999, 1_000_000, 999_999, 1_999_999),
+        (999_900_000, 1_000_000, 500_000, 1_000_500_000),
+        (1_000_000_000, 333_333, 100, 1_000_332_433),
+        (1_000_000_123_456_789, 1_000_000, 200_000, 1_000_000_124_200_000),
+    ],
+)
+def test_next_cycle_deadline_returns_first_strictly_future_tick(
+    timespec_library: ctypes.CDLL,
+    now_ns: int,
+    period_ns: int,
+    offset_ns: int,
+    expected_ns: int,
+) -> None:
+    """Verify that the helper returns the first global deadline strictly after now."""
+    deadline = _ts(0, 0)
+
+    assert _next_cycle_deadline(
+        timespec_library, _timespec_from_ns(now_ns), period_ns, offset_ns, deadline
+    )
+    assert (deadline.tv_sec, deadline.tv_nsec) == divmod(expected_ns, NANOSECONDS_PER_SECOND)
+
+
+@pytest.mark.parametrize(
+    ("period_ns", "offset_ns"),
+    [(1, 0), (7, 0), (7, 6), (10, 3), (333_333, 100), (1_000_000, 0), (1_000_000, 999_999)],
+)
+def test_next_cycle_deadline_matches_reference_grid(
+    timespec_library: ctypes.CDLL,
+    period_ns: int,
+    offset_ns: int,
+) -> None:
+    """Verify the helper against a linear search around several grid ticks."""
+    samples: set[int] = set()
+    for cycle in range(4):
+        tick = cycle * period_ns + offset_ns
+        samples.update(range(max(0, tick - 2), tick + 3))
+
+    for now_ns in sorted(samples):
+        deadline = _ts(0, 0)
+        assert _next_cycle_deadline(
+            timespec_library, _timespec_from_ns(now_ns), period_ns, offset_ns, deadline
+        )
+        expected_ns = _reference_next_deadline(now_ns, period_ns, offset_ns)
+        assert (deadline.tv_sec, deadline.tv_nsec) == divmod(expected_ns, NANOSECONDS_PER_SECOND)
+
+
+@pytest.mark.parametrize(
+    ("now", "period_ns", "offset_ns"),
+    [
+        pytest.param(None, 1_000_000, 0, id="null-now"),
+        pytest.param(_ts(1, 0), 0, 0, id="zero-period"),
+        pytest.param(_ts(1, 0), 1_000_000, 1_000_000, id="offset-equal-to-period"),
+        pytest.param(_ts(1, 0), 1_000_000, 1_000_001, id="offset-above-period"),
+        pytest.param(_ts(1, NANOSECONDS_PER_SECOND), 1_000_000, 0, id="nanoseconds-at-second"),
+        pytest.param(_ts(1, -1), 1_000_000, 0, id="negative-nanoseconds"),
+        pytest.param(_ts(-1, 0), 1_000_000, 0, id="negative-seconds"),
+    ],
+)
+def test_next_cycle_deadline_rejects_invalid_input_and_keeps_output(
+    timespec_library: ctypes.CDLL,
+    now: Timespec | None,
+    period_ns: int,
+    offset_ns: int,
+) -> None:
+    """Verify that invalid inputs fail and leave the caller's deadline unchanged."""
+    deadline = _ts(123, 456)
+    now_pointer = None if now is None else ctypes.byref(now)
+
+    assert not timespec_library.tsn_timespec_next_cycle_deadline(
+        now_pointer, period_ns, offset_ns, ctypes.byref(deadline)
+    )
+    assert (deadline.tv_sec, deadline.tv_nsec) == (123, 456)
+
+
+def test_next_cycle_deadline_rejects_null_deadline(timespec_library: ctypes.CDLL) -> None:
+    """Verify that a NULL output pointer is rejected without touching the input."""
+    now = _ts(1, 0)
+
+    assert not timespec_library.tsn_timespec_next_cycle_deadline(
+        ctypes.byref(now), 1_000_000, 0, None
+    )
+    assert (now.tv_sec, now.tv_nsec) == (1, 0)
+
+
+@requires_validated_time_t
+def test_next_cycle_deadline_detects_nanosecond_overflow(
+    timespec_library: ctypes.CDLL,
+) -> None:
+    """Verify that a now value whose nanosecond count overflows uint64 is rejected."""
+    now = _ts(2**35, 0)
+    deadline = _ts(123, 456)
+
+    assert not _next_cycle_deadline(timespec_library, now, 1_000_000_000, 0, deadline)
+    assert (deadline.tv_sec, deadline.tv_nsec) == (123, 456)
+
+
+@requires_validated_time_t
+def test_next_cycle_deadline_detects_candidate_overflow(
+    timespec_library: ctypes.CDLL,
+) -> None:
+    """Verify that a deadline beyond UINT64_MAX nanoseconds is rejected."""
+    now = _ts(18_446_744_073, 709_551_615)
+    deadline = _ts(123, 456)
+
+    assert not _next_cycle_deadline(timespec_library, now, 1_000_000_000, 0, deadline)
+    assert (deadline.tv_sec, deadline.tv_nsec) == (123, 456)

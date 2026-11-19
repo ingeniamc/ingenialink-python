@@ -34,10 +34,10 @@ typedef enum {
     /** A fixed-size command or feedback buffer has an unexpected size. */
     TSN_BACKEND_ERROR_BUFFER_SIZE,
 
-    /** A worker-thread creation, join, clock, or related operation failed. */
+    /** A worker-thread creation, join, or related operation failed. */
     TSN_BACKEND_ERROR_THREAD,
 
-    /** A mutex, condition-variable, or synchronization operation failed. */
+    /** A mutex or other synchronization operation failed. */
     TSN_BACKEND_ERROR_SYNC,
 
     /**
@@ -82,7 +82,14 @@ typedef enum {
      * last_error by the worker. The backend transitions to STOPPING and remains
      * there until stop() or destroy() joins the worker.
      */
-    TSN_BACKEND_ERROR_RECEIVE
+    TSN_BACKEND_ERROR_RECEIVE,
+
+    /**
+     * The worker could not read CLOCK_TAI or sleep until an absolute TAI deadline.
+     * Stored in last_error by the worker. The backend transitions to STOPPING and
+     * remains there until stop() or destroy() joins the worker.
+     */
+    TSN_BACKEND_ERROR_CLOCK
 } tsn_backend_error_t;
 
 /**
@@ -112,8 +119,8 @@ typedef struct {
 
     /**
      * Receive budget per cycle, in nanoseconds. Must be nonzero and no larger than
-     * the cycle period. The receive window also closes at the cycle's tick, so a
-     * slow send never extends it past that tick.
+     * the cycle period. After a command is sent, the receive window also closes at
+     * the next cycle tick, so it never extends past the next TX deadline.
      */
     uint64_t receive_timeout_ns;
 } tsn_backend_udp_config_t;
@@ -204,13 +211,17 @@ typedef struct {
  * @brief Create a stopped native backend instance.
  *
  * Allocates backend-owned command and feedback buffers and initializes the
- * mutex and monotonic-clock condition variable. No worker thread is created
+ * mutex. No worker thread is created
  * until tsn_backend_start() succeeds. The handle must not be shared with other
  * threads until this function returns successfully.
  *
  * @param command_size Fixed command payload size in bytes. Must be nonzero.
  * @param feedback_size Fixed feedback payload size in bytes. Must be nonzero.
  * @param cycle_period_ns Immutable cycle period in nanoseconds. Must be nonzero.
+ * @param tx_offset_ns Configured TX offset within each cycle, in nanoseconds.
+ *        Must be less than cycle_period_ns. Zero selects the start of the
+ *        synchronized cycle. The offset is applied by synchronized cycle
+ *        scheduling.
  * @param udp_config IPv6 endpoints and receive budget. Must not be NULL. The
  *        socket is not created here; it is created by tsn_backend_start().
  * @param backend Receives the newly allocated handle.
@@ -228,6 +239,7 @@ tsn_backend_error_t tsn_backend_create(
     size_t command_size,
     size_t feedback_size,
     uint64_t cycle_period_ns,
+    uint64_t tx_offset_ns,
     const tsn_backend_udp_config_t *udp_config,
     tsn_backend_t **backend
 );
@@ -277,8 +289,12 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
  *
  * @note On success, exactly one worker is created, the state becomes RUNNING,
- *       and command_update_count is incremented. The first cycle sends
- *       initial_command as one datagram to the remote endpoint.
+ *       and command_update_count is incremented.
+ * @note Deadlines use CLOCK_TAI on the global grid n * cycle_period_ns + tx_offset_ns.
+ *       The first datagram carries initial_command and is sent at the first grid
+ *       deadline strictly after start(), not immediately. The system clock must be
+ *       synchronized externally. The backend only reads ptp4l status via pmc; it does
+ *       not start, stop, or configure ptp4l or phc2sys.
  * @note The UDP socket is created, configured as non-blocking, and bound to the
  *       local endpoint while the backend is STARTING, before the worker is
  *       created. A socket or bind failure returns TSN_BACKEND_ERROR_SOCKET or
@@ -296,6 +312,9 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *       feedback replaces an unread one (latest wins).
  * @note If worker creation fails, the socket is closed, the backend returns to
  *       STOPPED, and command_update_count is unchanged.
+ * @note After the socket is bound and before the worker is created, an informative
+ *       clock synchronization check runs and may write one warning to stderr. It
+ *       never changes the return value or the backend state.
  */
 tsn_backend_error_t tsn_backend_start(
     tsn_backend_t *backend,
@@ -307,7 +326,8 @@ tsn_backend_error_t tsn_backend_start(
  * @brief Request worker termination and wait until the worker has exited.
  *
  * Valid in RUNNING, and in STOPPING while the worker still needs to be joined.
- * Requests the stop, wakes the worker's timed wait, and joins the worker thread.
+ * Requests the stop and joins the worker thread. The worker observes the request
+ * within one sleep slice of at most 10 ms.
  * Only one caller may join a worker at a time.
  *
  * @param backend Backend handle.

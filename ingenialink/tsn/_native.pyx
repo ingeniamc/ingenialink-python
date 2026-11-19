@@ -53,6 +53,7 @@ cdef extern from "tsn_backend.h":
         size_t command_size,
         size_t feedback_size,
         uint64_t cycle_period_ns,
+        uint64_t tx_offset_ns,
         const tsn_backend_udp_config_t *udp_config,
         tsn_backend_t **backend
     )
@@ -116,6 +117,7 @@ cdef class _Backend:
     cdef uint16_t _remote_port
     cdef uint32_t _interface_index
     cdef uint64_t _receive_timeout_ns
+    cdef uint64_t _tx_offset_ns
 
     def __cinit__(
         self,
@@ -128,6 +130,7 @@ cdef class _Backend:
         uint16_t remote_port,
         uint32_t interface_index,
         uint64_t receive_timeout_ns,
+        object tx_offset_ns=0,
     ):
         self._handle = NULL
         self._command_size = command_size
@@ -140,6 +143,15 @@ cdef class _Backend:
         self._remote_port = remote_port
         self._interface_index = interface_index
         self._receive_timeout_ns = receive_timeout_ns
+        if tx_offset_ns < 0:
+            raise ValueError("tx_offset_ns must be in the range [0, cycle_period_ns)")
+        if cycle_period_ns == 0:
+            # Zero period is rejected by tsn_backend_create() during running().
+            if tx_offset_ns != 0:
+                raise ValueError("tx_offset_ns must be in the range [0, cycle_period_ns)")
+        elif tx_offset_ns >= cycle_period_ns:
+            raise ValueError("tx_offset_ns must be in the range [0, cycle_period_ns)")
+        self._tx_offset_ns = tx_offset_ns
 
     def running(self, bytes initial_command):
         return _BackendRunningContext(self, initial_command)
@@ -167,6 +179,7 @@ cdef class _Backend:
             self._command_size,
             self._feedback_size,
             self._cycle_period_ns,
+            self._tx_offset_ns,
             &udp_config,
             &self._handle,
         )

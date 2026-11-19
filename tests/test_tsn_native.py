@@ -40,6 +40,10 @@ CONCURRENT_WRITE_DATAGRAMS = 200
 SESSION_LEAK_ROUNDS = 20
 REJECTED_BURST_COUNT = 5
 TIMEOUT_WINDOW_CYCLES = 3
+TX_OFFSET_NS = 300_000
+# Loopback arrival is timestamped after recv(); integration tolerance, not a TX bound.
+PHASE_TOLERANCE_NS = CYCLE_PERIOD_NS // 2
+GRID_SAMPLE_COUNT = 5
 
 STATE_STOPPED = 0
 STATE_STARTING = 1
@@ -252,6 +256,57 @@ def test_link_local_endpoint_with_interface_index_passes_validation(
         backend.running(bytes(COMMAND_SIZE)),
     ):
         pass
+
+
+def test_tx_offset_defaults_to_zero_and_is_accepted(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that omitting tx_offset_ns accepts the default zero configuration."""
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+def test_tx_offset_zero_is_accepted(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that an explicit zero TX offset is accepted."""
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, tx_offset_ns=0)
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+def test_tx_offset_one_less_than_cycle_period_is_accepted(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that the largest valid TX offset, cycle_period_ns - 1, is accepted."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        tx_offset_ns=CYCLE_PERIOD_NS - 1,
+    )
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+@pytest.mark.parametrize(
+    "tx_offset_ns",
+    [-1, CYCLE_PERIOD_NS, CYCLE_PERIOD_NS + 1, 1 << 64],
+)
+def test_tx_offset_outside_cycle_range_is_rejected(
+    backend_factory: Callable[..., _Backend],
+    tx_offset_ns: int,
+) -> None:
+    """Verify that TX offsets outside [0, cycle_period_ns) are rejected at construction."""
+    with pytest.raises(ValueError, match="tx_offset_ns"):
+        backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            tx_offset_ns=tx_offset_ns,
+        )
 
 
 def test_running_binds_local_endpoint(backend_factory: Callable[..., _Backend]) -> None:
@@ -632,7 +687,7 @@ def _receive_matching(receiver: socket.socket, expected: bytes, attempts: int) -
 def test_first_cycle_sends_initial_command(
     backend_factory: Callable[..., _Backend],
 ) -> None:
-    """Verify that the first datagram carries the initial command with the exact length."""
+    """Verify that the first datagram carries the initial command, sent at the first deadline."""
     receiver = _open_receiver()
     with receiver:
         backend = backend_factory(
@@ -646,6 +701,71 @@ def test_first_cycle_sends_initial_command(
             first = receiver.recv(COMMAND_SIZE * 2)
 
     assert first == initial
+
+
+def _tai_now_ns() -> int:
+    """Read CLOCK_TAI, the clock domain used by the worker deadlines.
+
+    Returns:
+        The current CLOCK_TAI time in nanoseconds.
+    """
+    return time.clock_gettime_ns(time.CLOCK_TAI)
+
+
+def _phase_after_grid_tick(timestamp_ns: int) -> int:
+    """Return the distance from the most recent TX grid tick, in nanoseconds.
+
+    Returns:
+        The phase in [0, CYCLE_PERIOD_NS) measured from TX_OFFSET_NS.
+    """
+    return (timestamp_ns - TX_OFFSET_NS) % CYCLE_PERIOD_NS
+
+
+def test_first_datagram_is_observed_near_the_offset_grid(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that the first loopback datagram is observed near the configured TAI phase."""
+    receiver = _open_receiver()
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+            tx_offset_ns=TX_OFFSET_NS,
+        )
+        initial = bytes(range(COMMAND_SIZE))
+        with backend.running(initial):
+            first = receiver.recv(COMMAND_SIZE * 2)
+            arrival_ns = _tai_now_ns()
+
+    assert first == initial
+    assert _phase_after_grid_tick(arrival_ns) < PHASE_TOLERANCE_NS
+
+
+def test_periodic_datagrams_are_observed_near_the_offset_grid(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that loopback datagrams are repeatedly observed near the configured TAI phase."""
+    receiver = _open_receiver()
+    arrivals: list[int] = []
+    with receiver:
+        backend = backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            remote_port=receiver.getsockname()[1],
+            tx_offset_ns=TX_OFFSET_NS,
+        )
+        with backend.running(bytes(COMMAND_SIZE)):
+            for _ in range(GRID_SAMPLE_COUNT):
+                receiver.recv(COMMAND_SIZE * 2)
+                arrivals.append(_tai_now_ns())
+
+    phases = sorted(_phase_after_grid_tick(arrival) for arrival in arrivals)
+    median_phase = phases[len(phases) // 2]
+
+    assert median_phase < PHASE_TOLERANCE_NS, phases
 
 
 def test_running_sends_one_datagram_per_cycle(
@@ -1319,6 +1439,45 @@ def test_concurrent_command_writes_never_produce_partial_payloads(
     assert all(datagram in patterns for datagram in received)
 
 
+def _task_snapshot() -> dict[int, str]:
+    """Return the current process threads indexed by task ID."""
+    tasks: dict[int, str] = {}
+
+    with os.scandir("/proc/self/task") as entries:
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+
+            task_id = int(entry.name)
+            try:
+                with open(f"/proc/self/task/{task_id}/comm", encoding="utf-8") as stream:
+                    tasks[task_id] = stream.read().strip()
+            except FileNotFoundError:
+                # The thread ended between scandir() and open().
+                continue
+
+    return tasks
+
+
+def _wait_for_task_count_at_most(
+    expected_count: int,
+    timeout_s: float = 1.0,
+) -> dict[int, str]:
+    """Wait briefly for transient process threads to finish.
+
+    Returns:
+        The last task snapshot, taken when the count reached the limit or the timeout expired.
+    """
+    deadline = time.monotonic() + timeout_s
+    snapshot = _task_snapshot()
+
+    while len(snapshot) > expected_count and time.monotonic() < deadline:
+        time.sleep(0.01)
+        snapshot = _task_snapshot()
+
+    return snapshot
+
+
 def test_repeated_sessions_do_not_grow_descriptors_or_threads(
     backend_factory: Callable[..., _Backend],
 ) -> None:
@@ -1336,12 +1495,22 @@ def test_repeated_sessions_do_not_grow_descriptors_or_threads(
                 pass
 
         descriptors_before = len(os.listdir("/proc/self/fd"))
-        threads_before = len(os.listdir("/proc/self/task"))
+        tasks_before = _task_snapshot()
+
         for _ in range(SESSION_LEAK_ROUNDS):
             with backend.running(bytes(COMMAND_SIZE)):
                 pass
+
         descriptors_after = len(os.listdir("/proc/self/fd"))
-        threads_after = len(os.listdir("/proc/self/task"))
+        tasks_after = _wait_for_task_count_at_most(len(tasks_before))
+
+    new_tasks = {
+        task_id: name for task_id, name in tasks_after.items() if task_id not in tasks_before
+    }
 
     assert descriptors_after <= descriptors_before
-    assert threads_after <= threads_before
+    assert len(tasks_after) <= len(tasks_before), {
+        "before": tasks_before,
+        "after": tasks_after,
+        "new": new_tasks,
+    }
