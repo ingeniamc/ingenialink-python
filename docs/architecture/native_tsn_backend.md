@@ -145,38 +145,43 @@ sequenceDiagram
 
 The cycle period and TX offset are configured in `create()` and remain fixed for the lifetime of the backend.
 
-All deadlines use `CLOCK_TAI`. The worker sends on the global grid `deadline[n] = n * cycle_period_ns + tx_offset_ns`, so every backend with the same period and offset shares the same phase. The first command is sent at the first grid deadline strictly after `start()`, not immediately. Later cycles stay on this grid and do not accumulate drift from the start time.
+All deadlines use `CLOCK_TAI`. TAI (International Atomic Time) is a continuous time scale without leap-second adjustments. In this setup, `CLOCK_TAI` is synchronized with the gPTP network time through `ptp4l` and `phc2sys`.
 
-The system clock is synchronized outside the backend. The setup must run `ptp4l` and `phc2sys` so that `CLOCK_TAI` follows the network time reference. The backend does not start, stop, or configure `ptp4l` or `phc2sys`. Its startup clock check only reads `ptp4l` status through `pmc` (see [Clock synchronization check](#clock-synchronization-check)).
+The worker sends on the global grid `deadline[n] = n * cycle_period_ns + tx_offset_ns`, so every backend with the same period and offset shares the same phase. The first command is sent at the first grid deadline strictly after `start()`, not immediately. Later cycles stay on this grid and do not accumulate drift from the start time.
 
-The following timeline shows normal execution followed by a delayed worker. The period is 1 ms and the TX offset is 0. `start()` happens at `0.4 ms`, so the first deadline is `1 ms`.
+The system clock is synchronized outside the backend. The backend does not start, stop, or configure `ptp4l` or `phc2sys`. Its startup clock check only reads `ptp4l` status through `pmc` (see [Clock synchronization check](#clock-synchronization-check)).
+
+The following timeline is illustrative and uses a 1 ms global cycle grid with a TX offset of 0. A deadline is the target execution time on the `CLOCK_TAI` grid. It is not a guarantee that the worker wakes at that exact instant: the operating system can schedule the worker slightly later, and the send happens after that wake-up. The exact start time is not relevant. If `start()` occurs between grid ticks, the worker waits until the next deadline before sending the first command.
 
 ```mermaid
 sequenceDiagram
     participant Clock as TAI clock
     participant Worker as Worker thread
 
-    Note over Clock,Worker: 0.4 ms · start() · first deadline at 1 ms
-    Clock->>Worker: 1 ms · deadline
+    Note over Clock,Worker: start() falls between grid ticks (illustrative)
+    Clock->>Worker: 1 ms scheduled deadline
+    Note over Clock,Worker: Small scheduling wake-up latency (varies per cycle)
     Worker->>Worker: Cycle 1<br/>cycle_count = 1<br/>missed_cycle_count = 0
 
-    Clock->>Worker: 2 ms · deadline
+    Clock->>Worker: 2 ms deadline
     Worker->>Worker: Cycle 2<br/>cycle_count = 2<br/>missed_cycle_count = 0
 
-    Clock--xWorker: 3 ms · deadline<br/>worker delayed
-    Clock--xWorker: 4 ms · deadline skipped
+    Clock--xWorker: 3 ms deadline<br/>worker delayed
+    Clock--xWorker: 4 ms deadline skipped
 
     Note over Clock,Worker: Worker resumes at 4.5 ms
-    Worker->>Worker: 3 ms deadline expired<br/>not sent, missed_cycle_count = 1
+    Worker->>Worker: 3 ms transmission expired<br/>4 ms tick skipped<br/>missed_cycle_count = 1
 
-    Clock->>Worker: 5 ms · next deadline
+    Clock->>Worker: 5 ms next deadline
     Worker->>Worker: Cycle 3<br/>cycle_count = 3<br/>missed_cycle_count = 1
 
-    Clock->>Worker: 6 ms · deadline
+    Clock->>Worker: 6 ms deadline
     Worker->>Worker: Cycle 4<br/>cycle_count = 4<br/>missed_cycle_count = 1
 ```
 
-The worker executes at `1 ms` and `2 ms`. It cannot wake at the `3 ms` deadline, and the `4 ms` tick also passes while it is delayed. When the worker resumes at `4.5 ms`, the expired `3 ms` transmission is dropped, the `4 ms` tick is counted as missed, and the worker waits for the `5 ms` tick. Missed transmissions are never replayed in a later cycle.
+The worker executes at `1 ms` and `2 ms`. It does not wake for the `3 ms` deadline and remains delayed past the `4 ms` cycle boundary. When the worker resumes at `4.5 ms`, the pending transmission associated with the `3 ms` deadline has expired and is dropped. The skipped `4 ms` tick increments `missed_cycle_count`, and the worker waits for the `5 ms` deadline. No transmission is sent at `4.5 ms`, and missed transmissions are never replayed in a later cycle.
+
+The next deadline is still calculated from the absolute `CLOCK_TAI` grid, not from the worker's actual wake-up time. This prevents scheduling latency from accumulating across cycles.
 
 The contract for each wake-up is:
 
@@ -188,7 +193,7 @@ The contract for each wake-up is:
 
 A cycle without a transmission is expected after a missed deadline, so empty cycles are not a failure of this contract.
 
-The deadline controls when the worker calls `sendto()`. It does not guarantee physical wire transmission at that exact instant; hardware TX verification is outside this backend stage.
+The deadline controls when the worker becomes eligible to resume and call `sendto()`. After the deadline, the operating system must schedule the worker thread, the backend performs the send, and the packet reaches the network interface. A small, variable gap between the deadline and the observed transmission is therefore expected. The deadline does not guarantee physical wire transmission at that exact instant; hardware TX verification is outside this backend stage.
 
 ## IPv6 UDP transport
 
