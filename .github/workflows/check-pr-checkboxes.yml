@@ -11,4 +11,4 @@ permissions:
 
 jobs:
   check-checkboxes:
-    uses: CeleraMotion/summit_drives_workflows/.github/workflows/check-pr-checkboxes.yml@main
+    uses: CeleraMotion/summit_drives_workflows/.github/workflows/check-pr-checkboxes.yml@v1.3.0
