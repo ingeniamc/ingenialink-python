@@ -1,4 +1,5 @@
 from abc import ABC
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Optional, Union
 
@@ -65,6 +66,7 @@ class Register(ABC):
         bitfields: Fields that specify groups of bits.
         monitoring: monitoring information (address, subnode, cyclic access),
             None if register is not monitoreable.
+        tags: Tags associated with the register.
 
     Raises:
         TypeError: If any of the parameters has invalid type.
@@ -96,6 +98,7 @@ class Register(ABC):
         default: Optional[bytes] = None,
         bitfields: Optional[dict[str, BitField]] = None,
         monitoring: Optional[MonDistV3] = None,
+        tags: Optional[Iterable[str]] = None,
     ) -> None:
         if labels is None:
             labels = {}
@@ -124,6 +127,7 @@ class Register(ABC):
         self._enums = enums
         self.__bitfields = bitfields
         self._monitoring = monitoring
+        self._tags = frozenset(tags or ())
         self.__config_range(reg_range)
 
     def __eq__(self, other: object) -> bool:
@@ -184,6 +188,11 @@ class Register(ABC):
     def dtype(self) -> RegDtype:
         """Data type of the register."""
         return RegDtype(self._dtype)
+
+    @property
+    def tags(self) -> frozenset[str]:
+        """Tags associated with the register."""
+        return self._tags
 
     @property
     def access(self) -> RegAccess:

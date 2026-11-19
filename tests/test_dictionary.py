@@ -761,3 +761,63 @@ class TestFindRegisters:
         result = dictionary.find_registers("DRV_DIAG_ERROR_LAST_COM")
         # Should be an iterator/generator, not a list or set
         assert hasattr(result, "__next__")
+
+
+class TestGetRegistersByTag:
+    def _tagged_ecat_dict(self, tmp_path):
+        tree = ElementTree.parse(tests.resources.TEST_DICT_ECAT_EOE_v3)
+        register_tags = {
+            "DRV_DIAG_ERROR_LAST_COM": ("vendor-extension",),
+            "COMMU_ANGLE_SENSOR": ("vendor-extension", "vendor-specific"),
+        }
+        for uid, tag_values in register_tags.items():
+            register = tree.find(f'.//ECATDevice//Subitem[@id="{uid}"]')
+            assert register is not None
+            tags_element = ElementTree.SubElement(register, "Tags")
+            for tag_value in tag_values:
+                ElementTree.SubElement(tags_element, "Tag").text = tag_value
+
+        dictionary_path = tmp_path / "tagged-ethercat.xdf"
+        tree.write(dictionary_path, encoding="utf-8", xml_declaration=True)
+        return EthercatDictionaryV3(dictionary_path.as_posix())
+
+    def test_returns_matching_registers_across_axes(self, tmp_path):
+        """Return all tagged registers from each axis when no axis is specified."""
+        dictionary = self._tagged_ecat_dict(tmp_path)
+
+        registers = list(dictionary.get_registers_by_tag("vendor-extension"))
+
+        assert [(register.identifier, register.subnode) for register in registers] == [
+            ("DRV_DIAG_ERROR_LAST_COM", 0),
+            ("COMMU_ANGLE_SENSOR", 1),
+        ]
+
+    def test_filters_by_axis(self, tmp_path):
+        """Only return matching tagged registers for the requested axis."""
+        dictionary = self._tagged_ecat_dict(tmp_path)
+
+        registers = list(dictionary.get_registers_by_tag("vendor-extension", axis=1))
+
+        assert [register.identifier for register in registers] == ["COMMU_ANGLE_SENSOR"]
+
+    def test_returns_empty_when_tag_is_missing(self, tmp_path):
+        """Return an empty iterator when no register has the requested tag."""
+        dictionary = self._tagged_ecat_dict(tmp_path)
+
+        assert list(dictionary.get_registers_by_tag("missing")) == []
+
+    def test_raises_for_missing_axis(self, tmp_path):
+        """Raise KeyError when the requested axis is absent from the dictionary."""
+        dictionary = self._tagged_ecat_dict(tmp_path)
+
+        with pytest.raises(KeyError, match="axis=2 does not exist"):
+            list(dictionary.get_registers_by_tag("vendor-extension", axis=2))
+
+    def test_returns_fresh_iterator_for_cached_matches(self, tmp_path):
+        """Repeated cached queries return fresh iterators over the same matches."""
+        dictionary = self._tagged_ecat_dict(tmp_path)
+
+        first_result = list(dictionary.get_registers_by_tag("vendor-extension"))
+        second_result = list(dictionary.get_registers_by_tag("vendor-extension"))
+
+        assert second_result == first_result
