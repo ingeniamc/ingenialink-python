@@ -1,6 +1,7 @@
 #ifndef INGENIALINK_TSN_BACKEND_H
 #define INGENIALINK_TSN_BACKEND_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -89,7 +90,55 @@ typedef enum {
      * Stored in last_error by the worker. The backend transitions to STOPPING and
      * remains there until stop() or destroy() joins the worker.
      */
-    TSN_BACKEND_ERROR_CLOCK
+    TSN_BACKEND_ERROR_CLOCK,
+
+    /** The configured TSN platform interface is invalid or unavailable. */
+    TSN_BACKEND_ERROR_TIMESTAMP_INTERFACE,
+
+    /**
+     * SIOCGHWTSTAMP or SIOCSHWTSTAMP failed, or the driver did not enable TX timestamping.
+     * A failed read leaves the interface unchanged. Returned by tsn_backend_start().
+     * Startup is rolled back, including the restore of the previous policy.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_CONFIG,
+
+    /**
+     * Enabling SO_TIMESTAMPING on the UDP socket failed. Returned by
+     * tsn_backend_start(). Startup is rolled back.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_SOCKET,
+
+    /**
+     * The configured TSN platform PHC cannot be opened. Returned by
+     * tsn_backend_start(). Startup is rolled back.
+     */
+    TSN_BACKEND_ERROR_PHC,
+
+    /**
+     * Closing the PHC, clearing socket timestamping, or restoring the interface policy
+     * read at startup failed during stop() or destroy(). Release continues, and the
+     * descriptor and the changed flag are cleared.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP,
+
+    /**
+     * The TX timestamp collector thread could not be created, or could not be joined
+     * during stop(). Returned by tsn_backend_start() when creation fails, in which
+     * case startup is rolled back. During stop() the resources stay registered for a retry.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_THREAD,
+
+    /**
+     * The TX timestamp collector failed to poll the socket error queue. The collector
+     * stops and the cyclic worker keeps running.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_POLL,
+
+    /**
+     * The TX timestamp collector failed to read the socket error queue with recvmsg().
+     * The collector keeps running, and the worker keeps running.
+     */
+    TSN_BACKEND_ERROR_TIMESTAMP_RECEIVE
 } tsn_backend_error_t;
 
 /**
@@ -124,6 +173,17 @@ typedef struct {
      */
     uint64_t receive_timeout_ns;
 } tsn_backend_udp_config_t;
+
+/**
+ * @brief Optional hardware TX timestamping configuration.
+ *
+ * When enabled is false, no timestamping system call is made. When enabled is true,
+ * the backend uses the private TSN platform interface and PHC settings.
+ */
+typedef struct {
+    /** Requests hardware TX timestamping. False keeps the backend unchanged. */
+    bool enabled;
+} tsn_backend_hw_tx_timestamp_config_t;
 
 /**
  * @brief Public lifecycle state of a backend instance.
@@ -205,6 +265,46 @@ typedef struct {
      * Synchronous API errors do not update this field.
      */
     tsn_backend_error_t last_error;
+
+    /**
+     * Number of transmissions with a valid hardware TX timestamp and TAI mapping in the
+     * current run. Zero when hardware TX timestamping is disabled.
+     */
+    uint64_t tx_timestamp_count;
+
+    /**
+     * Successful transmissions of the current run without a valid TX timestamp, derived as
+     * the run's successful sends minus tx_timestamp_count. Includes completions still
+     * pending while the backend runs. Zero when hardware TX timestamping is disabled.
+     */
+    uint64_t tx_timestamp_missing_count;
+
+    /** True when the tx_error_* statistics contain at least one sample. */
+    uint8_t tx_error_available;
+
+    /**
+     * Smallest TX error of the current run, in nanoseconds. Negative values are early and
+     * positive values are late. Zero when tx_error_available is false.
+     */
+    int64_t tx_error_min_ns;
+
+    /**
+     * Mean TX error of the current run, in nanoseconds, with the same sign convention.
+     * Zero when tx_error_available is false.
+     */
+    int64_t tx_error_mean_ns;
+
+    /**
+     * Largest TX error of the current run, in nanoseconds, with the same sign convention.
+     * Zero when tx_error_available is false.
+     */
+    int64_t tx_error_max_ns;
+
+    /**
+     * True when the current worker runs with SCHED_FIFO. False when the process lacked the
+     * privilege and the worker was started with the default scheduling policy instead.
+     */
+    uint8_t worker_realtime_scheduling;
 } tsn_backend_diagnostics_t;
 
 /**
@@ -224,6 +324,8 @@ typedef struct {
  *        scheduling.
  * @param udp_config IPv6 endpoints and receive budget. Must not be NULL. The
  *        socket is not created here; it is created by tsn_backend_start().
+ * @param timestamp_config Optional hardware TX timestamping configuration. Must
+ *        not be NULL; use enabled = false to disable it. Nothing is opened here.
  * @param backend Receives the newly allocated handle.
  *
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
@@ -241,6 +343,7 @@ tsn_backend_error_t tsn_backend_create(
     uint64_t cycle_period_ns,
     uint64_t tx_offset_ns,
     const tsn_backend_udp_config_t *udp_config,
+    const tsn_backend_hw_tx_timestamp_config_t *timestamp_config,
     tsn_backend_t **backend
 );
 
@@ -260,6 +363,8 @@ tsn_backend_error_t tsn_backend_create(
  *
  * @warning The caller must ensure that no other backend operation runs
  *          concurrently with stop or destroy.
+ * @note The TX collector, when registered, is joined after the worker. A failed
+ *       collector join keeps it registered, and the same retry rule applies.
  * @note A failed join keeps the worker registered, so a C owner may call this
  *       again to join it. Resources are retained while the worker may still run.
  * @note After a successful join, a later destroy releases the backend without
@@ -300,9 +405,10 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *       created. A socket or bind failure returns TSN_BACKEND_ERROR_SOCKET or
  *       TSN_BACKEND_ERROR_BIND, closes the socket, and returns the backend to
  *       STOPPED without creating a worker.
- * @note Diagnostic counters are cumulative across runs. last_error and unread
- *       feedback are reset at the start of each run. Within a run, a timeout or a
- *       rejected datagram does not clear unread feedback.
+ * @note TX timing statistics and TX coverage are reset on every successful start. General
+ *       diagnostics remain cumulative for the lifetime of the handle. last_error and
+ *       unread feedback are also reset at the start of each run. Within a run, a timeout
+ *       or a rejected datagram does not clear unread feedback.
  * @note Each cycle sends at most one command datagram, then waits for at most one
  *       valid feedback datagram until receive_timeout_ns elapses or the next tick
  *       arrives, whichever comes first.
@@ -310,8 +416,12 @@ tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend);
  *       when its size equals the configured feedback size. Invalid datagrams
  *       increment rejected_feedback_count and are discarded. A newer valid
  *       feedback replaces an unread one (latest wins).
- * @note If worker creation fails, the socket is closed, the backend returns to
- *       STOPPED, and command_update_count is unchanged.
+ * @note When hardware TX timestamping is enabled, the TX collector thread starts
+ *       before the worker. It enables IPV6_RECVERR on the socket and reads the
+ *       error queue. A collector start or creation failure rolls back the run.
+ * @note If worker creation fails, the collector is stopped, the socket is closed,
+ *       the backend returns to STOPPED, and command_update_count is unchanged.
+ *       If the collector cannot be joined, the backend stays STOPPING.
  * @note After the socket is bound and before the worker is created, an informative
  *       clock synchronization check runs and may write one warning to stderr. It
  *       never changes the return value or the backend state.
@@ -348,7 +458,13 @@ tsn_backend_error_t tsn_backend_start(
  *       the socket is released from the backend regardless. If post-join
  *       bookkeeping fails, the mutex error is returned, the backend may stay
  *       STOPPING, and a later tsn_backend_destroy() releases it without joining.
+ * @note The worker is joined first, then the TX collector. The collector drains
+ *       pending error-queue completions for at most 20 ms after stop is requested.
+ *       Socket and timestamp resources are released only after both threads exit.
  * @note A worker failure recorded before the join is reported through last_error.
+ * @note A collector creation or join error is returned synchronously by start()
+ *       or stop(). Runtime poll and receive errors remain internal and do not
+ *       stop the cyclic worker.
  * @note Synchronous errors do not update last_error.
  */
 tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend);
@@ -431,7 +547,10 @@ tsn_backend_error_t tsn_backend_get_state(
  * @param diagnostics Receives the diagnostic snapshot.
  * @return TSN_BACKEND_OK on success, otherwise an explicit error code.
  *
- * @note All fields are copied while holding the backend mutex.
+ * @note All fields are copied while holding the backend mutex. TX timing fields are
+ *       also copied while holding the dedicated TX timestamp mutex.
+ * @note tx_timestamp_missing_count is derived from the successful sends of the current run
+ *       and tx_timestamp_count, and is zero when hardware TX timestamping is disabled.
  */
 tsn_backend_error_t tsn_backend_get_diagnostics(
     const tsn_backend_t *backend,

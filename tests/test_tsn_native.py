@@ -142,7 +142,7 @@ def test_new_backend_rejects_active_methods(backend: _Backend) -> None:
     """Verify that a new backend exposes no native operation before entering the context."""
     with pytest.raises(RuntimeError, match="backend is not running"):
         _ = backend.state
-    with pytest.raises(RuntimeError, match="backend is not running"):
+    with pytest.raises(RuntimeError, match="backend has no diagnostics"):
         _ = backend.diagnostics
     with pytest.raises(RuntimeError, match="backend is not running"):
         backend.write_command(bytes(COMMAND_SIZE))
@@ -309,6 +309,93 @@ def test_tx_offset_outside_cycle_range_is_rejected(
         )
 
 
+def _platform_timestamping_available() -> bool:
+    """Return True when the TSN platform interface, PHC, and root privileges are present.
+
+    Returns:
+        True when hardware TX timestamping can start on the TSN platform.
+    """
+    if not IS_LINUX_AARCH64:
+        return False
+    return (
+        os.path.exists("/sys/class/net/eth1") and os.path.exists("/dev/ptp1") and os.geteuid() == 0
+    )
+
+
+def test_hw_timestamping_is_disabled_by_default(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that a backend built without the flag starts without hardware timestamping."""
+    backend = backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS)
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.state == STATE_RUNNING
+
+
+def test_hw_timestamping_flag_is_accepted(backend_factory: Callable[..., _Backend]) -> None:
+    """Verify that the bool flag is the only argument needed to request hardware timestamping."""
+    backend_factory(COMMAND_SIZE, FEEDBACK_SIZE, CYCLE_PERIOD_NS, hw_tx_timestamping=True)
+
+
+@pytest.mark.parametrize("removed_argument", ["timestamp_interface", "phc_device"])
+def test_platform_arguments_are_not_accepted(
+    backend_factory: Callable[..., _Backend],
+    removed_argument: str,
+) -> None:
+    """Verify that the constructor no longer exposes the platform interface arguments."""
+    with pytest.raises(TypeError):
+        backend_factory(
+            COMMAND_SIZE,
+            FEEDBACK_SIZE,
+            CYCLE_PERIOD_NS,
+            **{removed_argument: "eth1"},
+        )
+
+
+def test_hw_timestamping_explicitly_disabled_runs_repeated_sessions(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that hw_tx_timestamping=False runs repeated sessions without platform setup."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        hw_tx_timestamping=False,
+    )
+
+    for _ in range(2):
+        with backend.running(bytes(COMMAND_SIZE)):
+            assert backend.state == STATE_RUNNING
+
+
+@pytest.mark.skipif(
+    _platform_timestamping_available(),
+    reason="The TSN platform is available, so startup does not fail.",
+)
+def test_hw_timestamping_fails_cleanly_without_platform(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that a failed startup leaves no handle, descriptors, or threads behind."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        hw_tx_timestamping=True,
+    )
+    descriptors_before = len(os.listdir("/proc/self/fd"))
+    threads_before = threading.active_count()
+    for _ in range(2):
+        # A retry must fail with the same error, not report an active native handle.
+        with (
+            pytest.raises(RuntimeError, match="hardware timestamp configuration failed"),
+            backend.running(bytes(COMMAND_SIZE)),
+        ):
+            pass
+        with pytest.raises(RuntimeError, match="backend is not running"):
+            _ = backend.state
+
+    assert len(os.listdir("/proc/self/fd")) <= descriptors_before
+    assert threading.active_count() <= threads_before
+
+
 def test_running_binds_local_endpoint(backend_factory: Callable[..., _Backend]) -> None:
     """Verify that the local UDP endpoint is bound while the backend runs."""
     port = _free_udp_port()
@@ -397,6 +484,56 @@ def _wait_for_cycle_count(backend: _Backend, minimum: int) -> None:
         if time.monotonic() >= deadline:
             pytest.fail(f"cycle_count did not reach {minimum}")
         time.sleep(POLL_INTERVAL_S)
+
+
+def test_tx_timestamp_diagnostics_are_empty_when_disabled(
+    backend_factory: Callable[..., _Backend],
+) -> None:
+    """Verify that TX timestamp diagnostics stay at zero when hardware TX timestamping is off."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        hw_tx_timestamping=False,
+    )
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        _wait_for_cycle_count(backend, 2)
+        diagnostics = backend.diagnostics
+
+    assert diagnostics["tx_timestamp_count"] == 0
+    assert diagnostics["tx_timestamp_missing_count"] == 0
+    assert diagnostics["tx_error_available"] is False
+    assert diagnostics["tx_error_min_ns"] == 0
+    assert diagnostics["tx_error_mean_ns"] == 0
+    assert diagnostics["tx_error_max_ns"] == 0
+
+
+def test_diagnostics_remain_available_after_context_exit(backend: _Backend) -> None:
+    """Verify that the final snapshot is readable after the running context has exited."""
+    with backend.running(bytes(COMMAND_SIZE)):
+        _wait_for_cycle_count(backend, 2)
+
+    diagnostics = backend.diagnostics
+
+    assert diagnostics["state"] == STATE_STOPPED
+    assert diagnostics["cycle_count"] >= 2
+
+
+def test_last_diagnostics_are_replaced_by_the_next_session(backend: _Backend) -> None:
+    """Verify that a new session starts with fresh counters and replaces the final snapshot."""
+    with backend.running(bytes(COMMAND_SIZE)):
+        backend.write_command(bytes(COMMAND_SIZE))
+        backend.write_command(bytes(COMMAND_SIZE))
+
+    assert backend.diagnostics["command_update_count"] == 3
+
+    with backend.running(bytes(COMMAND_SIZE)):
+        assert backend.diagnostics["state"] == STATE_RUNNING
+        assert backend.diagnostics["command_update_count"] == 1
+
+    assert backend.diagnostics["state"] == STATE_STOPPED
+    assert backend.diagnostics["command_update_count"] == 1
 
 
 def test_running_context_enters_and_exits_running_state(backend: _Backend) -> None:

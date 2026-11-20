@@ -1,6 +1,6 @@
 from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
 from libc.stddef cimport size_t
-from libc.stdint cimport uint8_t, uint16_t, uint32_t, uint64_t
+from libc.stdint cimport int64_t, uint8_t, uint16_t, uint32_t, uint64_t
 
 
 cdef extern from "tsn_backend.h":
@@ -22,6 +22,15 @@ cdef extern from "tsn_backend.h":
         TSN_BACKEND_ERROR_SEND
         TSN_BACKEND_ERROR_POLL
         TSN_BACKEND_ERROR_RECEIVE
+        TSN_BACKEND_ERROR_CLOCK
+        TSN_BACKEND_ERROR_TIMESTAMP_INTERFACE
+        TSN_BACKEND_ERROR_TIMESTAMP_CONFIG
+        TSN_BACKEND_ERROR_TIMESTAMP_SOCKET
+        TSN_BACKEND_ERROR_PHC
+        TSN_BACKEND_ERROR_TIMESTAMP_CLEANUP
+        TSN_BACKEND_ERROR_TIMESTAMP_THREAD
+        TSN_BACKEND_ERROR_TIMESTAMP_POLL
+        TSN_BACKEND_ERROR_TIMESTAMP_RECEIVE
     ctypedef struct tsn_backend_udp_config_t:
         const char *local_address
         uint16_t local_port
@@ -29,6 +38,9 @@ cdef extern from "tsn_backend.h":
         uint16_t remote_port
         uint32_t interface_index
         uint64_t receive_timeout_ns
+
+    ctypedef struct tsn_backend_hw_tx_timestamp_config_t:
+        bint enabled
 
     ctypedef enum tsn_backend_state_t:
         TSN_BACKEND_STATE_STOPPED
@@ -48,15 +60,23 @@ cdef extern from "tsn_backend.h":
         uint64_t feedback_timeout_count
         uint64_t socket_error_count
         tsn_backend_error_t last_error
-
+        uint64_t tx_timestamp_count
+        uint64_t tx_timestamp_missing_count
+        uint8_t tx_error_available  # C bool, one byte
+        int64_t tx_error_min_ns
+        int64_t tx_error_mean_ns
+        int64_t tx_error_max_ns
+        uint8_t worker_realtime_scheduling  # C bool, one byte
     tsn_backend_error_t tsn_backend_create(
         size_t command_size,
         size_t feedback_size,
         uint64_t cycle_period_ns,
         uint64_t tx_offset_ns,
         const tsn_backend_udp_config_t *udp_config,
+        const tsn_backend_hw_tx_timestamp_config_t *timestamp_config,
         tsn_backend_t **backend
     )
+    tsn_backend_error_t tsn_backend_stop(tsn_backend_t *backend)
     tsn_backend_error_t tsn_backend_destroy(tsn_backend_t *backend)
     tsn_backend_error_t tsn_backend_start(
         tsn_backend_t *backend,
@@ -86,7 +106,11 @@ cdef extern from "tsn_backend.h":
 cdef object _error_for(tsn_backend_error_t error):
     cdef const char *message = tsn_backend_error_string(error)
 
-    if error == TSN_BACKEND_ERROR_INVALID_ARGUMENT or error == TSN_BACKEND_ERROR_ENDPOINT:
+    if (
+        error == TSN_BACKEND_ERROR_INVALID_ARGUMENT
+        or error == TSN_BACKEND_ERROR_ENDPOINT
+        or error == TSN_BACKEND_ERROR_TIMESTAMP_INTERFACE
+    ):
         return ValueError(message.decode("utf-8"))
 
     if error == TSN_BACKEND_ERROR_ALLOCATION:
@@ -118,6 +142,8 @@ cdef class _Backend:
     cdef uint32_t _interface_index
     cdef uint64_t _receive_timeout_ns
     cdef uint64_t _tx_offset_ns
+    cdef bint _hw_tx_timestamping
+    cdef object _last_diagnostics
 
     def __cinit__(
         self,
@@ -131,8 +157,10 @@ cdef class _Backend:
         uint32_t interface_index,
         uint64_t receive_timeout_ns,
         object tx_offset_ns=0,
+        bint hw_tx_timestamping=False,
     ):
         self._handle = NULL
+        self._last_diagnostics = None
         self._command_size = command_size
         self._feedback_size = feedback_size
         self._cycle_period_ns = cycle_period_ns
@@ -152,6 +180,7 @@ cdef class _Backend:
         elif tx_offset_ns >= cycle_period_ns:
             raise ValueError("tx_offset_ns must be in the range [0, cycle_period_ns)")
         self._tx_offset_ns = tx_offset_ns
+        self._hw_tx_timestamping = hw_tx_timestamping
 
     def running(self, bytes initial_command):
         return _BackendRunningContext(self, initial_command)
@@ -163,11 +192,13 @@ cdef class _Backend:
     cdef void _open(self, bytes initial_command) except *:
         cdef const char *data = initial_command
         cdef tsn_backend_udp_config_t udp_config
+        cdef tsn_backend_hw_tx_timestamp_config_t timestamp_config
         cdef tsn_backend_error_t error
 
         if self._handle != NULL:
             raise RuntimeError("backend already has an active native handle")
 
+        self._last_diagnostics = None
         udp_config.local_address = PyBytes_AsString(self._local_address)
         udp_config.local_port = self._local_port
         udp_config.remote_address = PyBytes_AsString(self._remote_address)
@@ -175,12 +206,15 @@ cdef class _Backend:
         udp_config.interface_index = self._interface_index
         udp_config.receive_timeout_ns = self._receive_timeout_ns
 
+        timestamp_config.enabled = self._hw_tx_timestamping
+
         error = tsn_backend_create(
             self._command_size,
             self._feedback_size,
             self._cycle_period_ns,
             self._tx_offset_ns,
             &udp_config,
+            &timestamp_config,
             &self._handle,
         )
         if error != TSN_BACKEND_OK:
@@ -205,20 +239,17 @@ cdef class _Backend:
         raise entry_error
 
     cdef void _close(self) except *:
+        cdef object final_diagnostics
+
+        # Stop first so the snapshot reflects the final counts, including the last collector pass.
+        _raise_on_error(tsn_backend_stop(self._handle))
+        final_diagnostics = self._diagnostics_snapshot()
         _raise_on_error(tsn_backend_destroy(self._handle))
         self._handle = NULL
+        self._last_diagnostics = final_diagnostics
 
-    @property
-    def state(self):
-        cdef tsn_backend_state_t current_state
-        self._ensure_running()
-        _raise_on_error(tsn_backend_get_state(self._handle, &current_state))
-        return current_state
-
-    @property
-    def diagnostics(self):
+    cdef object _diagnostics_snapshot(self):
         cdef tsn_backend_diagnostics_t snapshot
-        self._ensure_running()
         _raise_on_error(tsn_backend_get_diagnostics(self._handle, &snapshot))
         return {
             "state": snapshot.state,
@@ -232,7 +263,29 @@ cdef class _Backend:
             "feedback_timeout_count": snapshot.feedback_timeout_count,
             "socket_error_count": snapshot.socket_error_count,
             "last_error": snapshot.last_error,
+            "tx_timestamp_count": snapshot.tx_timestamp_count,
+            "tx_timestamp_missing_count": snapshot.tx_timestamp_missing_count,
+            "tx_error_available": bool(snapshot.tx_error_available),
+            "tx_error_min_ns": snapshot.tx_error_min_ns,
+            "tx_error_mean_ns": snapshot.tx_error_mean_ns,
+            "tx_error_max_ns": snapshot.tx_error_max_ns,
+            "worker_realtime_scheduling": bool(snapshot.worker_realtime_scheduling),
         }
+
+    @property
+    def state(self):
+        cdef tsn_backend_state_t current_state
+        self._ensure_running()
+        _raise_on_error(tsn_backend_get_state(self._handle, &current_state))
+        return current_state
+
+    @property
+    def diagnostics(self):
+        if self._handle != NULL:
+            return self._diagnostics_snapshot()
+        if self._last_diagnostics is not None:
+            return dict(self._last_diagnostics)
+        raise RuntimeError("backend has no diagnostics")
 
     def write_command(self, bytes command):
         cdef const char *data = command
