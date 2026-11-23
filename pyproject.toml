@@ -27,7 +27,7 @@ dependencies = [
     "python-can==4.6.1",
     "ingenialogger>=0.2.1",
     "ping3==5.1.5",
-    "pysoem>=1.1.13, <1.2.0",
+    "pysoem>=1.1.14, <1.2.0",
     "bitarray==3.12.4",
     "multiping==1.1.2",
     "numpy>=1.26.0",
