@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -41,6 +42,13 @@
  * priority (50), so the NIC interrupt threads can still preempt the worker.
  */
 #define WORKER_REALTIME_PRIORITY 49
+
+/**
+ * Margin kept before the next cycle boundary. A send that starts later than
+ * period - offset - guard after its deadline is dropped instead of reaching the wire late.
+ * The typical send-to-wire latency is below 100 us, so 300 us leaves room for valid sends.
+ */
+#define TX_GUARD_NS 300000U
 
 /** @brief Private state owned by one native backend instance. */
 struct tsn_backend {
@@ -85,6 +93,11 @@ struct tsn_backend {
 
     /** TX offset within each cycle in nanoseconds. Immutable after creation. */
     uint64_t tx_offset_ns;
+
+    /**
+     * Maximum lateness of a send after its deadline, in nanoseconds. Immutable after creation.
+     */
+    uint64_t send_limit_ns;
 
     /**
      * UDP socket descriptor, or -1 when no socket is open. Created in STARTING and
@@ -154,6 +167,9 @@ struct tsn_backend {
 
     /** True when the current worker runs with SCHED_FIFO. Set at each start. Protected by mutex. */
     bool worker_realtime_scheduling;
+
+    /** True when THP can stall the worker, evaluated at each start. Protected by mutex. */
+    bool transparent_hugepage_collapse_enabled;
 
     /** TX timestamp correlation table. Protected by tx_timestamp_mutex. */
     tsn_tx_correlation_t tx_correlation;
@@ -541,22 +557,34 @@ static void worker_fail(tsn_backend_t *backend, tsn_backend_error_t error)
     backend->state = TSN_BACKEND_STATE_STOPPING;
 }
 
+typedef enum {
+    SEND_OK,
+    SEND_LATE,
+    SEND_FAILED,
+    SEND_CLOCK_FAILED
+} send_outcome_t;
+
 /**
  * Sends the snapshot as one datagram to the configured remote endpoint. Called
  * without the mutex held. EINTR is retried with the same snapshot. Any other
  * error, and any short send, is reported as a failure. EAGAIN is not retried, so
  * the worker never busy-loops.
+ *
+ * With confirm_neighbor, the send carries MSG_CONFIRM. The previous cycle received a
+ * valid feedback from the drive, so its neighbor entry is reachable and confirming it
+ * keeps the kernel from re-resolving the address and holding the datagram.
  */
-static bool send_command_snapshot(const tsn_backend_t *backend, int descriptor)
+static bool send_command_snapshot(const tsn_backend_t *backend, int descriptor, bool confirm_neighbor)
 {
     ssize_t sent;
+    int flags = confirm_neighbor ? MSG_CONFIRM : 0;
 
     do {
         sent = sendto(
             descriptor,
             backend->command_snapshot_buffer,
             backend->command_size,
-            0,
+            flags,
             (const struct sockaddr *)&backend->remote_endpoint,
             sizeof(backend->remote_endpoint)
         );
@@ -566,31 +594,38 @@ static bool send_command_snapshot(const tsn_backend_t *backend, int descriptor)
 }
 
 /**
- * Sends the command snapshot and, with hardware TX timestamping enabled, records its ID.
- * Called without the mutex. tx_timestamp_mutex is held across sendto() and record(), so
- * the collector cannot resolve the ID before it is recorded. A record that evicts a
- * pending entry does not fail the send. A lock failure is reported as a send failure.
+ * Checks the send deadline and, when the send is on time, sends the snapshot and records
+ * its ID with hardware TX timestamping. Caller holds tx_timestamp_mutex when timestamping is
+ * enabled, so the collector cannot resolve the ID before it is recorded. A record that evicts
+ * a pending entry does not fail the send.
+ *
+ * The clock is read immediately before sendto(). A send started more than send_limit_ns after
+ * its deadline is dropped, because it would not reach the wire within its cycle.
  */
-static bool send_and_record(
+static send_outcome_t send_in_window(
     tsn_backend_t *backend,
     int descriptor,
     uint64_t cycle_sequence,
-    const struct timespec *scheduled_deadline
+    const struct timespec *scheduled_deadline,
+    bool confirm_neighbor
 )
 {
+    struct timespec now;
     uint32_t timestamp_id = 0U;
-    bool sent;
 
-    if (!backend->timestamping.enabled) {
-        return send_command_snapshot(backend, descriptor);
+    if (clock_gettime(CLOCK_TAI, &now) != 0) {
+        return SEND_CLOCK_FAILED;
     }
 
-    if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
-        return false;
+    if (tsn_timespec_send_is_late(scheduled_deadline, &now, backend->send_limit_ns)) {
+        return SEND_LATE;
     }
 
-    sent = send_command_snapshot(backend, descriptor);
-    if (sent) {
+    if (!send_command_snapshot(backend, descriptor, confirm_neighbor)) {
+        return SEND_FAILED;
+    }
+
+    if (backend->timestamping.enabled) {
         (void)tsn_tx_correlation_record(
             &backend->tx_correlation,
             cycle_sequence,
@@ -598,32 +633,62 @@ static bool send_and_record(
             &timestamp_id
         );
     }
+    return SEND_OK;
+}
+
+/**
+ * Runs send_in_window(). With hardware TX timestamping enabled, tx_timestamp_mutex is held
+ * across the clock read, sendto(), and record(). A lock failure is reported as a send failure.
+ */
+static send_outcome_t send_and_record(
+    tsn_backend_t *backend,
+    int descriptor,
+    uint64_t cycle_sequence,
+    const struct timespec *scheduled_deadline,
+    bool confirm_neighbor
+)
+{
+    send_outcome_t outcome;
+
+    if (!backend->timestamping.enabled) {
+        return send_in_window(backend, descriptor, cycle_sequence, scheduled_deadline, confirm_neighbor);
+    }
+
+    if (pthread_mutex_lock(&backend->tx_timestamp_mutex) != 0) {
+        return SEND_FAILED;
+    }
+
+    outcome = send_in_window(backend, descriptor, cycle_sequence, scheduled_deadline, confirm_neighbor);
 
     pthread_mutex_unlock(&backend->tx_timestamp_mutex);
-    return sent;
+    return outcome;
 }
 
 /**
  * Runs one worker cycle. Caller must hold the mutex.
  *
- * Copies the latest command into the snapshot while holding the mutex, counts the
- * executed cycle, releases the mutex for sendto(), and reacquires it to record the
- * send result. A successful send increments transmitted_payload_count. A failed
- * send increments socket_error_count and stops the worker with
- * TSN_BACKEND_ERROR_SEND; transmitted_payload_count is not incremented.
+ * Copies the latest command into the snapshot while holding the mutex, releases the mutex
+ * for the send, and reacquires it to record the result:
+ *   - SEND_OK: cycle_count and transmitted_payload_count increment.
+ *   - SEND_LATE: the tick is missed; cycle_count does not increment and nothing is sent.
+ *   - SEND_FAILED: socket_error_count increments and the worker stops with TSN_BACKEND_ERROR_SEND.
+ *   - SEND_CLOCK_FAILED: the worker stops with TSN_BACKEND_ERROR_CLOCK.
  *
  * Returns TSN_BACKEND_OK with the mutex held. Returns TSN_BACKEND_ERROR_SYNC when
  * the mutex could not be reacquired; the mutex is then not held and the caller
  * must exit without accessing shared state.
  */
-static tsn_backend_error_t run_cycle(tsn_backend_t *backend, const struct timespec *scheduled_deadline)
+static tsn_backend_error_t run_cycle(
+    tsn_backend_t *backend,
+    const struct timespec *scheduled_deadline,
+    bool confirm_neighbor
+)
 {
     int descriptor = backend->socket_fd;
     uint64_t cycle_sequence = backend->cycle_count;
-    bool sent;
+    send_outcome_t outcome;
 
     memcpy(backend->command_snapshot_buffer, backend->command_buffer, backend->command_size);
-    backend->cycle_count = add_saturating_u64(backend->cycle_count, 1U);
 
     if (pthread_mutex_unlock(&backend->mutex) != 0) {
         /* The mutex is still held here, so the failure is recorded and the worker exits normally. */
@@ -631,13 +696,15 @@ static tsn_backend_error_t run_cycle(tsn_backend_t *backend, const struct timesp
         return TSN_BACKEND_OK;
     }
 
-    sent = send_and_record(backend, descriptor, cycle_sequence, scheduled_deadline);
+    outcome = send_and_record(backend, descriptor, cycle_sequence, scheduled_deadline, confirm_neighbor);
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
         return TSN_BACKEND_ERROR_SYNC;
     }
 
-    if (sent) {
+    switch (outcome) {
+    case SEND_OK:
+        backend->cycle_count = add_saturating_u64(backend->cycle_count, 1U);
         backend->transmitted_payload_count = add_saturating_u64(
             backend->transmitted_payload_count,
             1U
@@ -648,9 +715,20 @@ static tsn_backend_error_t run_cycle(tsn_backend_t *backend, const struct timesp
                 1U
             );
         }
-    } else {
+        break;
+    case SEND_LATE:
+        backend->missed_cycle_count = add_saturating_u64(backend->missed_cycle_count, 1U);
+        break;
+    case SEND_FAILED:
         backend->socket_error_count = add_saturating_u64(backend->socket_error_count, 1U);
         worker_fail(backend, TSN_BACKEND_ERROR_SEND);
+        break;
+    case SEND_CLOCK_FAILED:
+        worker_fail(backend, TSN_BACKEND_ERROR_CLOCK);
+        break;
+    default:
+        worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
+        break;
     }
     return TSN_BACKEND_OK;
 }
@@ -722,9 +800,15 @@ static void publish_feedback_locked(tsn_backend_t *backend, const uint8_t *paylo
  * the mutex could not be reacquired; the mutex is then not held and the caller
  * must exit without accessing shared state.
  */
-static tsn_backend_error_t receive_cycle(tsn_backend_t *backend, const struct timespec *receive_deadline)
+static tsn_backend_error_t receive_cycle(
+    tsn_backend_t *backend,
+    const struct timespec *receive_deadline,
+    bool *feedback_received
+)
 {
     int descriptor = backend->socket_fd;
+
+    *feedback_received = false;
 
     for (;;) {
         struct timespec now;
@@ -836,6 +920,7 @@ static tsn_backend_error_t receive_cycle(tsn_backend_t *backend, const struct ti
         }
 
         publish_feedback_locked(backend, backend->receive_buffer);
+        *feedback_received = true;
         return TSN_BACKEND_OK;
     }
 }
@@ -922,6 +1007,8 @@ static void *worker_main(void *argument)
     tsn_backend_error_t step_error;
     tsn_backend_error_t outcome;
     uint64_t skipped_ticks = 0U;
+    bool peer_confirmed = false;
+    bool feedback_received = false;
 
     if (pthread_mutex_lock(&backend->mutex) != 0) {
         return (void *)(uintptr_t)TSN_BACKEND_ERROR_SYNC;
@@ -959,15 +1046,19 @@ static void *worker_main(void *argument)
             worker_fail(backend, TSN_BACKEND_ERROR_THREAD);
             break;
         }
-        backend->missed_cycle_count = add_saturating_u64(backend->missed_cycle_count, skipped_ticks);
 
         if (skipped_ticks > 0U) {
             /* The expired transmission is dropped; missed cycles are never replayed. */
+            backend->missed_cycle_count = add_saturating_u64(
+                backend->missed_cycle_count,
+                add_saturating_u64(skipped_ticks, 1U)
+            );
+            peer_confirmed = false;
             deadline = next_deadline;
             continue;
         }
 
-        step_error = run_cycle(backend, &deadline);
+        step_error = run_cycle(backend, &deadline, peer_confirmed);
         if (step_error != TSN_BACKEND_OK) {
             return (void *)(uintptr_t)step_error;
         }
@@ -989,10 +1080,11 @@ static void *worker_main(void *argument)
             receive_deadline = next_deadline;
         }
 
-        step_error = receive_cycle(backend, &receive_deadline);
+        step_error = receive_cycle(backend, &receive_deadline, &feedback_received);
         if (step_error != TSN_BACKEND_OK) {
             return (void *)(uintptr_t)step_error;
         }
+        peer_confirmed = feedback_received;
 
         deadline = next_deadline;
     }
@@ -1000,6 +1092,36 @@ static void *worker_main(void *argument)
     outcome = backend->last_error;
     pthread_mutex_unlock(&backend->mutex);
     return (void *)(uintptr_t)outcome;
+}
+
+/**
+ * Reports whether this process can have its memory collapsed into transparent huge pages:
+ * THP is "always" system-wide and the process has not disabled it with PR_SET_THP_DISABLE.
+ * Missing or unreadable sysfs reports false.
+ */
+static bool transparent_hugepage_collapse_enabled(void)
+{
+    static const char sysfs_path[] = "/sys/kernel/mm/transparent_hugepage/enabled";
+    char buffer[128];
+    ssize_t length;
+    int descriptor;
+
+    if (prctl(PR_GET_THP_DISABLE, 0, 0, 0, 0) != 0) {
+        return false;
+    }
+
+    descriptor = open(sysfs_path, O_RDONLY);
+    if (descriptor < 0) {
+        return false;
+    }
+    length = read(descriptor, buffer, sizeof(buffer) - 1U);
+    (void)close(descriptor);
+    if (length <= 0) {
+        return false;
+    }
+
+    buffer[length] = '\0';
+    return strstr(buffer, "[always]") != NULL;
 }
 
 /**
@@ -1469,6 +1591,7 @@ tsn_backend_error_t tsn_backend_create(
     instance->remote_endpoint = remote_endpoint;
     instance->receive_timeout_ns = udp_config->receive_timeout_ns;
     instance->tx_offset_ns = tx_offset_ns;
+    instance->send_limit_ns = tsn_timespec_send_limit_ns(cycle_period_ns, tx_offset_ns, TX_GUARD_NS);
     instance->socket_fd = -1;
     instance->cycle_period_ns = cycle_period_ns;
     instance->command_size = command_size;
@@ -1569,6 +1692,7 @@ tsn_backend_error_t tsn_backend_start(
     backend->feedback_available = false;
     backend->last_error = TSN_BACKEND_OK;
     backend->worker_realtime_scheduling = false;
+    backend->transparent_hugepage_collapse_enabled = transparent_hugepage_collapse_enabled();
     backend->state = TSN_BACKEND_STATE_STARTING;
 
     /* A bind failure leaves no descriptor open, so the caller can retry after freeing the port. */
@@ -1751,6 +1875,7 @@ tsn_backend_error_t tsn_backend_get_diagnostics(
     diagnostics->socket_error_count = backend->socket_error_count;
     diagnostics->last_error = backend->last_error;
     diagnostics->worker_realtime_scheduling = backend->worker_realtime_scheduling;
+    diagnostics->transparent_hugepage_collapse_enabled = backend->transparent_hugepage_collapse_enabled;
 
     /* Lock order is mutex, then tx_timestamp_mutex. Both are released on every path below. */
     if (pthread_mutex_lock(tx_backend_mutex(backend)) != 0) {

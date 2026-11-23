@@ -121,6 +121,8 @@ The worker sleeps until each deadline without holding the mutex, in slices of at
 
 The worker is created with `SCHED_FIFO` at a fixed priority of 49, so ordinary (`SCHED_OTHER`) threads, including the caller, the TX timestamp collector, `ptp4l`, and `phc2sys`, cannot delay its wake-ups. Priority 49 stays below the default PREEMPT_RT IRQ thread priority (50), so the NIC interrupt threads can still preempt the worker. Without the privilege to use `SCHED_FIFO` (root, `CAP_SYS_NICE`, or a non-zero `RLIMIT_RTPRIO`), the worker is created with the default policy instead and the backend runs normally. `diagnostics["worker_realtime_scheduling"]` reports which case applies. The caller and collector threads keep the caller's scheduling policy.
 
+Deployment requirement: the host must not run transparent huge pages in `always` mode. Set `transparent_hugepage=madvise` on the kernel command line, or write `madvise` to `/sys/kernel/mm/transparent_hugepage/enabled`. `diagnostics["transparent_hugepage_collapse_enabled"]` reports whether the process is exposed to collapse.
+
 The following diagram focuses on caller and cyclic-worker interaction and omits the optional TX timestamp collector. It does not represent exact cycle timing.
 
 ```mermaid
@@ -175,16 +177,16 @@ sequenceDiagram
     Clock--xWorker: 4 ms deadline skipped
 
     Note over Clock,Worker: Worker resumes at 4.5 ms
-    Worker->>Worker: 3 ms transmission expired<br/>4 ms tick skipped<br/>missed_cycle_count = 1
+    Worker->>Worker: 3 ms transmission expired<br/>4 ms tick skipped<br/>missed_cycle_count = 2
 
     Clock->>Worker: 5 ms next deadline
-    Worker->>Worker: Cycle 3<br/>cycle_count = 3<br/>missed_cycle_count = 1
+    Worker->>Worker: Cycle 3<br/>cycle_count = 3<br/>missed_cycle_count = 2
 
     Clock->>Worker: 6 ms deadline
-    Worker->>Worker: Cycle 4<br/>cycle_count = 4<br/>missed_cycle_count = 1
+    Worker->>Worker: Cycle 4<br/>cycle_count = 4<br/>missed_cycle_count = 2
 ```
 
-The worker executes at `1 ms` and `2 ms`. It does not wake for the `3 ms` deadline and remains delayed past the `4 ms` cycle boundary. When the worker resumes at `4.5 ms`, the pending transmission associated with the `3 ms` deadline has expired and is dropped. The skipped `4 ms` tick increments `missed_cycle_count`, and the worker waits for the `5 ms` deadline. No transmission is sent at `4.5 ms`, and missed transmissions are never replayed in a later cycle.
+The worker executes at `1 ms` and `2 ms`. It does not wake for the `3 ms` deadline and remains delayed past the `4 ms` cycle boundary. When the worker resumes at `4.5 ms`, the pending transmission associated with the `3 ms` deadline has expired and is dropped. The expired `3 ms` transmission and the skipped `4 ms` tick each increment `missed_cycle_count`, and the worker waits for the `5 ms` deadline. No transmission is sent at `4.5 ms`, and missed transmissions are never replayed in a later cycle.
 
 The next deadline is still calculated from the absolute `CLOCK_TAI` grid, not from the worker's actual wake-up time. This prevents scheduling latency from accumulating across cycles.
 
@@ -192,7 +194,8 @@ The contract for each wake-up is:
 
 - A wake-up late within the same cycle still transmits once.
 - Once the next cycle boundary has passed, the expired transmission is dropped.
-- Missed ticks increment `missed_cycle_count`.
+- Each tick lost to a late wake-up increments `missed_cycle_count`. The expired transmission counts as one miss, plus each skipped tick.
+- A send that would start too late in its cycle is not sent and increments `missed_cycle_count`. See the send step below.
 - Missed transmissions are never replayed in a later cycle.
 - The worker transmits at most one command datagram per TSN cycle.
 
@@ -288,8 +291,8 @@ Notes:
 
 Each cycle has three phases, in this order:
 
-1. **Wait for tick**: the worker sleeps on `CLOCK_TAI` until the next absolute deadline. The wake-up time is measured, and the deadline moves to the first future grid tick. Skipped ticks are added to `missed_cycle_count` and are not replayed.
-2. **Send**: the worker snapshots the command buffer under the mutex, increments `cycle_count`, releases the mutex, and sends the snapshot with `sendto()`. With hardware TX timestamping, the send and its ID record are done under `tx_timestamp_mutex`. A successful send increments `transmitted_payload_count`. With hardware TX timestamping, it also increments the per-run send counter used for TX coverage. A send failure records `TSN_BACKEND_ERROR_SEND` and moves the backend to `STOPPING`.
+1. **Wait for tick**: the worker sleeps on `CLOCK_TAI` until the next absolute deadline. The wake-up time is measured, and the deadline moves to the first future grid tick. Each skipped tick, plus the expired transmission, is added to `missed_cycle_count` and is not replayed.
+2. **Send**: the worker snapshots the command buffer under the mutex and releases it. Right before `sendto()`, it reads `CLOCK_TAI`. If the send would start more than `cycle_period_ns - tx_offset_ns - 300 µs` after its deadline, it is dropped: nothing is sent, `cycle_count` does not advance, and `missed_cycle_count` increments. Otherwise the worker sends the snapshot with `sendto()`. With hardware TX timestamping, the clock read, send, and ID record are done under `tx_timestamp_mutex`. A successful send increments `cycle_count` and `transmitted_payload_count`. With hardware TX timestamping, it also increments the per-run send counter used for TX coverage. A send failure records `TSN_BACKEND_ERROR_SEND` and moves the backend to `STOPPING`. A clock read failure records `TSN_BACKEND_ERROR_CLOCK`.
 3. **Receive window**: the worker waits for feedback until `receive_timeout_ns` elapses or the next grid tick arrives, whichever comes first. The mutex is released during `ppoll()` and `recvfrom()`.
 
 ### Feedback validation
@@ -324,16 +327,18 @@ Leaving `running()` calls `stop()`, which performs the stop and join described a
 
 | Counter | Incremented when |
 |---|---|
-| `cycle_count` | A command snapshot is taken for a send. |
+| `cycle_count` | A command is sent on time. A send dropped because it started too late does not count. |
 | `transmitted_payload_count` | A command datagram is sent successfully. |
 | `command_update_count` | A command is written, including the initial command on entry. |
-| `missed_cycle_count` | A tick is skipped because the worker is late. |
+| `missed_cycle_count` | A tick is lost because the worker is late. Each skipped tick and the expired transmission count once. A send dropped because it started too late in its cycle also counts once. |
 | `feedback_update_count` | An accepted feedback is published. |
 | `rejected_feedback_count` | A datagram fails source or size validation. |
 | `feedback_timeout_count` | A receive window closes without an accepted datagram, excluding stop-ended windows. |
 | `socket_error_count` | A fatal socket condition is detected by the worker. |
 
 `worker_realtime_scheduling` is not a counter. It is `True` when the worker of the current run uses `SCHED_FIFO`, and `False` when it fell back to the default policy.
+
+`transparent_hugepage_collapse_enabled` is not a counter. It is `True` when THP is `always` system-wide and the process did not disable it with `PR_SET_THP_DISABLE`. In that case the kernel can collapse the process memory into huge pages, which can stall the worker. Deployments should set `/sys/kernel/mm/transparent_hugepage/enabled` to `madvise`, or the process should call `prctl(PR_SET_THP_DISABLE)` before starting the backend.
 
 Within one native handle, general counters are cumulative. TX timing statistics and TX coverage describe only the current run and are reset by `start()`. Python callers observe general counters from zero in each `running()` context, because each context creates a new handle. `last_error` is cleared on start. Synchronous errors do not change `last_error`.
 

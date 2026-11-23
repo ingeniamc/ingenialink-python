@@ -67,6 +67,7 @@ cdef extern from "tsn_backend.h":
         int64_t tx_error_mean_ns
         int64_t tx_error_max_ns
         uint8_t worker_realtime_scheduling  # C bool, one byte
+        uint8_t transparent_hugepage_collapse_enabled  # C bool, one byte
     tsn_backend_error_t tsn_backend_create(
         size_t command_size,
         size_t feedback_size,
@@ -270,6 +271,7 @@ cdef class _Backend:
             "tx_error_mean_ns": snapshot.tx_error_mean_ns,
             "tx_error_max_ns": snapshot.tx_error_max_ns,
             "worker_realtime_scheduling": bool(snapshot.worker_realtime_scheduling),
+            "transparent_hugepage_collapse_enabled": bool(snapshot.transparent_hugepage_collapse_enabled),
         }
 
     @property

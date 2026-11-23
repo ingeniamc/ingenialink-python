@@ -236,8 +236,9 @@ typedef struct {
     uint64_t feedback_update_count;
 
     /**
-     * Number of scheduled ticks skipped after late wake-ups.
-     * Skipped ticks are not replayed.
+     * Number of cycles not sent in time. Counts each tick lost to a late wake-up (the expired
+     * transmission is dropped and the skipped ticks are not replayed), and each send dropped
+     * because it started too late in its cycle. Missed cycles are never replayed.
      */
     uint64_t missed_cycle_count;
 
@@ -305,6 +306,14 @@ typedef struct {
      * privilege and the worker was started with the default scheduling policy instead.
      */
     uint8_t worker_realtime_scheduling;
+
+    /**
+     * True when transparent huge pages are set to "always" system-wide and the process did not
+     * disable them with PR_SET_THP_DISABLE. Such a process can see its memory collapsed into
+     * huge pages, which can stall the worker. Deployments should use "madvise" or disable THP
+     * for the process.
+     */
+    uint8_t transparent_hugepage_collapse_enabled;
 } tsn_backend_diagnostics_t;
 
 /**

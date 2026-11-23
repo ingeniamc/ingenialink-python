@@ -25,3 +25,4 @@ class BackendDiagnostics(TypedDict):
     tx_error_mean_ns: int
     tx_error_max_ns: int
     worker_realtime_scheduling: bool
+    transparent_hugepage_collapse_enabled: bool

@@ -91,6 +91,18 @@ def _declare_signatures(library: ctypes.CDLL) -> None:
         ctypes.POINTER(Timespec),
     ]
     library.tsn_timespec_next_cycle_deadline.restype = ctypes.c_bool
+    library.tsn_timespec_send_limit_ns.argtypes = [
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+        ctypes.c_uint64,
+    ]
+    library.tsn_timespec_send_limit_ns.restype = ctypes.c_uint64
+    library.tsn_timespec_send_is_late.argtypes = [
+        ctypes.POINTER(Timespec),
+        ctypes.POINTER(Timespec),
+        ctypes.c_uint64,
+    ]
+    library.tsn_timespec_send_is_late.restype = ctypes.c_bool
 
 
 def _ts(seconds: int, nanoseconds: int = 0) -> Timespec:
@@ -341,6 +353,58 @@ def test_advance_deadline_rejects_saturated_difference_and_preserves_outputs(
     )
     assert (deadline.tv_sec, deadline.tv_nsec) == (0, 0)
     assert skipped.value == 7
+
+
+def test_send_limit_leaves_guard_before_next_tick(timespec_library: ctypes.CDLL) -> None:
+    assert timespec_library.tsn_timespec_send_limit_ns(1_000_000, 0, 300_000) == 700_000
+
+
+def test_send_limit_is_zero_when_offset_and_guard_fill_period(
+    timespec_library: ctypes.CDLL,
+) -> None:
+    assert timespec_library.tsn_timespec_send_limit_ns(1_000_000, 700_000, 300_000) == 0
+
+
+def test_send_limit_is_zero_without_overflow_when_sum_exceeds_period(
+    timespec_library: ctypes.CDLL,
+) -> None:
+    huge = 2**63
+    assert timespec_library.tsn_timespec_send_limit_ns(1_000_000, huge, huge) == 0
+
+
+def test_send_is_late_at_and_past_limit(timespec_library: ctypes.CDLL) -> None:
+    deadline = _ts(0, 0)
+    limit = 700_000
+    assert not timespec_library.tsn_timespec_send_is_late(
+        ctypes.byref(deadline), ctypes.byref(_ts(0, 0)), limit
+    )
+    assert not timespec_library.tsn_timespec_send_is_late(
+        ctypes.byref(deadline), ctypes.byref(_ts(0, 700_000)), limit
+    )
+    assert timespec_library.tsn_timespec_send_is_late(
+        ctypes.byref(deadline), ctypes.byref(_ts(0, 700_001)), limit
+    )
+
+
+def test_send_is_late_with_zero_limit_only_after_deadline(timespec_library: ctypes.CDLL) -> None:
+    deadline = _ts(3, 500)
+    assert not timespec_library.tsn_timespec_send_is_late(
+        ctypes.byref(deadline), ctypes.byref(_ts(3, 500)), 0
+    )
+    assert timespec_library.tsn_timespec_send_is_late(
+        ctypes.byref(deadline), ctypes.byref(_ts(3, 501)), 0
+    )
+
+
+def test_send_is_late_across_second_boundary(timespec_library: ctypes.CDLL) -> None:
+    deadline = _ts(5, 999_999_900)
+    now = _ts(6, 100)
+    assert not timespec_library.tsn_timespec_send_is_late(
+        ctypes.byref(deadline), ctypes.byref(now), 200
+    )
+    assert timespec_library.tsn_timespec_send_is_late(
+        ctypes.byref(deadline), ctypes.byref(now), 199
+    )
 
 
 def _timespec_from_ns(nanoseconds: int) -> Timespec:

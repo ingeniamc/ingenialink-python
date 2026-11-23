@@ -219,3 +219,18 @@ bool tsn_timespec_next_cycle_deadline(
     *deadline = result;
     return true;
 }
+
+uint64_t tsn_timespec_send_limit_ns(uint64_t period_ns, uint64_t offset_ns, uint64_t guard_ns)
+{
+    if (guard_ns >= period_ns || offset_ns >= period_ns - guard_ns) {
+        return 0U;
+    }
+
+    return period_ns - offset_ns - guard_ns;
+}
+
+bool tsn_timespec_send_is_late(const struct timespec *deadline, const struct timespec *now, uint64_t limit_ns)
+{
+    /* A NULL or non-normalized input yields 0 from the difference, so it is never reported as late. */
+    return tsn_timespec_difference_ns(now, deadline) > limit_ns;
+}

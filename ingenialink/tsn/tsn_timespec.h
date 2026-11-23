@@ -80,6 +80,28 @@ bool tsn_timespec_next_cycle_deadline(
     struct timespec *deadline
 );
 
+/**
+ * @brief Return the latest lateness, after its deadline, at which a send still fits its cycle.
+ *
+ * The limit is period - offset - guard, clamped to zero.
+ *
+ * @param period_ns Cycle period in nanoseconds.
+ * @param offset_ns TX phase within the cycle in nanoseconds.
+ * @param guard_ns Margin kept before the next cycle boundary, in nanoseconds.
+ * @return The limit in nanoseconds. Zero when offset + guard reaches the period.
+ */
+uint64_t tsn_timespec_send_limit_ns(uint64_t period_ns, uint64_t offset_ns, uint64_t guard_ns);
+
+/**
+ * @brief Return true when now is later than deadline by more than limit_ns.
+ *
+ * @param deadline Scheduled send deadline.
+ * @param now Current time point.
+ * @param limit_ns Maximum acceptable lateness in nanoseconds.
+ * @return true when now - deadline > limit_ns. False when now precedes deadline or an input is invalid.
+ */
+bool tsn_timespec_send_is_late(const struct timespec *deadline, const struct timespec *now, uint64_t limit_ns);
+
 #ifdef __cplusplus
 }
 #endif
