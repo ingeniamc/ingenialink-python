@@ -309,8 +309,8 @@ typedef struct {
 
     /**
      * True when transparent huge pages are set to "always" system-wide and the process still
-     * allows collapse after start() requested PR_SET_THP_DISABLE. Such a process can see its
-     * memory collapsed into huge pages, which can stall the worker.
+     * allows collapse after tsn_backend_create() requested PR_SET_THP_DISABLE. Such a process can
+     * see its memory collapsed into huge pages, which can stall the worker.
      */
     uint8_t transparent_hugepage_collapse_enabled;
 } tsn_backend_diagnostics_t;
@@ -327,7 +327,8 @@ typedef struct {
  * @param feedback_size Fixed feedback payload size in bytes. Must be nonzero.
  * @param cycle_period_ns Immutable cycle period in nanoseconds. Must be nonzero.
  * @param tx_offset_ns Configured TX offset within each cycle, in nanoseconds.
- *        Must be less than cycle_period_ns. Zero selects the start of the
+ *        Must be less than cycle_period_ns - 300000 ns (TX_GUARD_NS), so the send
+ *        window has room for the guard. Zero selects the start of the
  *        synchronized cycle. The offset is applied by synchronized cycle
  *        scheduling.
  * @param udp_config IPv6 endpoints and receive budget. Must not be NULL. The

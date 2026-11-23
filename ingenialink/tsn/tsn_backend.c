@@ -1537,8 +1537,10 @@ tsn_backend_error_t tsn_backend_create(
 
     *backend = NULL;
 
+    /* A zero send limit means no send can meet the guard, so every cycle would be counted as missed. */
     if (command_size == 0 || feedback_size == 0 || feedback_size == SIZE_MAX || cycle_period_ns == 0 ||
-        tx_offset_ns >= cycle_period_ns) {
+        tx_offset_ns >= cycle_period_ns ||
+        tsn_timespec_send_limit_ns(cycle_period_ns, tx_offset_ns, TX_GUARD_NS) == 0U) {
         return TSN_BACKEND_ERROR_INVALID_ARGUMENT;
     }
 
@@ -1546,6 +1548,9 @@ tsn_backend_error_t tsn_backend_create(
     if (error != TSN_BACKEND_OK) {
         return error;
     }
+
+    /* Process-wide and best effort: if the kernel refuses, the diagnostic reports the real THP state. */
+    (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
 
     instance = calloc(1, sizeof(*instance));
     if (instance == NULL) {
@@ -1692,8 +1697,6 @@ tsn_backend_error_t tsn_backend_start(
     backend->feedback_available = false;
     backend->last_error = TSN_BACKEND_OK;
     backend->worker_realtime_scheduling = false;
-    /* Process-wide and best effort: if the kernel refuses, the diagnostic below reports the real state. */
-    (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
     backend->transparent_hugepage_collapse_enabled = transparent_hugepage_collapse_enabled();
     backend->state = TSN_BACKEND_STATE_STARTING;
 
