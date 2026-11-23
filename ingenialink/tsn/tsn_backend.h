@@ -308,10 +308,9 @@ typedef struct {
     uint8_t worker_realtime_scheduling;
 
     /**
-     * True when transparent huge pages are set to "always" system-wide and the process did not
-     * disable them with PR_SET_THP_DISABLE. Such a process can see its memory collapsed into
-     * huge pages, which can stall the worker. Deployments should use "madvise" or disable THP
-     * for the process.
+     * True when transparent huge pages are set to "always" system-wide and the process still
+     * allows collapse after start() requested PR_SET_THP_DISABLE. Such a process can see its
+     * memory collapsed into huge pages, which can stall the worker.
      */
     uint8_t transparent_hugepage_collapse_enabled;
 } tsn_backend_diagnostics_t;

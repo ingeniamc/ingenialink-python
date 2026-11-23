@@ -121,7 +121,7 @@ The worker sleeps until each deadline without holding the mutex, in slices of at
 
 The worker is created with `SCHED_FIFO` at a fixed priority of 49, so ordinary (`SCHED_OTHER`) threads, including the caller, the TX timestamp collector, `ptp4l`, and `phc2sys`, cannot delay its wake-ups. Priority 49 stays below the default PREEMPT_RT IRQ thread priority (50), so the NIC interrupt threads can still preempt the worker. Without the privilege to use `SCHED_FIFO` (root, `CAP_SYS_NICE`, or a non-zero `RLIMIT_RTPRIO`), the worker is created with the default policy instead and the backend runs normally. `diagnostics["worker_realtime_scheduling"]` reports which case applies. The caller and collector threads keep the caller's scheduling policy.
 
-Deployment requirement: the host must not run transparent huge pages in `always` mode. Set `transparent_hugepage=madvise` on the kernel command line, or write `madvise` to `/sys/kernel/mm/transparent_hugepage/enabled`. `diagnostics["transparent_hugepage_collapse_enabled"]` reports whether the process is exposed to collapse.
+Transparent huge pages: when the host runs THP in `always` mode, `start()` calls `prctl(PR_SET_THP_DISABLE)` for the whole process before the worker exists, so the worker's memory cannot be collapsed into huge pages. This is best effort and process-wide, and it does not need root. `diagnostics["transparent_hugepage_collapse_enabled"]` reports whether collapse is still possible after that call. Setting `madvise` system-wide is still preferred for hosts that run other latency-sensitive processes.
 
 The following diagram focuses on caller and cyclic-worker interaction and omits the optional TX timestamp collector. It does not represent exact cycle timing.
 
@@ -338,7 +338,7 @@ Leaving `running()` calls `stop()`, which performs the stop and join described a
 
 `worker_realtime_scheduling` is not a counter. It is `True` when the worker of the current run uses `SCHED_FIFO`, and `False` when it fell back to the default policy.
 
-`transparent_hugepage_collapse_enabled` is not a counter. It is `True` when THP is `always` system-wide and the process did not disable it with `PR_SET_THP_DISABLE`. In that case the kernel can collapse the process memory into huge pages, which can stall the worker. Deployments should set `/sys/kernel/mm/transparent_hugepage/enabled` to `madvise`, or the process should call `prctl(PR_SET_THP_DISABLE)` before starting the backend.
+`transparent_hugepage_collapse_enabled` is not a counter. It is `True` when THP is `always` system-wide and the process did not disable it with `PR_SET_THP_DISABLE`. Each `start()` sets that flag for the process before reading the state, so it is `False` whenever the kernel accepted the request. A `True` value means collapse is still possible and the worker can stall.
 
 Within one native handle, general counters are cumulative. TX timing statistics and TX coverage describe only the current run and are reset by `start()`. Python callers observe general counters from zero in each `running()` context, because each context creates a new handle. `last_error` is cleared on start. Synchronous errors do not change `last_error`.
 

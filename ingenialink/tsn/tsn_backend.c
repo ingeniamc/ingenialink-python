@@ -1692,6 +1692,8 @@ tsn_backend_error_t tsn_backend_start(
     backend->feedback_available = false;
     backend->last_error = TSN_BACKEND_OK;
     backend->worker_realtime_scheduling = false;
+    /* Process-wide and best effort: if the kernel refuses, the diagnostic below reports the real state. */
+    (void)prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
     backend->transparent_hugepage_collapse_enabled = transparent_hugepage_collapse_enabled();
     backend->state = TSN_BACKEND_STATE_STARTING;
 
