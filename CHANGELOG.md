@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 ### Added
+- Added support for parsing and querying generic XDF register tags.
 - Added support for Python 3.13 and 3.14.
 - Add `EthercatSlaveGroup` support for configuring PDO maps and activating PDO exchange with selected EtherCAT servos.
 
