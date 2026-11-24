@@ -3,6 +3,7 @@ name: Jenkins webhook trigger
 on:
   push:
   pull_request:
+    types: [opened, synchronize, reopened, closed]
   delete:
 
 permissions:
