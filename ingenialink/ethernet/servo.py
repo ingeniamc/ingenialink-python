@@ -46,17 +46,40 @@ class EthernetServoBase(Servo, ABC):
     ) -> None:
         if is_eoe:
             self.interface = Interface.EoE
-        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.socket.settimeout(connection_timeout)
-        self.socket.connect((target, port))
         self.ip_address = target
         self.port = port
+        self._connection_timeout = connection_timeout
+        self.socket = self._create_socket()
+        self._source_ip: str = self.socket.getsockname()[0]
         super().__init__(
             self.ip_address,
             dictionary_path,
             servo_status_listener,
             disconnect_callback=disconnect_callback,
         )
+
+    def _create_socket(self, source_ip: Optional[str] = None) -> socket.socket:
+        """Create and configure the connected UDP socket.
+
+        Args:
+            source_ip: Local IP to bind the socket to. If ``None``, the OS selects it.
+
+        Returns:
+            The configured UDP socket.
+        """
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(self._connection_timeout)
+            if source_ip is not None:
+                sock.bind((source_ip, 0))
+            sock.connect((self.ip_address, self.port))
+        except Exception:
+            try:
+                sock.close()
+            except Exception:
+                logger.exception("Failed to close UDP socket after setup failure.")
+            raise
+        return sock
 
 
 class EthernetServo(EthernetServoBase):
@@ -77,6 +100,20 @@ class EthernetServo(EthernetServoBase):
     COMMS_ETH_NET_MASK = "COMMS_ETH_NET_MASK"
     COMMS_ETH_NET_GATEWAY = "COMMS_ETH_GW"
     COMMS_ETH_MAC = "COMMS_ETH_MAC"
+
+    def recreate_socket(self) -> None:
+        """Replace the UDP socket used for Ethernet communication.
+
+        The new socket is bound to the source IP of the original socket. Otherwise, if the drive
+        is unreachable when the socket is recreated, Windows may route it through another
+        interface and the socket keeps that wrong source IP after the drive comes back. If the
+        new socket cannot be created, the current one is kept.
+        """
+        with self._lock:
+            new_socket = self._create_socket(self._source_ip)
+            old_socket = self.socket
+            self.socket = new_socket
+            old_socket.close()
 
     def store_tcp_ip_parameters(self) -> None:
         """Stores the TCP/IP values.

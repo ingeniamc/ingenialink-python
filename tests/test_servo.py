@@ -202,7 +202,7 @@ def test_load_configuration(servo, tmp_path, xcf_schema) -> None:
             assert value == register.storage
 
 
-def test_load_configuration_strict(mocker, virtual_drive_custom_dict):  # noqa: F811
+def test_load_configuration_strict(mocker, virtual_drive_custom_dict):
     dictionary = virtual_drive_resources.VIRTUAL_DRIVE_V2_XDF
     _, _, servo = virtual_drive_custom_dict(dictionary, Interface.ETH)
     test_file = tests.resources.TEST_CONFIG_FILE
@@ -286,8 +286,8 @@ def test_load_configuration_to_subnode_zero(setup_descriptor, servo, tmp_path) -
 @pytest.mark.canopen
 @pytest.mark.ethernet
 @pytest.mark.ethercat
-@pytest.mark.valid_versions_for_standard_comocos(max="2.8.9")
-@pytest.mark.valid_versions_for_standard_cocomoco(max="2.8.9")
+@pytest.mark.valid_versions_for_standard_comocos(fw_ranges=[(None, "2.8.9")])
+@pytest.mark.valid_versions_for_standard_cocomoco(fw_ranges=[(None, "2.8.9")])
 def test_store_parameters_timed_recovery(servo, environment: "Environment", mocker) -> None:
     user_over_voltage_register = "DRV_PROT_USER_OVER_VOLT"
 
@@ -322,8 +322,8 @@ def test_store_parameters_timed_recovery(servo, environment: "Environment", mock
 
 
 @pytest.mark.ethercat
-@pytest.mark.valid_versions_for_standard_comocos(min="2.9.0")
-@pytest.mark.valid_versions_for_standard_cocomoco(min="2.9.0")
+@pytest.mark.valid_versions_for_standard_comocos(fw_ranges=[("2.9.0", None)])
+@pytest.mark.valid_versions_for_standard_cocomoco(fw_ranges=[("2.9.0", None)])
 def test_store_parameters_polling_status(servo, environment: "Environment", mocker) -> None:
     # Both registers exist in this dictionary
     servo.dictionary.get_register("DRV_STORE_STATUS_MOCO")
@@ -380,7 +380,7 @@ def test_store_safe_parameters(servo, environment: "Environment") -> None:
 @pytest.mark.ethernet
 @pytest.mark.ethercat
 @pytest.mark.valid_versions_for_standard_comocos(
-    max="2.8.0"
+    fw_ranges=[(None, "2.8.0")]
 )  # DRIVSUS-300: Stale SDO responses after power cycle on FW >=2.9.0
 def test_restore_parameters(servo, environment: "Environment") -> None:
     user_over_voltage_register = "DRV_PROT_USER_OVER_VOLT"
@@ -604,6 +604,11 @@ def test_disturbance_data_size(create_disturbance):
 @pytest.mark.ethernet
 @pytest.mark.ethercat
 @pytest.mark.virtual
+@pytest.mark.not_valid_for_product(
+    part_number="CAP-*",
+    interfaces=[Interface.ETH],
+    skip_reason="https://novantamotion.atlassian.net/browse/CAP-924",
+)
 def test_enable_disable(servo):
     servo.enable()
     assert servo.status[1] == ServoState.ENABLED
@@ -679,7 +684,7 @@ def test_disturbance_overflow(servo):
         servo.disturbance_write_data(0, RegDtype.U16, data)
 
 
-def test_subscribe_register_updates(virtual_drive_custom_dict):  # noqa: F811
+def test_subscribe_register_updates(virtual_drive_custom_dict):
     user_over_voltage_uid = "DRV_PROT_USER_OVER_VOLT"
     register_update_callback = RegisterUpdateTest()
 
@@ -706,7 +711,7 @@ def test_subscribe_register_updates(virtual_drive_custom_dict):  # noqa: F811
 
 
 @pytest.mark.virtual
-def test_subscribe_disconnection(virtual_drive_custom_dict):  # noqa: F811
+def test_subscribe_disconnection(virtual_drive_custom_dict):
     class DisconnectionTest:
         def __init__(self):
             self.call_count = 0

@@ -1,11 +1,11 @@
-@Library('cicd-lib@a30b3e0') _
+@Library('cicd-lib@5a17b66') _
 
-import python.VirtualEnvironment
 import python.VEnvManager
-import pytest.TestSession
-import pytest.TestGroup
+import python.VirtualEnvironment
 import pytest.PyTestManager
 import pytest.PyTestParams
+import pytest.TestGroup
+import pytest.TestSession
 import utils.BuildParamUtils
 
 def SW_NODE = "windows-slave"
@@ -14,35 +14,52 @@ def ECAT_NODE_LOCK = "test_execution_lock_ecat"
 def CAN_NODE = "canopen-test"
 def CAN_NODE_LOCK = "test_execution_lock_can"
 
-def LIN_DOCKER_IMAGE = "ingeniacontainers.azurecr.io/docker-python:1.6"
+def LIN_DOCKER_IMAGE = "ingeniacontainers.azurecr.io/docker-python:1.8"
 def WIN_DOCKER_IMAGE = "ingeniacontainers.azurecr.io/win-python-builder:1.9"
-def PUBLISHER_DOCKER_IMAGE = "ingeniacontainers.azurecr.io/publisher:1.8"
 
-def DEFAULT_PYTHON_VERSION = "3.9"
-def ALL_PYTHON_VERSIONS = ["3.9", "3.10", "3.11", "3.12"] as Set
-def PYTHON_VERSION_MIN = "3.9"
-def PYTHON_VERSION_MAX = "3.12"
+def WIN_DOCKER_TMP_PATH = "C:\\Users\\ContainerAdministrator\\ingenialink_python"
+def LIN_DOCKER_TMP_PATH = "/tmp/ingenialink_python"
+
+def DEFAULT_PYTHON_VERSION = "3.11"
+def ALL_PYTHON_VERSIONS = ["3.11", "3.12", "3.13", "3.14"] as Set
+def PYTHON_VERSION_MIN = "3.11"
+def PYTHON_VERSION_MAX = "3.14"
 def BRANCH_NAME_MASTER = "master"
 def DEFAULT_LOGGING_LEVEL = 'INFO'
 def DISTEXT_PROJECT_DIR = "doc/ingenialink-python"
+def GITHUB_SSH_CREDENTIALS_ID = 'GithubSSH'
 
+def withGithubCredentials = { Closure body ->
+    withCredentials([
+        sshUserPrivateKey(
+            credentialsId: GITHUB_SSH_CREDENTIALS_ID,
+            keyFileVariable: 'GITHUB_SSH_KEY'
+        )
+    ]) {
+        def sshKeyPath = env.GITHUB_SSH_KEY.replace('\\', '/')
+        withEnv([
+            // Use Jenkins' SSH key for GitHub and avoid prompts during clone.
+            "GIT_SSH_COMMAND=ssh -i \"${sshKeyPath}\" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no",
+            // Rewrite GitHub HTTPS dependency URLs to SSH so the key is used.
+            'GIT_CONFIG_COUNT=1',
+            'GIT_CONFIG_KEY_0=url.git@github.com:.insteadOf',
+            'GIT_CONFIG_VALUE_0=https://github.com/',
+            // Make Poetry use system Git, which honors the settings above.
+            'POETRY_SYSTEM_GIT_CLIENT=true',
+        ]) {
+            body()
+        }
+    }
+}
 
-@groovy.transform.Field
-List wheel_stashes = []
 
 /* List of markers that require hardware */
 def HARDWARE_MARKERS = ["ethernet", "ethercat", "canopen", "multislave", "fsoe", "eoe"]
 
-def reassignFilePermissions() {
-    if (isUnix()) {
-        sh 'chmod -R 777 .'
-    }
-}
-
 VEnvManager venvManager = new VEnvManager(
     pipeline: this,
     default_python_version: DEFAULT_PYTHON_VERSION,
-    poetry_default_install_command: "poetry sync --no-root --all-groups"
+    poetry_default_install_command: "poetry sync --all-groups"
 )
 
 PyTestManager testManager = new PyTestManager(pipeline: this, venvManager: venvManager)
@@ -50,9 +67,11 @@ PyTestManager testManager = new PyTestManager(pipeline: this, venvManager: venvM
 /* Define default base test sessions to be used/overridden in stages */
 TestSession TEST_SESSIONS = new TestSession(
     covPackageName: "ingenialink",
+    covFromSitePackages: false,
     startWiresharkTimeoutS: 10.0,
     importMode: "importlib",
-    setAttApiToken: true
+    setAttApiToken: true,
+    enableSetupCompatibilityCheck: true,
 )
 TestSession HW_TEST_SESSIONS = TEST_SESSIONS.override()
 TestGroup CAN_TESTS = testManager.createGroup("CAN_TEST_SESSIONS", HW_TEST_SESSIONS.override())
@@ -109,7 +128,13 @@ def pipelineParams = PyTestParams.pytestParams(this, currentBuild, [
         default: DEFAULT_LOGGING_LEVEL,
     ],
     wiresharkLoggingConfig: [
-        default: true,
+        default: PyTestParams.BooleanParameterDefault.TRUE_ONLY_ON_DEVELOP_BRANCH,
+    ],
+    timelineConfig: [
+        default: PyTestParams.BooleanParameterDefault.TRUE_ONLY_ON_DEVELOP_BRANCH,
+    ],
+    profilersConfig: [
+        default: PyTestParams.BooleanParameterDefault.TRUE_ONLY_ON_DEVELOP_BRANCH,
     ],
     checkStateScopeConfig: [
         default: 'session',
@@ -140,9 +165,20 @@ pipeline {
                 echo("${PyTestParams.configSummary(params, env, currentBuild)}")
             }
         }
-        stage("Set env") {
+        stage('Prepare test sessions') {
+            agent {
+                docker {
+                    label 'lin-worker'
+                    image LIN_DOCKER_IMAGE
+                }
+            }
+            environment {
+                VENV_WORKING_FOLDER = "${LIN_DOCKER_TMP_PATH}"
+            }
             steps {
                 script {
+                    cleanUntracked(excludePatterns: ['.venv*'])
+
                     // Determine which Python versions to run tests against based on branch and parameters
                     Set pythonVersions
                     if (env.BRANCH_NAME == 'master') {
@@ -171,7 +207,9 @@ pipeline {
                         checkStateScope: PyTestParams.readValue(params, 'checkStateScope'),
                         archiveData: "*",
                         testSelectionRepeatCount: PyTestParams.readValue(params, 'pytestRepeatCounts'),
-                        logLevel: PyTestParams.readValue(params, 'pytestLoggingLevel')
+                        logLevel: PyTestParams.readValue(params, 'pytestLoggingLevel'),
+                        useTimeline: PyTestParams.readValue(params, 'timeline', env, currentBuild),
+                        useProfilers: PyTestParams.readValue(params, 'profilers', env, currentBuild)
                     )
 
                     // Configure if ECAT and ETH sessions use Wireshark logging based on parameter
@@ -189,214 +227,119 @@ pipeline {
                     testManager.runPolicyTags = runPolicyTags
 
                     echo("Test sessions have been configured to run with the following base configuration:\n${TEST_SESSIONS.configSummary()}")
-                }
-            }
-        }
 
-        stage('Register manual test sessions') {
-            steps {
-                script {
-                    // Pcap tests run on the EtherCAT machine — add manually since they're not in rack_specifiers
+                    // Create a minimal virtual environment for specifier export and test collection
+                    venvManager.copyToWorkingFolder()
+                    withGithubCredentials {
+                        venvManager.createPoetryEnvironment()
+                    }
+
+                    // Export specifiers and populate TestGroup sessions (policy + uid-regex evaluated here).
+                    testManager.buildTestSessions("tests.setups.rack_specifiers")
+                    testManager.buildTestSessions("tests.setups.virtual_drive_specifier")
+
+                    if (env.BRANCH_NAME == 'develop' && BuildParamUtils.isBranchEventBuild(currentBuild)) {
+                        HW_TEST_SESSIONS.setAttributeInCascade(
+                            shouldRun: false,
+                            skipReason: 'Develop webhook/indexing builds do not run hardware tests',
+                        )
+                    }
+
+                    // Pcap tests run on the EtherCAT machine since they are not in rack_specifiers.
                     ECAT_TESTS.addSession(uid: "pcap", markers: "pcap", stageName: "Pcap Tests")
 
-                    // Linux pcap tests: runs pcap-marked tests that don't need hardware
+                    // Linux pcap tests: runs pcap-marked tests that do not need hardware.
                     LINUX_DOCKER_TESTS.addSession(
                         uid: "pcap",
                         markers: "pcap",
                         stageName: "Pcap Tests (Linux)")
 
-                    // Linux unit tests: everything that does not have a marker
+                    // Linux unit tests: everything that does not have a marker.
                     LINUX_DOCKER_TESTS.addSession(
                         uid: "no_pcap",
                         markers: PyTestManager.markersExcludeString(HARDWARE_MARKERS + ["virtual", "pcap", "no_pcap"]),
                         stageName: "Unit Tests (Linux)")
 
-                    // Windows unit tests: mirrors the ad-hoc session in Build Windows for dashboard visibility
+                    // Windows unit tests: mirrors the ad-hoc session in Build Windows for dashboard visibility.
                     WIN_DOCKER_TESTS.addSession(
                         uid: "no_pcap",
                         markers: PyTestManager.markersExcludeString(["virtual", "pcap"] + HARDWARE_MARKERS),
                         stageName: "Unit Tests (Windows)")
+
+                    testManager.echoTestGroupsSummary()
+                    testManager.collectTestsForDashboard()
+                    testManager.resolveSessions()
+                    testManager.calculateSelectionCoverage()
+                    testManager.generateTestDashboard()
                 }
             }
         }
 
-        stage('Build and publish') {
-            stages {
-                stage('Build') {
-                    parallel {
-                        stage('Build Windows') {
-                            agent {
-                                docker {
-                                    label SW_NODE
-                                    image WIN_DOCKER_IMAGE
+        stage('Build and Tests') {
+            parallel {
+                stage('Build Windows') {
+                    agent {
+                        docker {
+                            label SW_NODE
+                            image WIN_DOCKER_IMAGE
+                        }
+                    }
+                    environment {
+                        VENV_WORKING_FOLDER = "${WIN_DOCKER_TMP_PATH}"
+                    }
+                    stages {
+                        stage('Move workspace') {
+                            steps {
+                                script {
+                                    venvManager.copyToWorkingFolder()
                                 }
                             }
-                            environment {
-                                VENV_WORKING_FOLDER = "C:\\Users\\ContainerAdministrator\\ingenialink_python"
-                            }
-                            stages {
-                                stage('Move workspace') {
-                                    steps {
-                                        script {
-                                            bat "git clean -fdx"
-                                            venvManager.copyToWorkingFolder()
-                                        }
-                                    }
-                                }
-                                stage('Create virtual environments') {
-                                    steps {
-                                        script {
-                                            venvManager.createPoetryEnvironments(
-                                                pythonVersions: ALL_PYTHON_VERSIONS
-                                            )
-                                        }
-                                    }
-                                }
-                                stage('Build wheels') {
-                                    steps {
-                                        script {
-                                            venvManager.forEachEnvironment() { venv ->
-                                                venv.run("poetry run poe build-wheel")
-                                                venv.run("poetry run poe check-wheels")
-                                            }
-                                            venvManager.copyFromWorkingFolder("ingenialink/_version.py")
-                                            venvManager.copyFromWorkingFolder("dist/")
-
-                                        }
-                                    }
-                                }
-                                stage('Archive artifacts') {
-                                    steps {
-                                        archiveArtifacts(artifacts: "dist\\*", followSymlinks: false)
-                                        script {
-                                            stash_name = "publish_wheels-windows"
-                                            wheel_stashes.add(stash_name)
-                                            stash includes: "dist\\*", name: stash_name
-                                        }
+                        }
+                        stage('Create virtual environments') {
+                            steps {
+                                script {
+                                    withGithubCredentials {
+                                        venvManager.createPoetryEnvironments(
+                                            pythonVersions: venvManager.defaultVenvNamesToVersion(WIN_DOCKER_TESTS.baseTestSession.runInVirtualEnvs) + [DEFAULT_PYTHON_VERSION] as Set
+                                        )
                                     }
                                 }
                             }
                         }
-                        stage('Build Linux') {
-                            agent {
-                                docker {
-                                    label 'lin-worker'
-                                    image LIN_DOCKER_IMAGE
-                                    args '-u root:root'
+                        stage('Run Docker tests (Windows)') {
+                            when {
+                                expression {
+                                    WIN_DOCKER_TESTS.anyShouldRun()
                                 }
                             }
-                            environment {
-                                VENV_WORKING_FOLDER = "/tmp/ingenialink_python"
-                            }
-                            stages {
-                                // Uncomment when CICD is released: https://novantamotion.atlassian.net/browse/CIT-707
-                                // stage('Check Dependencies') {
-                                //     steps {
-                                //         script {
-                                //             sh "git clean -fdx"
-                                //             checkDependencies(excludeManagers: ['poetry:tests'])
-                                //         }
-                                //     }
-                                // }
-                                stage('Move workspace') {
-                                    steps {
-                                        script {
-                                            venvManager.copyToWorkingFolder()
-                                        }
-                                    }
-                                }
-                                stage('Create virtual environments') {
-                                    steps {
-                                        script {
-                                            venvManager.createPoetryEnvironments(
-                                                pythonVersions: ([DEFAULT_PYTHON_VERSION] as Set) + venvManager.defaultVenvNamesToVersion(TEST_SESSIONS.runInVirtualEnvs)
-                                            )
-                                        }
-                                    }
-                                }
-                                stage('Build wheels') {
-                                    steps {
-                                        script {
-                                            // Linux for now does not contain compiled code
-                                            // so building on one python version is enough
-                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
-                                                venv.run("poetry run poe build-wheel")
-                                                venv.run("poetry run poe check-wheels")
-                                            }
-                                            venvManager.copyFromWorkingFolder("dist/")
-                                        }
-                                    }
-                                }
-                                stage('Archive artifacts') {
-                                    steps {
-                                        archiveArtifacts(artifacts: "dist/*", followSymlinks: false)
-                                        script {
-                                            stash_name = "publish_wheels-linux"
-                                            wheel_stashes.add(stash_name)
-                                            stash includes: "dist/*", name: stash_name
-                                        }
-                                    }
-                                }
-                                stage('Make a static type analysis') {
-                                    steps {
-                                        script {
-                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
-                                                venv.run("poetry run poe type")
-                                            }
-                                        }
-                                    }
-                                }
-                                stage('Check formatting') {
-                                    steps {
-                                        script {
-                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
-                                                venv.run("poetry run poe format")
-                                            }
-                                        }
-                                    }
-                                }
-                                stage('Generate documentation') {
-                                    steps {
-                                        script {
-                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
-                                                venv.run("poetry run poe install-wheel")
-                                                venv.run("poetry run poe docs")
-                                            }
-                                            venvManager.copyFromWorkingFolder("_docs/")
-                                        }
-                                    }
-                                    post {
-                                        success {
-                                            archiveArtifacts artifacts: '_docs/**'
-                                            stash includes: '_docs/**', name: 'docs'
-                                        }
-                                    }
-                                }
-                            }
-                            post {
-                                always {
-                                    reassignFilePermissions()
+                            steps {
+                                script {
+                                    WIN_DOCKER_TESTS.runTestStages()
                                 }
                             }
                         }
                     }
                 }
-                stage('Prepare and resolve test sessions') {
+                stage('Linux Docker Tests and Documentation') {
                     agent {
                         docker {
                             label 'lin-worker'
                             image LIN_DOCKER_IMAGE
-                            args '-u root:root'
                         }
                     }
                     environment {
-                        VENV_WORKING_FOLDER = "/tmp/ingenialink_python"
+                        VENV_WORKING_FOLDER = "${LIN_DOCKER_TMP_PATH}"
                     }
                     stages {
-                        stage('Unstash Linux wheel') {
+                        stage('Check Dependencies') {
                             steps {
-                                sh "git clean -fdx"
-                                unstash 'publish_wheels-linux'
+                                script {
+                                    def excludeManagers = ['poetry:tests', 'git_submodules']
+                                    if (env.BRANCH_NAME != 'master' && !env.BRANCH_NAME.startsWith('release/')) {
+                                        excludeManagers.add('jenkins_shared_library')
+                                    }
+                                    checkDependencies(excludeManagers: excludeManagers)
+                                }
                             }
                         }
                         stage('Move workspace') {
@@ -409,79 +352,62 @@ pipeline {
                         stage('Create virtual environments') {
                             steps {
                                 script {
-                                    venvManager.createPoetryEnvironments(
-                                        pythonVersions: ([DEFAULT_PYTHON_VERSION] as Set) + venvManager.defaultVenvNamesToVersion(TEST_SESSIONS.runInVirtualEnvs)
-                                    )
-                                }
-                            }
-                        }
-                        stage('Prepare test sessions') {
-                            steps {
-                                script {
-                                    venvManager.forVirtualEnvs(TEST_SESSIONS.runInVirtualEnvs) { venv ->
-                                        venv.run("poetry run poe install-wheel")
-                                    }
-
-                                    // Export specifiers and populate TestGroup sessions (policy + uid-regex evaluated here).
-                                    testManager.buildTestSessions("tests.setups.rack_specifiers")
-                                    testManager.buildTestSessions("tests.setups.virtual_drive_specifier")
-
-                                    if (env.BRANCH_NAME == 'develop' && BuildParamUtils.isBranchEventBuild(currentBuild)) {
-                                        HW_TEST_SESSIONS.setAttributeInCascade(
-                                            shouldRun: false,
-                                            skipReason: 'Develop webhook/indexing builds do not run hardware tests',
+                                    withGithubCredentials {
+                                        venvManager.createPoetryEnvironments(
+                                            pythonVersions: venvManager.defaultVenvNamesToVersion(LINUX_DOCKER_TESTS.baseTestSession.runInVirtualEnvs) + [DEFAULT_PYTHON_VERSION] as Set
                                         )
                                     }
-
-                                    testManager.echoTestGroupsSummary()
-                                    testManager.collectTestsForDashboard()
-                                    testManager.generateTestDashboard()
                                 }
                             }
                         }
-                        stage('Resolve test sessions') {
+                        stage('Build wheels') {
                             steps {
                                 script {
-                                    testManager.resolveSessions(excludeGroups: [])
-                                }
-                            }
-                        }
-                    }
-                    post {
-                        always {
-                            reassignFilePermissions()
-                        }
-                    }
-                }
-                stage('Publish documentation') {
-                    when {
-                        beforeAgent true
-                        branch BRANCH_NAME_MASTER
-                    }
-                    agent {
-                        label 'lin-worker'
-                    }
-                    steps {
-                        unstash 'docs'
-                        publishDistExt('_docs', DISTEXT_PROJECT_DIR, true)
-                    }
-                }
-                stage('Publish wheels') {
-                    agent {
-                        docker {
-                            label 'lin-worker'
-                            image PUBLISHER_DOCKER_IMAGE
-                        }
-                    }
-                    stages {
-                        stage('Unstash')
-                        {
-                            steps {
-                                sh "git clean -fdx"
-                                script {
-                                    for (stash_name in wheel_stashes) {
-                                        unstash stash_name
+                                    venvManager.runInWorkingFolder("rm -rf dist")
+                                    venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                        venv.run("poetry run poe build")
                                     }
+                                    venvManager.copyFromWorkingFolder("dist/")
+                                }
+                                archiveArtifacts artifacts: "dist/*"
+                            }
+                        }
+                        stage('Make a static type analysis') {
+                            steps {
+                                script {
+                                    venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                        venv.run("poetry run poe type")
+                                    }
+                                }
+                            }
+                        }
+                        stage('Check formatting') {
+                            steps {
+                                script {
+                                    venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                        venv.run("poetry run poe format")
+                                    }
+                                }
+                            }
+                        }
+                        stage('Run Linux Docker tests') {
+                            when {
+                                expression { LINUX_DOCKER_TESTS.anyShouldRun() }
+                            }
+                            steps {
+                                script {
+                                    LINUX_DOCKER_TESTS.runTestStages()
+                                }
+                            }
+                        }
+                        stage('Generate documentation') {
+                            steps {
+                                script {
+                                    venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                        venv.run("poetry run poe docs")
+                                    }
+                                    venvManager.copyFromWorkingFolder("_docs/")
+                                    archiveArtifacts artifacts: '_docs/**'
                                 }
                             }
                         }
@@ -498,105 +424,12 @@ pipeline {
                                 publishPyPi('dist/*')
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        stage('Tests') {
-            parallel {
-                stage('Linux Docker tests') {
-                    when {
-                        beforeAgent true
-                        expression {
-                            LINUX_DOCKER_TESTS.anyShouldRun()
-                        }
-                    }
-                    agent {
-                        docker {
-                            label 'lin-worker'
-                            image LIN_DOCKER_IMAGE
-                            args '-u root:root'
-                        }
-                    }
-                    environment {
-                        VENV_WORKING_FOLDER = "/tmp/ingenialink_python"
-                    }
-                    stages {
-                        stage('Unstash') {
-                            steps {
-                                sh "git clean -fdx"
-                                unstash 'publish_wheels-linux'
-                                script {
-                                    venvManager.copyToWorkingFolder()
-                                }
+                        stage('Publish documentation') {
+                            when {
+                                branch BRANCH_NAME_MASTER
                             }
-                        }
-                        stage('Create virtual environments') {
                             steps {
-                                script {
-                                    venvManager.createPoetryEnvironments(
-                                        pythonVersions: ([DEFAULT_PYTHON_VERSION] as Set) + venvManager.defaultVenvNamesToVersion(TEST_SESSIONS.runInVirtualEnvs),
-                                        additionalCommands: ["poetry run poe install-wheel"]
-                                    )
-                                }
-                            }
-                        }
-                        stage('Run tests') {
-                            steps {
-                                script {
-                                    LINUX_DOCKER_TESTS.runTestStages()
-                                }
-                            }
-                        }
-                    }
-                    post {
-                        always {
-                            reassignFilePermissions()
-                        }
-                    }
-                }
-                stage('Windows Docker tests') {
-                    when {
-                        beforeAgent true
-                        expression {
-                            WIN_DOCKER_TESTS.anyShouldRun()
-                        }
-                    }
-                    agent {
-                        docker {
-                            label SW_NODE
-                            image WIN_DOCKER_IMAGE
-                        }
-                    }
-                    environment {
-                        VENV_WORKING_FOLDER = "C:\\Users\\ContainerAdministrator\\ingenialink_python"
-                    }
-                    stages {
-                        stage('Unstash') {
-                            steps {
-                                script {
-                                    bat "git clean -fdx"
-                                    unstash 'publish_wheels-windows'
-                                    venvManager.copyToWorkingFolder()
-                                }
-                            }
-                        }
-                        stage('Create virtual environments') {
-                            steps {
-                                script {
-                                    venvManager.createPoetryEnvironments(
-                                        pythonVersions: venvManager.defaultVenvNamesToVersion(TEST_SESSIONS.runInVirtualEnvs),
-                                        additionalCommands: ["poetry run poe install-wheel"]
-                                    )
-                                }
-                            }
-                        }
-                        stage('Run tests') {
-                            steps {
-                                script {
-                                    WIN_DOCKER_TESTS.runTestStages()
-                                }
+                                publishDistExt('_docs', DISTEXT_PROJECT_DIR, true)
                             }
                         }
                     }
@@ -616,24 +449,14 @@ pipeline {
                         label ECAT_NODE
                     }
                     stages {
-                        stage('Unstash')
-                        {
-                            steps {
-                                bat "git clean -fdx"
-                                script {
-                                    for (stash_name in wheel_stashes) {
-                                        unstash stash_name
-                                    }
-                                }
-                            }
-                        }
                         stage('Create virtual environments') {
                             steps {
                                 script {
-                                    venvManager.createPoetryEnvironments(
-                                        pythonVersions: venvManager.defaultVenvNamesToVersion(ECAT_TESTS.baseTestSession.runInVirtualEnvs),
-                                        additionalCommands: ["poetry run poe install-wheel"]
-                                    )
+                                    withGithubCredentials {
+                                        venvManager.createPoetryEnvironments(
+                                            pythonVersions: venvManager.defaultVenvNamesToVersion(ECAT_TESTS.baseTestSession.runInVirtualEnvs)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -661,24 +484,14 @@ pipeline {
                         label CAN_NODE
                     }
                     stages {
-                        stage('Unstash')
-                        {
-                            steps {
-                                bat "git clean -fdx"
-                                script {
-                                    for (stash_name in wheel_stashes) {
-                                        unstash stash_name
-                                    }
-                                }
-                            }
-                        }
                         stage('Create virtual environments') {
                             steps {
                                 script {
-                                    venvManager.createPoetryEnvironments(
-                                        pythonVersions: venvManager.defaultVenvNamesToVersion(HW_TEST_SESSIONS.runInVirtualEnvs),
-                                        additionalCommands: ["poetry run poe install-wheel"]
-                                    )
+                                    withGithubCredentials {
+                                        venvManager.createPoetryEnvironments(
+                                            pythonVersions: venvManager.defaultVenvNamesToVersion(HW_TEST_SESSIONS.runInVirtualEnvs)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -706,14 +519,11 @@ pipeline {
             }
             steps {
                 script {
-                    for (stash_name in wheel_stashes) {
-                        unstash stash_name
-                    }
                     def coverage_files = testManager.getCoverageFiles()
                     venvManager.copyToWorkingFolder()
-                    venvManager.createPoetryEnvironment(
-                        additionalCommands: ["poetry run poe install-wheel"]
-                    )
+                    withGithubCredentials {
+                        venvManager.createPoetryEnvironment()
+                    }
 
                     if (coverage_files) {
                         venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
@@ -731,4 +541,3 @@ pipeline {
         }
     }
 }
-
