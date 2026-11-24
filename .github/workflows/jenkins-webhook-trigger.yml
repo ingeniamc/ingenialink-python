@@ -1,44 +1,33 @@
 name: Jenkins webhook trigger
 
-# Acts as a GitHub push webhook for Jenkins: every branch and tag push POSTs
-# a GitHub-style push payload to the GitHub plugin endpoint, unauthenticated for now.
+# Forwards GitHub push, pull_request and delete events to the Jenkins GitHub plugin
+# endpoint unchanged, unauthenticated for now.
 on:
   push:
+  pull_request:
+  delete:
 
 permissions:
   contents: read
 
 jobs:
   trigger-jenkins:
-    # Branch deletions carry no commit for Jenkins to build.
-    if: ${{ !github.event.deleted }}
+    # Skips push events for branch deletions; the delete event covers those.
+    # Skips fork PRs: their workflow file comes from the fork, so it must not run on this runner.
+    if: >-
+      ${{ !github.event.deleted &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository) }}
     runs-on: [self-hosted, jenkins-trigger]
     steps:
-      - name: POST push event to Jenkins
+      - name: Forward event to Jenkins
         env:
           JENKINS_URL: http://jenkins.ingenia
         run: |
-          payload=$(python3 -c '
-          import json, os
-
-          repo = os.environ["GITHUB_REPOSITORY"]
-          owner, name = repo.split("/")
-          print(json.dumps({
-              "ref": os.environ["GITHUB_REF"],
-              "after": os.environ["GITHUB_SHA"],
-              "repository": {
-                  "full_name": repo,
-                  "name": name,
-                  "owner": {"login": owner},
-                  "html_url": "https://github.com/" + repo,
-              },
-              "pusher": {"name": os.environ["GITHUB_ACTOR"]},
-          }))
-          ')
-
+          # Sends the GitHub event payload as delivered, so Jenkins parses the same JSON as a real webhook.
           curl --fail --silent --show-error \
             --request POST \
             --header "Content-Type: application/json" \
-            --header "X-GitHub-Event: push" \
-            --data "$payload" \
+            --header "X-GitHub-Event: $GITHUB_EVENT_NAME" \
+            --data-binary "@$GITHUB_EVENT_PATH" \
             "${JENKINS_URL%/}/github-webhook/"
