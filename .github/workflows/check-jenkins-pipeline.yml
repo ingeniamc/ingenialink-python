@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: Renovate pull request number to inspect
+        description: Pull request number to inspect
         required: true
         type: number
 

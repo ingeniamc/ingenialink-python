@@ -25,3 +25,4 @@ jobs:
       author: "ingeniajenkins"
       label: "help wanted"
       assign-maintainer: true
+      comment: false
