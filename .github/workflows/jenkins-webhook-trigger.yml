@@ -1,0 +1,14 @@
+name: Jenkins webhook trigger
+
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+  delete:
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-jenkins:
+    uses: CeleraMotion/summit_drives_workflows/.github/workflows/forward-event-to-jenkins.yml@CIT-979-jenkins-event-forwarder
