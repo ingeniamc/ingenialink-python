@@ -1,7 +1,7 @@
 name: Jenkins webhook trigger
 
 # Acts as a GitHub push webhook for Jenkins: every branch and tag push POSTs
-# the ref to the Generic Webhook Trigger endpoint, unauthenticated for now.
+# a GitHub-style push payload to the GitHub plugin endpoint, unauthenticated for now.
 on:
   push:
 
@@ -18,7 +18,23 @@ jobs:
         env:
           JENKINS_URL: http://jenkins.ingenia
         run: |
-          payload=$(python3 -c 'import json, os; repo = os.environ["GITHUB_REPOSITORY"]; print(json.dumps({"ref": os.environ["GITHUB_REF"], "after": os.environ["GITHUB_SHA"], "repository": {"full_name": repo, "name": repo.split("/")[1], "html_url": "https://github.com/" + repo}, "pusher": {"name": os.environ["GITHUB_ACTOR"]}}))')
+          payload=$(python3 -c '
+          import json, os
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          owner, name = repo.split("/")
+          print(json.dumps({
+              "ref": os.environ["GITHUB_REF"],
+              "after": os.environ["GITHUB_SHA"],
+              "repository": {
+                  "full_name": repo,
+                  "name": name,
+                  "owner": {"login": owner},
+                  "html_url": "https://github.com/" + repo,
+              },
+              "pusher": {"name": os.environ["GITHUB_ACTOR"]},
+          }))
+          ')
 
           curl --fail --silent --show-error \
             --request POST \
