@@ -8,7 +8,29 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   trigger-jenkins:
-    uses: CeleraMotion/summit_drives_workflows/.github/workflows/forward-event-to-jenkins.yml@CIT-979-jenkins-event-forwarder
+    runs-on: [self-hosted, jenkins-trigger]
+    steps:
+      - name: Check for open pull request
+        id: pr
+        if: github.event_name == 'push' && github.event.deleted != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          open=$(curl -fsSG \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            --data-urlencode "state=open" \
+            --data-urlencode "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/pulls")
+          if [ "$open" != "[]" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Forward event to Jenkins
+        if: steps.pr.outputs.skip != 'true'
+        uses: CeleraMotion/summit_drives_workflows/.github/actions/forward-event-to-jenkins@CIT-979-jenkins-event-forwarder
