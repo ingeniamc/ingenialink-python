@@ -1,0 +1,28 @@
+name: Jenkins webhook trigger
+
+# Acts as a GitHub push webhook for Jenkins: every branch and tag push POSTs
+# the ref to the Generic Webhook Trigger endpoint, unauthenticated for now.
+on:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-jenkins:
+    # Branch deletions carry no commit for Jenkins to build.
+    if: ${{ !github.event.deleted }}
+    runs-on: [self-hosted, jenkins-trigger]
+    steps:
+      - name: POST push event to Jenkins
+        env:
+          JENKINS_URL: http://jenkins.ingenia
+        run: |
+          payload=$(python3 -c 'import json, os; repo = os.environ["GITHUB_REPOSITORY"]; print(json.dumps({"ref": os.environ["GITHUB_REF"], "after": os.environ["GITHUB_SHA"], "repository": {"full_name": repo, "name": repo.split("/")[1], "html_url": "https://github.com/" + repo}, "pusher": {"name": os.environ["GITHUB_ACTOR"]}}))')
+
+          curl --fail --silent --show-error \
+            --request POST \
+            --header "Content-Type: application/json" \
+            --header "X-GitHub-Event: push" \
+            --data "$payload" \
+            "${JENKINS_URL%/}/github-webhook/"
