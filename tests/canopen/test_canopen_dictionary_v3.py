@@ -1,10 +1,14 @@
+from xml.etree import ElementTree
+
 import pytest
 
 import tests.resources.canopen
+import tests.resources.ethernet
 from ingenialink import CanopenRegister
 from ingenialink.bitfield import BitField
 from ingenialink.canopen.dictionary import CanopenDictionaryV3
 from ingenialink.dictionary import CanOpenObjectType, Interface, SubnodeType
+from ingenialink.ethernet.dictionary import SDCPDictionaryV3
 from ingenialink.exceptions import ILDictionaryParseError
 
 SINGLE_AXIS_BASE_SUBNODES = {0: SubnodeType.COMMUNICATION, 1: SubnodeType.MOTION}
@@ -61,6 +65,45 @@ def test_read_dictionary_registers():
         assert expected_regs_per_subnode[subnode] == list(subnode_registers)
         for reg in subnode_registers.values():
             assert isinstance(reg, CanopenRegister)
+
+
+@pytest.mark.parametrize(
+    "dictionary_path, dictionary_class, device_element, register_id, axis",
+    [
+        (
+            tests.resources.canopen.TEST_DICT_CAN_V3,
+            CanopenDictionaryV3,
+            "CANDevice",
+            "DRV_DIAG_ERROR_LAST_COM",
+            0,
+        ),
+        (
+            tests.resources.ethernet.TEST_DICT_SDCP_v3,
+            SDCPDictionaryV3,
+            "ETH-SDCP",
+            "DRV_ID_PRODUCT_CODE",
+            1,
+        ),
+    ],
+)
+def test_read_canopen_subitem_tags(
+    tmp_path, dictionary_path, dictionary_class, device_element, register_id, axis
+):
+    """CAN and SDCP subitems preserve custom tags and support tag lookup."""
+    tree = ElementTree.parse(dictionary_path)
+    subitem = tree.find(f'.//{device_element}//Subitem[@id="{register_id}"]')
+    assert subitem is not None
+    tags_element = ElementTree.SubElement(subitem, "Tags")
+    ElementTree.SubElement(tags_element, "Tag").text = "vendor-extension"
+
+    dictionary_path = tmp_path / "tagged-canopen.xdf"
+    tree.write(dictionary_path, encoding="utf-8", xml_declaration=True)
+    dictionary = dictionary_class(dictionary_path.as_posix())
+
+    assert dictionary.has_tags
+    register = dictionary.registers(axis)[register_id]
+    assert register.tags == frozenset({"vendor-extension"})
+    assert list(dictionary.get_registers_by_tag("vendor-extension")) == [register]
 
 
 def test_read_dictionary_registers_multiaxis():
