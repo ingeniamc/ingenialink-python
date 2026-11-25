@@ -280,11 +280,12 @@ def test_tx_offset_zero_is_accepted(backend_factory: Callable[..., _Backend]) ->
 def test_tx_offset_leaving_guard_room_is_accepted(
     backend_factory: Callable[..., _Backend],
 ) -> None:
-    """Verify that the largest offset leaving a positive send window is accepted."""
+    """Test that the largest offset leaving a positive send window is accepted."""
     backend = backend_factory(
         COMMAND_SIZE,
         FEEDBACK_SIZE,
         CYCLE_PERIOD_NS,
+        # Leaves exactly 1 ns of send window once the guard is subtracted.
         tx_offset_ns=CYCLE_PERIOD_NS - TX_GUARD_NS - 1,
     )
 
@@ -292,6 +293,7 @@ def test_tx_offset_leaving_guard_room_is_accepted(
         assert backend.state == STATE_RUNNING
 
 
+# First value is the exact guard boundary; second is the largest offset below the period.
 @pytest.mark.parametrize(
     "tx_offset_ns",
     [CYCLE_PERIOD_NS - TX_GUARD_NS, CYCLE_PERIOD_NS - 1],
@@ -300,7 +302,7 @@ def test_tx_offset_without_guard_room_is_rejected_at_create(
     backend_factory: Callable[..., _Backend],
     tx_offset_ns: int,
 ) -> None:
-    """Verify that an offset with an empty send window is rejected at create."""
+    """Test that an offset with an empty send window is rejected when the backend is created."""
     backend = backend_factory(
         COMMAND_SIZE,
         FEEDBACK_SIZE,

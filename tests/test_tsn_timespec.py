@@ -356,23 +356,29 @@ def test_advance_deadline_rejects_saturated_difference_and_preserves_outputs(
 
 
 def test_send_limit_leaves_guard_before_next_tick(timespec_library: ctypes.CDLL) -> None:
+    """Test that the send limit keeps the guard before the next tick."""
     assert timespec_library.tsn_timespec_send_limit_ns(1_000_000, 0, 300_000) == 700_000
 
 
 def test_send_limit_is_zero_when_offset_and_guard_fill_period(
     timespec_library: ctypes.CDLL,
 ) -> None:
+    """Test that the send limit is zero when the offset and guard fill the period."""
+    # 700 us offset plus 300 us guard equals the 1 ms period, so no send window remains.
     assert timespec_library.tsn_timespec_send_limit_ns(1_000_000, 700_000, 300_000) == 0
 
 
 def test_send_limit_is_zero_without_overflow_when_sum_exceeds_period(
     timespec_library: ctypes.CDLL,
 ) -> None:
+    """Test that an oversized offset and guard give a zero send limit without overflow."""
+    # 2**63 + 2**63 wraps to 0 in uint64, so a naive sum would look like a valid limit.
     huge = 2**63
     assert timespec_library.tsn_timespec_send_limit_ns(1_000_000, huge, huge) == 0
 
 
-def test_send_is_late_at_and_past_limit(timespec_library: ctypes.CDLL) -> None:
+def test_send_is_late_only_past_limit(timespec_library: ctypes.CDLL) -> None:
+    """Test that a send is late only when it starts after the limit."""
     deadline = _ts(0, 0)
     limit = 700_000
     assert not timespec_library.tsn_timespec_send_is_late(
@@ -387,6 +393,7 @@ def test_send_is_late_at_and_past_limit(timespec_library: ctypes.CDLL) -> None:
 
 
 def test_send_is_late_with_zero_limit_only_after_deadline(timespec_library: ctypes.CDLL) -> None:
+    """Test that with no send window a send is late only after its deadline."""
     deadline = _ts(3, 500)
     assert not timespec_library.tsn_timespec_send_is_late(
         ctypes.byref(deadline), ctypes.byref(_ts(3, 500)), 0
@@ -397,7 +404,9 @@ def test_send_is_late_with_zero_limit_only_after_deadline(timespec_library: ctyp
 
 
 def test_send_is_late_across_second_boundary(timespec_library: ctypes.CDLL) -> None:
+    """Test that the lateness check handles a deadline in the previous second."""
     deadline = _ts(5, 999_999_900)
+    # now is exactly 200 ns after the deadline, across the second boundary.
     now = _ts(6, 100)
     assert not timespec_library.tsn_timespec_send_is_late(
         ctypes.byref(deadline), ctypes.byref(now), 200
