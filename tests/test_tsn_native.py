@@ -41,6 +41,7 @@ SESSION_LEAK_ROUNDS = 20
 REJECTED_BURST_COUNT = 5
 TIMEOUT_WINDOW_CYCLES = 3
 TX_OFFSET_NS = 300_000
+TX_GUARD_NS = 300_000
 # Loopback arrival is timestamped after recv(); integration tolerance, not a TX bound.
 PHASE_TOLERANCE_NS = CYCLE_PERIOD_NS // 2
 GRID_SAMPLE_COUNT = 5
@@ -276,19 +277,41 @@ def test_tx_offset_zero_is_accepted(backend_factory: Callable[..., _Backend]) ->
         assert backend.state == STATE_RUNNING
 
 
-def test_tx_offset_one_less_than_cycle_period_is_accepted(
+def test_tx_offset_leaving_guard_room_is_accepted(
     backend_factory: Callable[..., _Backend],
 ) -> None:
-    """Verify that the largest valid TX offset, cycle_period_ns - 1, is accepted."""
+    """Test that the largest offset leaving a positive send window is accepted."""
     backend = backend_factory(
         COMMAND_SIZE,
         FEEDBACK_SIZE,
         CYCLE_PERIOD_NS,
-        tx_offset_ns=CYCLE_PERIOD_NS - 1,
+        # Leaves exactly 1 ns of send window once the guard is subtracted.
+        tx_offset_ns=CYCLE_PERIOD_NS - TX_GUARD_NS - 1,
     )
 
     with backend.running(bytes(COMMAND_SIZE)):
         assert backend.state == STATE_RUNNING
+
+
+# First value is the exact guard boundary; second is the largest offset below the period.
+@pytest.mark.parametrize(
+    "tx_offset_ns",
+    [CYCLE_PERIOD_NS - TX_GUARD_NS, CYCLE_PERIOD_NS - 1],
+)
+def test_tx_offset_without_guard_room_is_rejected_at_create(
+    backend_factory: Callable[..., _Backend],
+    tx_offset_ns: int,
+) -> None:
+    """Test that an offset with an empty send window is rejected when the backend is created."""
+    backend = backend_factory(
+        COMMAND_SIZE,
+        FEEDBACK_SIZE,
+        CYCLE_PERIOD_NS,
+        tx_offset_ns=tx_offset_ns,
+    )
+
+    with pytest.raises(ValueError), backend.running(bytes(COMMAND_SIZE)):
+        pass
 
 
 @pytest.mark.parametrize(
