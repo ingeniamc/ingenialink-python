@@ -1,4 +1,4 @@
-@Library('cicd-lib@b6ed6363af505a55516de1bd51d292d47a488a51') _
+@Library('cicd-lib@48725d023822e330f1b0f5b8aa8aab2fe66ba6f6') _
 
 import python.VEnvManager
 import python.VirtualEnvironment

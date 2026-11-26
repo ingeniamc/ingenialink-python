@@ -32,7 +32,9 @@ from ingenialink.utils._utils import convert_bytes_to_dtype
 from tests.conftest import refresh_registers_for_test_rollback
 
 if TYPE_CHECKING:
-    from summit_testing_framework.environment import Environment
+    from summit_testing_framework.setups.environment_control import (
+        DriveEnvironmentController as Environment,
+    )
 
 
 MONITORING_CH_DATA_SIZE = 4
@@ -313,9 +315,7 @@ def test_store_parameters_timed_recovery(servo, environment: "Environment", mock
 
     assert servo.read(user_over_voltage_register) == new_user_over_voltage_value
 
-    drives_reconnected = environment.power_cycle(
-        wait_for_drives=False, reconnect_drives=True, reconnect_timeout=20
-    )
+    drives_reconnected = environment.power_cycle(reconnect_drives=True, reconnect_timeout=20)
     assert drives_reconnected is True, "The drive is unresponsive after the recovery timeout."
 
     assert servo.read(user_over_voltage_register) == new_user_over_voltage_value
@@ -347,9 +347,7 @@ def test_store_parameters_polling_status(servo, environment: "Environment", mock
     # Assert the polling-based recovery path was invoked
     polling_status_spy.assert_called_once()
 
-    drives_reconnected = environment.power_cycle(
-        wait_for_drives=False, reconnect_drives=True, reconnect_timeout=20
-    )
+    drives_reconnected = environment.power_cycle(reconnect_drives=True, reconnect_timeout=20)
     assert drives_reconnected is True, "The drive is unresponsive after the recovery timeout."
 
     assert servo.read(user_over_voltage_register) == new_user_over_voltage_value
@@ -368,9 +366,7 @@ def test_store_safe_parameters(servo, environment: "Environment") -> None:
     # Store the parameters
     servo.store_parameters()
     # Power cycle the drive
-    drives_reconnected = environment.power_cycle(
-        wait_for_drives=False, reconnect_drives=True, reconnect_timeout=20
-    )
+    drives_reconnected = environment.power_cycle(reconnect_drives=True, reconnect_timeout=20)
     assert drives_reconnected is True, "The drive is unresponsive after the recovery timeout."
     # Verify that the value is retained after power cycling
     assert servo.read(ss1_time_to_sto_register) == new_register_value
@@ -395,9 +391,7 @@ def test_restore_parameters(servo, environment: "Environment") -> None:
 
     assert servo.read(user_over_voltage_register) == new_user_over_voltage_value
 
-    drives_reconnected = environment.power_cycle(
-        wait_for_drives=False, reconnect_drives=True, reconnect_timeout=20
-    )
+    drives_reconnected = environment.power_cycle(reconnect_drives=True, reconnect_timeout=20)
     assert drives_reconnected is True, "The drive is unresponsive after the recovery timeout."
 
     assert servo.read(user_over_voltage_register) != new_user_over_voltage_value
@@ -416,9 +410,7 @@ def test_restore_safe_parameters(servo, environment: "Environment") -> None:
     # Restore parameters
     servo.restore_parameters()
     # Power cycle the drive
-    drives_reconnected = environment.power_cycle(
-        wait_for_drives=False, reconnect_drives=True, reconnect_timeout=20
-    )
+    drives_reconnected = environment.power_cycle(reconnect_drives=True, reconnect_timeout=20)
     assert drives_reconnected is True, "The drive is unresponsive after the recovery timeout."
     # Verify that the value is restored to the default value after power cycling
     assert servo.read(ss1_time_to_sto_register) != new_register_value
