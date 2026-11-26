@@ -289,9 +289,6 @@ class TPDOMapItem(PDOMapItem):
     )
 
 
-PDO_MAP_TYPE = TypeVar("PDO_MAP_TYPE", bound="PDOMap")
-
-
 class PDOMap:
     """Abstract class that contains PDO mapping information."""
 
