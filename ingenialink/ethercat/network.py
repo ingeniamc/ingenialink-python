@@ -326,8 +326,10 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
     @property
     @override
     def pdo_servos(self) -> list[EthercatServo]:
-        """Servos of the active EtherCAT group that take part in the PDO exchange."""
-        return list(self._active_slave_group.servos)
+        """Servos of the active EtherCAT group, or all connected servos when the group is empty."""
+        if self._active_slave_group.servos:
+            return list(self._active_slave_group.servos)
+        return list(self.servos)
 
     @override
     def activate_pdos(

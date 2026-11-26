@@ -556,11 +556,12 @@ def test_activate_pdos_forwards_slave_group(mocker: "MockerFixture") -> None:
 @pytest.mark.pcap
 @pytest.mark.usefixtures(pysoem_mock_network.__name__)
 def test_pdo_servos_follow_active_group(mocker: "MockerFixture") -> None:
-    """Test that pdo_servos exposes only the servos of the group configured on the bus."""
+    """Test that pdo_servos exposes the active group servos, or all connected servos without one."""
     net = EthercatNetwork("dummy_ifname")
     selected_servo = mocker.Mock(slave_id=2)
-    net.servos = [mocker.Mock(slave_id=1), selected_servo]
-    assert net.pdo_servos == []
+    other_servo = mocker.Mock(slave_id=1)
+    net.servos = [other_servo, selected_servo]
+    assert net.pdo_servos == [other_servo, selected_servo]
 
     net._active_slave_group = EthercatSlaveGroup([selected_servo], group_id=1)
 
@@ -816,6 +817,7 @@ def test_start_pdos_validates_rpdo_data_before_state_transition(
 def test_ethercat_servo_validates_each_rpdo_map(
     mocker: "MockerFixture", den_net_e_2_9_1_xdf_v3: str
 ) -> None:
+    """Validate the output data of every configured RPDO map."""
     net = EthercatNetwork("dummy_ifname")
     servo = net.connect_to_slave(slave_id=1, dictionary=den_net_e_2_9_1_xdf_v3)
     first_map = mocker.Mock()

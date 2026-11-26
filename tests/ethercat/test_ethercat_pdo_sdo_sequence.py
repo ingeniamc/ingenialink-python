@@ -7,12 +7,12 @@ refactor of the PDO code path must keep the EtherCAT behaviour unchanged.
 import inspect
 from unittest.mock import MagicMock
 
-import pysoem
 import pytest
 
 import tests.resources.ethercat
 from ingenialink.ethercat.register import EthercatRegister
 from ingenialink.ethercat.servo import EthercatServo
+from ingenialink.ethercat.state import SlaveState
 from ingenialink.exceptions import ILEcatStateError
 from ingenialink.pdo import RPDOMap, TPDOMap
 from ingenialink.utils._utils import dtype_length_bits
@@ -64,7 +64,7 @@ def slave():
         The slave double.
     """
     slave = MagicMock()
-    slave.state_check.return_value = pysoem.PREOP_STATE
+    slave.state_check.return_value = SlaveState.PREOP_STATE.value
     slave.writes = []
     slave.sdo_write.side_effect = lambda idx, subidx, data, ca, **_kwargs: slave.writes.append((
         idx,
@@ -172,7 +172,7 @@ class TestMapPdos:
 
     def test_map_outside_preop_raises_and_writes_nothing(self, configured_servo, slave) -> None:
         """Test that mapping outside PREOP raises and performs no SDO writes."""
-        slave.state_check.return_value = pysoem.OP_STATE
+        slave.state_check.return_value = SlaveState.OP_STATE.value
 
         with pytest.raises(ILEcatStateError):
             configured_servo.map_pdos(1)
