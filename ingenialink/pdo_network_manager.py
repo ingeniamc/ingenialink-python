@@ -1,39 +1,41 @@
 import threading
 import time
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Callable, Optional
 
 import ingenialogger
 
-from ingenialink.exceptions import ILError, ILWrongWorkingCountError
+from ingenialink.exceptions import ILError, ILPDOExchangeError, ILWrongWorkingCountError
 from ingenialink.utils.event import create_event
 
 if TYPE_CHECKING:
-    from ingenialink.ethercat.network import EthercatNetwork
-    from ingenialink.ethercat.slave_group import EthercatSlaveGroup
+    from collections.abc import Sequence
+
+    from ingenialink.pdo import PDOServo
+
+logger = ingenialogger.get_logger(__name__)
 
 
 class PDONetworkManager:
     """Manage all the PDO functionalities.
 
     Args:
-        net: Ethercat network.
+        net: Network whose servos exchange process data.
     """
-
-    __SAFE_RPDO_UID: str = "ETG_COMMS_RPDO_MAP256"
-    __SAFE_TPDO_UID: str = "ETG_COMMS_TPDO_MAP256"
 
     class ProcessDataThread(threading.Thread):
         """Manage the PDO exchange.
 
         Args:
-            net: The EthercatNetwork instance where the PDOs will be active.
+            net: The PDONetwork instance where the PDOs will be active.
             refresh_rate: Determines how often (seconds) the PDO values will be updated.
             watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
              to the refresh rate.
             notify_send_process_data: Callback to notify when process data is about to be sent.
             notify_receive_process_data: Callback to notify when process data is received.
             notify_exceptions: Callback to notify when an exception is raised.
-            group: Connected EtherCAT servos included in the PDO exchange.
+            servos: Servos whose PDO watchdog is configured before the exchange starts.
+            start_pdos: Callable that starts the network PDOs before the first exchange.
 
         Raises:
             ValueError: If the provided refresh rate is unfeasible.
@@ -49,13 +51,14 @@ class PDONetworkManager:
 
         def __init__(
             self,
-            net: "EthercatNetwork",
+            net: "PDONetwork",
             refresh_rate: Optional[float],
             watchdog_timeout: Optional[float],
             notify_send_process_data: Callable[[], None],
             notify_receive_process_data: Callable[[], None],
             notify_exceptions: Callable[[ILError], None],
-            group: Optional["EthercatSlaveGroup"] = None,
+            servos: "Sequence[PDOServo]",
+            start_pdos: Callable[[], None],
         ) -> None:
             super().__init__()
 
@@ -71,7 +74,8 @@ class PDONetworkManager:
             self._notify_send_process_data = notify_send_process_data
             self._notify_receive_process_data = notify_receive_process_data
             self._notify_exceptions = notify_exceptions
-            self._group = group
+            self._servos = servos
+            self._start_pdos = start_pdos
             self._pd_thread_stop_event = threading.Event()
 
         def run(self) -> None:
@@ -81,6 +85,11 @@ class PDONetworkManager:
             except ILError as e:
                 self._notify_exceptions(e)
                 return
+            except Exception as e:
+                self._notify_exceptions(
+                    ILError(f"Could not set the PDO watchdog due to exception: {e}")
+                )
+                return
             first_iteration = True
             iteration_duration: float = -1
             while not self._pd_thread_stop_event.is_set():
@@ -88,11 +97,11 @@ class PDONetworkManager:
                 self._notify_send_process_data()
                 try:
                     if first_iteration:
-                        self._net.pdo_manager._start_network_pdos(self._group)
+                        self._net.pdo_manager._start_network_pdos(self._start_pdos)
                         first_iteration = False
                     else:
                         self._net.send_receive_processdata(self._refresh_rate)
-                except ILWrongWorkingCountError as il_error:
+                except (ILPDOExchangeError, ILWrongWorkingCountError) as il_error:
                     self._pd_thread_stop_event.set()
                     duration_error = (
                         (
@@ -107,10 +116,13 @@ class PDONetworkManager:
                         )
                         else ""
                     )
+                    error_kind = (
+                        " (wrong working count)"
+                        if isinstance(il_error, ILWrongWorkingCountError)
+                        else ""
+                    )
                     self._notify_exceptions(
-                        ILError(
-                            f"PDO exchange error (wrong working count): {il_error} {duration_error}"
-                        )
+                        ILError(f"PDO exchange error{error_kind}: {il_error} {duration_error}")
                     )
                     # stop_pdos() will be indirectly called through _pdo_thread_exception_handler
                 except Exception as il_error:
@@ -163,28 +175,36 @@ class PDONetworkManager:
                 is_watchdog_timeout_manually_set = False
             else:
                 is_watchdog_timeout_manually_set = True
-            try:
-                servos = self._group.servos if self._group is not None else self._net.servos
-                for servo in servos:
+            is_watchdog_supported = False
+            for servo in self._servos:
+                try:
                     servo.set_pdo_watchdog_time(self._watchdog_timeout)
-            except AttributeError as e:
-                max_pdo_watchdog_s = servo.get_max_pdo_watchdog_time()
-                if is_watchdog_timeout_manually_set:
-                    error_msg = (
-                        "The watchdog timeout is too high. "
-                        f"The max watchdog timeout is {max_pdo_watchdog_s} s."
-                    )
-                else:
-                    max_sampling_time_s = max_pdo_watchdog_s / self.PDO_WATCHDOG_INCREMENT_FACTOR
-                    error_msg = (
-                        "The sampling time is too high. "
-                        f"The max sampling time is {max_sampling_time_s} s."
-                    )
-                raise ILError(error_msg) from e
+                except NotImplementedError:  # noqa: PERF203
+                    logger.warning("The PDO watchdog is not supported by a connected servo.")
+                    continue
+                except AttributeError as e:
+                    max_pdo_watchdog_s = servo.get_max_pdo_watchdog_time()
+                    if is_watchdog_timeout_manually_set:
+                        error_msg = (
+                            "The watchdog timeout is too high. "
+                            f"The max watchdog timeout is {max_pdo_watchdog_s} s."
+                        )
+                    else:
+                        max_sampling_time_s = (
+                            max_pdo_watchdog_s / self.PDO_WATCHDOG_INCREMENT_FACTOR
+                        )
+                        error_msg = (
+                            "The sampling time is too high. "
+                            f"The max sampling time is {max_sampling_time_s} s."
+                        )
+                    raise ILError(error_msg) from e
+                is_watchdog_supported = True
+            if not is_watchdog_supported:
+                self._watchdog_timeout = None
 
-    def __init__(self, net: "EthercatNetwork") -> None:
+    def __init__(self, net: "PDONetwork") -> None:
         self._net = net
-        self.logger = ingenialogger.get_logger(__name__)
+        self.logger = logger
         self._pdo_thread: Optional[PDONetworkManager.ProcessDataThread] = None
         self._is_starting_pdos = False
         self._pdo_send_observers: list[Callable[[], None]] = []
@@ -196,15 +216,15 @@ class PDONetworkManager:
         """Check whether the manager is performing its initial PDO setup."""
         return self._is_starting_pdos
 
-    def _start_network_pdos(self, group: Optional["EthercatSlaveGroup"] = None) -> None:
+    def _start_network_pdos(self, start_pdos: Callable[[], None]) -> None:
         """Start network PDOs while marking the manager's initial setup window.
 
         Args:
-            group: Connected EtherCAT servos included in the PDO exchange.
+            start_pdos: Callable that starts the network PDOs.
         """
         self._is_starting_pdos = True
         try:
-            self._net.start_pdos(group=group)
+            start_pdos()
         finally:
             self._is_starting_pdos = False
 
@@ -213,23 +233,15 @@ class PDONetworkManager:
 
         If there are no safe drives connected to the network, it also returns True.
         """
-        for servo in self._net.servos:
-            if not servo.dictionary.is_safe:
-                continue
-            safe_rpdo_idx = servo.dictionary.get_object(self.__SAFE_RPDO_UID, subnode=1).idx
-            if servo._rpdo_maps.get(safe_rpdo_idx, None) is None:
-                return False
-            safe_tpdo_idx = servo.dictionary.get_object(self.__SAFE_TPDO_UID, subnode=1).idx
-            if servo._tpdo_maps.get(safe_tpdo_idx, None) is None:
-                return False
-        return True
+        return all(servo.check_safe_pdo_configuration() for servo in self._net.pdo_servos)
 
     def start_pdos(
         self,
         refresh_rate: Optional[float] = None,
         watchdog_timeout: Optional[float] = None,
         *,
-        group: Optional["EthercatSlaveGroup"] = None,
+        servos: "Sequence[PDOServo]",
+        start_pdos: Callable[[], None],
     ) -> None:
         """Start the PDO exchange process.
 
@@ -237,7 +249,8 @@ class PDONetworkManager:
             refresh_rate: Determines how often (seconds) the PDO values will be updated.
             watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
              to the refresh rate.
-            group: Connected EtherCAT servos included in the process-data exchange.
+            servos: Servos whose PDO watchdog is configured before the exchange starts.
+            start_pdos: Callable that starts the network PDOs before the first exchange.
 
         Raises:
             ILError: If the PDOs are already active.
@@ -245,8 +258,6 @@ class PDONetworkManager:
         if self._pdo_thread is not None:
             self.stop_pdos()
             raise ILError("PDOs are already active.")
-        if group is not None:
-            self._net.validate_slave_group(group)
         self._pdo_thread = self.ProcessDataThread(
             net=self._net,
             refresh_rate=refresh_rate,
@@ -254,7 +265,8 @@ class PDONetworkManager:
             notify_send_process_data=self._notify_send_process_data,
             notify_receive_process_data=self._notify_receive_process_data,
             notify_exceptions=self._notify_exceptions,
-            group=group,
+            servos=servos,
+            start_pdos=start_pdos,
         )
         self._pdo_thread.start()
 
@@ -368,3 +380,147 @@ class PDONetworkManager:
         self.logger.error(exc)
         self._pdo_exception_publisher.notify(exc)
         self._pdo_thread = None  # If there has been an error, remove the pdo thread reference
+
+
+class PDONetwork(ABC):
+    """Base class for networks whose servos exchange process data."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pdo_manager = PDONetworkManager(self)
+        self._exceptions_in_thread: int = 0
+        self._pdo_manager.subscribe_to_exceptions(self._pdo_thread_exception_handler)
+        self._pdo_thread_status_observers: list[Callable[[bool], None]] = []
+
+    @property
+    @abstractmethod
+    def pdo_servos(self) -> "Sequence[PDOServo]":
+        """Servos that can take part in the PDO exchange."""
+
+    @abstractmethod
+    def start_pdos(self) -> None:
+        """Start the process-data exchange."""
+
+    @abstractmethod
+    def stop_pdos(self) -> None:
+        """Stop the process-data exchange.
+
+        It can be called even if start_pdos has not finished.
+        """
+
+    @abstractmethod
+    def send_receive_processdata(self, timeout: float) -> None:
+        """Send and receive process data.
+
+        Args:
+            timeout: Maximum time, in seconds, to wait for the exchange.
+        """
+
+    @property
+    def pdo_manager(self) -> PDONetworkManager:
+        """The PDO manager."""
+        return self._pdo_manager
+
+    def subscribe_to_pdo_thread_status(self, callback: Callable[[bool], None]) -> None:
+        """Subscribe be notified when the PDO process data thread status changes.
+
+        Args:
+            callback: Callback function.
+        """
+        if callback in self._pdo_thread_status_observers:
+            return
+        self._pdo_thread_status_observers.append(callback)
+
+    def unsubscribe_from_pdo_thread_status(self, callback: Callable[[bool], None]) -> None:
+        """Unsubscribe from PDO thread status changes.
+
+        Args:
+            callback: Callback function.
+        """
+        if callback in self._pdo_thread_status_observers:
+            self._pdo_thread_status_observers.remove(callback)
+
+    def activate_pdos(
+        self,
+        refresh_rate: Optional[float] = None,
+        watchdog_timeout: Optional[float] = None,
+    ) -> None:
+        """Start PDOs and notify the status to the observers.
+
+        Args:
+            refresh_rate: Determines how often (seconds) the PDO values will be updated.
+            watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
+                to the refresh rate.
+        """
+        self._activate_pdos_with(
+            refresh_rate,
+            watchdog_timeout,
+            servos=self.pdo_servos,
+            start_pdos=self.start_pdos,
+        )
+
+    def _activate_pdos_with(
+        self,
+        refresh_rate: Optional[float],
+        watchdog_timeout: Optional[float],
+        *,
+        servos: "Sequence[PDOServo]",
+        start_pdos: Callable[[], None],
+    ) -> None:
+        """Start PDOs for the given servos and notify the status to the observers.
+
+        Args:
+            refresh_rate: Determines how often (seconds) the PDO values will be updated.
+            watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
+                to the refresh rate.
+            servos: Servos taking part in the process-data exchange.
+            start_pdos: Callable that starts the network PDOs before the first exchange.
+        """
+        n_exceptions = self._exceptions_in_thread
+        self.pdo_manager.start_pdos(
+            refresh_rate=refresh_rate,
+            watchdog_timeout=watchdog_timeout,
+            servos=servos,
+            start_pdos=start_pdos,
+        )
+        # Make sure that there were no exceptions while starting the PDOs to notify activation
+        if self._exceptions_in_thread == n_exceptions:
+            self._notify_pdo_thread_status(True)
+        else:
+            logger.error("There was an exception starting the PDOs, they have not been activated.")
+
+    def deactivate_pdos(self) -> None:
+        """Stop PDOs and notify the status to the observers."""
+        n_exceptions = self._exceptions_in_thread
+        self.pdo_manager.stop_pdos()
+        # Make sure that there were no exceptions while stopping the PDOs to notify deactivation
+        if self._exceptions_in_thread == n_exceptions:
+            self._notify_pdo_thread_status(False)
+        else:
+            logger.error(
+                "There was an exception stopping the PDOs, they have not been deactivated."
+            )
+
+    def _pdo_thread_exception_handler(self, exc: Exception) -> None:
+        """Callback method for the PDO thread exceptions.
+
+        If an exception occurs during the PDO exchange, the servos are set to PreOp state.
+
+        Args:
+            exc: The exception that occurred.
+        """
+        self._exceptions_in_thread += 1
+        logger.error(f"An exception occurred during the PDO exchange: {exc}")
+        # Deactivate the PDOs - PDOs will be deactivated for all servos in the network
+        if self.pdo_manager.is_active:
+            self.deactivate_pdos()
+        self._notify_pdo_thread_status(False)
+
+    def _notify_pdo_thread_status(self, status: bool) -> None:
+        """Notify changes in PDO thread status.
+
+        Args:
+            status: New status of the PDO thread. True if the PDO thread is active, False otherwise.
+        """
+        for callback in self._pdo_thread_status_observers:
+            callback(status)
