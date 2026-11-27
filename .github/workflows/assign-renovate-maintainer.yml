@@ -1,0 +1,17 @@
+name: Assign Renovate maintainer
+
+on:
+  pull_request:
+    types:
+      - opened
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  assign-maintainer:
+    if: github.event.pull_request.user.login == 'ingeniajenkins'
+    uses: CeleraMotion/summit_drives_workflows/.github/workflows/assign-pr-maintainer.yml@5e54bf855367a30b5dede4a5e1fd303ab3d9fc2e
+    with:
+      pr-number: ${{ github.event.pull_request.number }}
