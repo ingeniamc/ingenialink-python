@@ -572,11 +572,11 @@ def test_pdo_servos_follow_active_group(mocker: "MockerFixture") -> None:
 
 @pytest.mark.pcap
 @pytest.mark.usefixtures(pysoem_mock_network.__name__)
-def test_activate_pdos_without_group_uses_only_servos_with_pdos(
+def test_activate_pdos_without_group_manages_all_servos_but_activates_mapped_servos(
     mocker: "MockerFixture",
 ) -> None:
-    """Test that activate_pdos without a group uses only the connected servos with PDOs for
-    both the active group and the servos passed to the PDO manager."""
+    """Test that activate_pdos without a group gives the PDO manager all the connected servos,
+    while the active group only contains the servos with PDOs."""
     net = EthercatNetwork("dummy_ifname")
     start_mock = mocker.patch.object(net.pdo_manager, "start_pdos")
     mocker.patch.object(net, "_notify_pdo_thread_status")
@@ -586,7 +586,7 @@ def test_activate_pdos_without_group_uses_only_servos_with_pdos(
 
     net.activate_pdos(refresh_rate=0.5)
 
-    assert start_mock.call_args.kwargs["servos"] == (mapped_servo,)
+    assert start_mock.call_args.kwargs["servos"] == [mapped_servo, unmapped_servo]
     assert net._active_slave_group.servos == (mapped_servo,)
     net.close_ecat_master()
 
