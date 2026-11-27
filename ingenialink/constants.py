@@ -42,6 +42,8 @@ data_type_size = {
 
 CAN_MAX_WRITE_SIZE = 512
 ETH_MAX_WRITE_SIZE = 512
+# Size of the DIST_DATA_VALUE register (byteArray512): the most each disturbance write carries
+SDCP_MAX_WRITE_SIZE = 512
 ETH_BUF_SIZE = 1024
 
 CANOPEN_ADDRESS_OFFSET = 0x2000

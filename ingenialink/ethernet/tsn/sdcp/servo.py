@@ -3,6 +3,7 @@
 from threading import Lock
 from typing import Any, Callable, Optional
 
+from ingenialink.constants import SDCP_MAX_WRITE_SIZE
 from ingenialink.dictionary import Interface
 from ingenialink.ethernet.register import SDCPRegister
 from ingenialink.ethernet.tsn.servo import TSNServoBase
@@ -36,6 +37,7 @@ class SDCPServo(TSNServoBase):
     """
 
     interface = Interface.SDCP
+    MAX_WRITE_SIZE = SDCP_MAX_WRITE_SIZE
 
     _CONNECTION_TIMEOUT_S = 1.0
     _INITIAL_TRANSACTION_ID = 0x0000
