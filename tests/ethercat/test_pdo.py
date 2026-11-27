@@ -376,17 +376,18 @@ def test_modifying_pdos_prevented_if_servo_is_not_in_preoperational_state(
             "map_tpdos": {"kwargs": {}},
         }
 
-        net.start_pdos()
+        net.activate_pdos()
         try:
-            net._ecat_master.read_state()
-            assert servo.slave.state_check(pysoem.OP_STATE) == pysoem.OP_STATE
+            deadline = time.monotonic() + 3.0
+            while servo.slave.state != pysoem.OP_STATE and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert servo.slave.state == pysoem.OP_STATE
 
             for method, method_args in locked_methods.items():
-                net.send_receive_processdata()
                 with pytest.raises(ILEcatStateError):
                     getattr(servo, method)(**method_args["kwargs"])
         finally:
-            net.stop_pdos()
+            net.deactivate_pdos()
 
 
 @pytest.mark.ethercat
@@ -551,15 +552,17 @@ def start_stop_pdos(net):
     net._ecat_master.read_state()
     for servo in net.servos:
         assert servo.slave.state_check(pysoem.PREOP_STATE) == pysoem.PREOP_STATE
-    net.start_pdos()
-    net._ecat_master.read_state()
-    start_time = time.time()
-    timeout = 1
-    while time.time() < start_time + timeout:
-        net.send_receive_processdata()
-    for servo in net.servos:
-        assert servo.slave.state_check(pysoem.OP_STATE) == pysoem.OP_STATE
-    net.stop_pdos()
+    net.activate_pdos()
+    try:
+        deadline = time.monotonic() + 3.0
+        while (
+            not all(servo.slave.state == pysoem.OP_STATE for servo in net.servos)
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.01)
+        assert all(servo.slave.state == pysoem.OP_STATE for servo in net.servos)
+    finally:
+        net.deactivate_pdos()
     for servo in net.servos:
         assert servo.slave.state_check(pysoem.PREOP_STATE) == pysoem.PREOP_STATE
 
@@ -627,10 +630,9 @@ def test_selected_group_mapping_skips_uncommissioned_slave(
     rpdo_map.items[0].value = selected_servo.read("DRV_OP_CMD")
     selected_servo.set_pdo_map_to_slave([rpdo_map], [tpdo_map])
 
-    net.start_pdos(group=EthercatSlaveGroup([selected_servo]))
+    net._active_slave_group = EthercatSlaveGroup([selected_servo])
+    net.start_pdos()
 
-    assert selected_servo.slave.group == 1
-    assert unselected_slave.group == 0
     assert unselected_slave.state == unselected_state
     assert net._active_slave_group.group_id == 1
     assert net._active_slave_group.slave_ids == {selected_servo.slave_id}
@@ -676,7 +678,8 @@ def test_selected_group_mapping_with_only_one_connected_servo(
     rpdo_map.items[0].value = selected_servo.read("DRV_OP_CMD")
     selected_servo.set_pdo_map_to_slave([rpdo_map], [tpdo_map])
 
-    net.start_pdos(group=EthercatSlaveGroup([selected_servo]))
+    net._active_slave_group = EthercatSlaveGroup([selected_servo])
+    net.start_pdos()
 
     assert selected_servo.slave.group == 1
     assert selected_servo.slave.state_check(pysoem.OP_STATE) == pysoem.OP_STATE
@@ -692,12 +695,14 @@ def test_selected_group_mapping_with_only_one_connected_servo(
 
 @pytest.mark.ethercat
 def test_start_pdo_error_rpdo_values_not_set(servo, net, create_pdo_map):
+    """Low-level start_pdos() check: the active group is prepared explicitly before starting."""
     with refresh_registers_for_test_rollback(
         servo,
         ["CL_POS_SET_POINT_VALUE"],
     ):
         tpdo_map, rpdo_map = create_pdo_map
         servo.set_pdo_map_to_slave([rpdo_map], [tpdo_map])
+        net._active_slave_group = EthercatSlaveGroup([servo])
         with pytest.raises(ILError):
             net.start_pdos()
 

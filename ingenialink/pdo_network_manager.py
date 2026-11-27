@@ -35,7 +35,6 @@ class PDONetworkManager:
             notify_receive_process_data: Callback to notify when process data is received.
             notify_exceptions: Callback to notify when an exception is raised.
             servos: Servos whose PDO watchdog is configured before the exchange starts.
-            start_pdos: Callable that starts the network PDOs before the first exchange.
 
         Raises:
             ValueError: If the provided refresh rate is unfeasible.
@@ -58,7 +57,6 @@ class PDONetworkManager:
             notify_receive_process_data: Callable[[], None],
             notify_exceptions: Callable[[ILError], None],
             servos: "Sequence[PDOServo]",
-            start_pdos: Callable[[], None],
         ) -> None:
             super().__init__()
 
@@ -75,7 +73,6 @@ class PDONetworkManager:
             self._notify_receive_process_data = notify_receive_process_data
             self._notify_exceptions = notify_exceptions
             self._servos = servos
-            self._start_pdos = start_pdos
             self._pd_thread_stop_event = threading.Event()
 
         def run(self) -> None:
@@ -97,7 +94,7 @@ class PDONetworkManager:
                 self._notify_send_process_data()
                 try:
                     if first_iteration:
-                        self._net.pdo_manager._start_network_pdos(self._start_pdos)
+                        self._net.pdo_manager._start_network_pdos()
                         first_iteration = False
                     else:
                         self._net.send_receive_processdata(self._refresh_rate)
@@ -216,15 +213,11 @@ class PDONetworkManager:
         """Check whether the manager is performing its initial PDO setup."""
         return self._is_starting_pdos
 
-    def _start_network_pdos(self, start_pdos: Callable[[], None]) -> None:
-        """Start network PDOs while marking the manager's initial setup window.
-
-        Args:
-            start_pdos: Callable that starts the network PDOs.
-        """
+    def _start_network_pdos(self) -> None:
+        """Start network PDOs while marking the manager's initial setup window."""
         self._is_starting_pdos = True
         try:
-            start_pdos()
+            self._net.start_pdos()
         finally:
             self._is_starting_pdos = False
 
@@ -241,7 +234,6 @@ class PDONetworkManager:
         watchdog_timeout: Optional[float] = None,
         *,
         servos: "Sequence[PDOServo]",
-        start_pdos: Callable[[], None],
     ) -> None:
         """Start the PDO exchange process.
 
@@ -250,7 +242,6 @@ class PDONetworkManager:
             watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
              to the refresh rate.
             servos: Servos whose PDO watchdog is configured before the exchange starts.
-            start_pdos: Callable that starts the network PDOs before the first exchange.
 
         Raises:
             ILError: If the PDOs are already active.
@@ -266,7 +257,6 @@ class PDONetworkManager:
             notify_receive_process_data=self._notify_receive_process_data,
             notify_exceptions=self._notify_exceptions,
             servos=servos,
-            start_pdos=start_pdos,
         )
         self._pdo_thread.start()
 
@@ -456,7 +446,6 @@ class PDONetwork(ABC):
             refresh_rate,
             watchdog_timeout,
             servos=self.pdo_servos,
-            start_pdos=self.start_pdos,
         )
 
     def _activate_pdos_with(
@@ -465,7 +454,6 @@ class PDONetwork(ABC):
         watchdog_timeout: Optional[float],
         *,
         servos: "Sequence[PDOServo]",
-        start_pdos: Callable[[], None],
     ) -> None:
         """Start PDOs for the given servos and notify the status to the observers.
 
@@ -474,14 +462,12 @@ class PDONetwork(ABC):
             watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
                 to the refresh rate.
             servos: Servos taking part in the process-data exchange.
-            start_pdos: Callable that starts the network PDOs before the first exchange.
         """
         n_exceptions = self._exceptions_in_thread
         self.pdo_manager.start_pdos(
             refresh_rate=refresh_rate,
             watchdog_timeout=watchdog_timeout,
             servos=servos,
-            start_pdos=start_pdos,
         )
         # Make sure that there were no exceptions while starting the PDOs to notify activation
         if self._exceptions_in_thread == n_exceptions:

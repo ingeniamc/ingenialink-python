@@ -19,23 +19,21 @@ if TYPE_CHECKING:
     from ingenialink.ethercat.servo import EthercatServo
 
 
-def test_start_network_pdos_forwards_start_callable_and_servos(mocker) -> None:
-    """Forward the start callable and servos to initial network setup and the worker thread."""
+def test_start_network_pdos_calls_network_start_pdos(mocker) -> None:
+    """Start network PDOs through the network while marking the initial setup window."""
     network = mocker.Mock()
     manager = PDONetworkManager(network)
-    start_pdos = mocker.Mock()
-    servos = [mocker.Mock()]
 
-    manager._start_network_pdos(start_pdos)
+    manager._start_network_pdos()
 
-    start_pdos.assert_called_once_with()
+    network.start_pdos.assert_called_once_with()
     assert not manager.is_starting_pdos
 
+    servos = [mocker.Mock()]
     process_thread = mocker.patch.object(manager, "ProcessDataThread")
-    manager.start_pdos(servos=servos, start_pdos=start_pdos)
+    manager.start_pdos(servos=servos)
 
     assert process_thread.call_args.kwargs["servos"] is servos
-    assert process_thread.call_args.kwargs["start_pdos"] is start_pdos
     process_thread.return_value.start.assert_called_once_with()
 
 
@@ -50,7 +48,6 @@ def test_pdo_thread_sets_watchdog_only_for_given_servos(mocker) -> None:
         notify_receive_process_data=mocker.Mock(),
         notify_exceptions=mocker.Mock(),
         servos=[selected_servo],
-        start_pdos=mocker.Mock(),
     )
 
     thread._ProcessDataThread__set_watchdog_timeout()
