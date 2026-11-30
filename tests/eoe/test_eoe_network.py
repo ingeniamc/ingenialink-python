@@ -8,6 +8,7 @@ from ingenialink.ethernet.servo import EthernetServo
 
 
 @pytest.mark.eoe
+@pytest.skip("Intentionally skipped because no EoE hardware setup is planned.")
 def test_eoe_connection(servo, net):
     eoe_service_ip = "127.0.0.1"
     eoe_service_port = 8888
@@ -37,6 +38,7 @@ def test_eoe_connection_wrong_ip_address(mocker):
 
 
 @pytest.mark.eoe
+@pytest.skip("Intentionally skipped because no EoE hardware setup is planned.")
 def test_eoe_disconnection(setup_descriptor):
     disconnected_servos = []
 
