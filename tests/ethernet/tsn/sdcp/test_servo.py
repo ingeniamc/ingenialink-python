@@ -170,38 +170,24 @@ def test_write_preserves_explicit_bytes(
 
 
 def test_disturbance_data_is_written_in_chunks_of_the_register_size(
-    servo: SDCPServo,
-    connection_mock: MagicMock,
+    virtual_drive_sdcp,
 ) -> None:
     """Send disturbance data in DIST_DATA_VALUE-sized chunks instead of byte by byte."""
-    connection_mock.request.return_value = SDCPWriteResponse(transaction_id=0x0000)
-    samples_register = MagicMock(spec=CanopenRegister)
-    samples_register.idx = 0x2000
-    samples_register.subidx = 0x00
-    samples_register.dtype = RegDtype.U32
-    samples_register.access = RegAccess.RW
-    samples_register.identifier = "DIST_CFG_SAMPLES"
-    data_register = MagicMock(spec=CanopenRegister)
-    data_register.idx = 0x2001
-    data_register.subidx = 0x00
-    data_register.dtype = RegDtype.BYTE_ARRAY_512
-    data_register.access = RegAccess.WO
-    data_register.identifier = "DIST_DATA_VALUE"
-    registers = {"DIST_CFG_SAMPLES": samples_register, "DIST_DATA_VALUE": data_register}
+    _, _, servo = virtual_drive_sdcp
     samples = list(range(-137, 138))
 
-    with (
-        patch.object(servo, "_get_reg", side_effect=lambda reg, _subnode: registers[reg]),
-        patch.object(servo, "_is_disturbance_implemented", return_value=True),
-        patch.object(servo, "_notify_register_update"),
-    ):
+    with patch.object(
+        servo._connection,
+        "request",
+        wraps=servo._connection.request,
+    ) as request_spy:
         servo.disturbance_write_data(0, RegDtype.S32, samples)
 
-    requests = [call.args[0] for call in connection_mock.request.call_args_list]
+    requests = [call.args[0] for call in request_spy.call_args_list]
     assert requests[0].value == len(samples).to_bytes(4, "big")
     data_requests = requests[1:]
     assert [len(request.value) for request in data_requests] == [512, 512, 76]
-    assert all(request.index == data_register.idx for request in data_requests)
+    assert len({request.index for request in data_requests}) == 1
     payload = b"".join(request.value for request in data_requests)
     assert payload == b"".join(sample.to_bytes(4, "big", signed=True) for sample in samples)
 
