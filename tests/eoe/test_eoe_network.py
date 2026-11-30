@@ -70,7 +70,6 @@ def test_eoe_disconnection(setup_descriptor):
         (EoECommand.CONFIG, b"\x01\x00\x16\x03\xa8\xc0\x00\xff\xff\xff"),
     ],
 )
-@pytest.mark.eoe
 def test_eoe_command_msg(cmd, data):
     data_bytes = b"" if data is None else data
     data_filling = EoENetwork.NULL_TERMINATOR * (EoENetwork.EOE_MSG_DATA_SIZE - len(data_bytes))
