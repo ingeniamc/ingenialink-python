@@ -23,9 +23,11 @@ from tests.net_status_helpers import NetStatusRecorder
 
 if TYPE_CHECKING:
     from pytest import FixtureRequest
-    from summit_testing_framework.environment import Environment
-    from summit_testing_framework.setup_fixtures import ConnectionWrapper
+    from summit_testing_framework.servo.connection import ConnectionWrapper
     from summit_testing_framework.setups.descriptors import DriveCanOpenSetup
+    from summit_testing_framework.setups.environment_control import (
+        DriveEnvironmentController as Environment,
+    )
 
     from ingenialink.canopen.servo import CanopenServo
 
@@ -462,7 +464,7 @@ def test_net_status_listener_detects_power_cycle(
     """
     node_id = servo.target
     with NetStatusRecorder(net, servo, "canopen") as recorder:
-        environment.power_cycle(wait_for_drives=False, reconnect_drives=False)
+        environment.power_cycle(reconnect_drives=False)
 
         assert recorder.wait_removed(timeout=30.0), (
             "NetStatusListener did not detect the drive disconnection within 30 s"

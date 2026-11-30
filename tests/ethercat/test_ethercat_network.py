@@ -72,9 +72,11 @@ def test_start_pdos_rejects_group_with_servo_from_another_network(
 if TYPE_CHECKING:
     from pytest import FixtureRequest
     from pytest_mock import MockerFixture
-    from summit_testing_framework.environment import Environment
-    from summit_testing_framework.setup_fixtures import ConnectionWrapper
+    from summit_testing_framework.servo.connection import ConnectionWrapper
     from summit_testing_framework.setups.descriptors import DriveEcatSetup
+    from summit_testing_framework.setups.environment_control import (
+        DriveEnvironmentController as Environment,
+    )
 
     from ingenialink.ethercat.servo import EthercatServo
 
@@ -1783,7 +1785,7 @@ def test_net_status_listener_detects_power_cycle(
     """
     with NetStatusRecorder(net, servo, "ethercat") as recorder:
         # --- Scenario 1: power cycle without PDOs active ---
-        environment.power_cycle(wait_for_drives=False, reconnect_drives=False)
+        environment.power_cycle(reconnect_drives=False)
 
         assert recorder.wait_removed(timeout=30.0), (
             "NetStatusListener did not detect the drive disconnection within 30 s"
@@ -1820,7 +1822,7 @@ def test_net_status_listener_detects_power_cycle(
         # Power cycle while PDOs are running. The PDO thread detects the WKC error and stops
         # PDOs via the exception handler, after which the listener resumes calling process().
         recorder.rearm()
-        environment.power_cycle(wait_for_drives=False, reconnect_drives=False)
+        environment.power_cycle(reconnect_drives=False)
 
         assert recorder.wait_removed(timeout=30.0, note="PDO"), (
             "NetStatusListener did not detect the drive disconnection within 30 s (PDO scenario)"

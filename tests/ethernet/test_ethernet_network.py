@@ -34,7 +34,9 @@ from ingenialink.network import SlaveInfo
 from tests.net_status_helpers import NetStatusRecorder
 
 if TYPE_CHECKING:
-    from summit_testing_framework.environment import Environment
+    from summit_testing_framework.setups.environment_control import (
+        DriveEnvironmentController as Environment,
+    )
 
 
 INTERFACE = "test-interface"
@@ -677,7 +679,7 @@ def test_net_status_listener_detects_power_cycle(
     timing (ping-based ``is_alive`` detection, see ``EthernetNetwork.NetStatusListener``).
     """
     with NetStatusRecorder(net, servo, "ethernet") as recorder:
-        environment.power_cycle(wait_for_drives=False, reconnect_drives=False)
+        environment.power_cycle(reconnect_drives=False)
 
         assert recorder.wait_removed(timeout=30.0), (
             "NetStatusListener did not detect the drive disconnection within 30 s"
