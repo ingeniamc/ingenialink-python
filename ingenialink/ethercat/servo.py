@@ -63,6 +63,8 @@ class EthercatEmergencyMessage(EmergencyMessage):
 class EthercatServoBase(PDOServo, Servo, ABC):
     """Declaration of the base EtherCAT servo behavior."""
 
+    MAX_WRITE_SIZE = CAN_MAX_WRITE_SIZE
+
 
 class EthercatServo(EthercatServoBase):
     """Ethercat Servo instance.

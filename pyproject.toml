@@ -125,8 +125,8 @@ pytest-console-scripts = "==1.4.1"
 pytest-timeout = "==2.4.0"
 pytest-rerunfailures = "==16.0.1"
 twisted = "==25.5.0"
-summit-testing-framework = { version = "0.3.1.post1264+develop.7fb2314" }
-virtual_drive = {version = "0.1.2.post131+develop.474b6c8"}
+summit-testing-framework = { version = "0.3.1.post1300+pr.219.b14" }
+virtual_drive = {version = "0.1.2.post144+develop.8e9db5b"}
 xmlschema = ">=3.0.0"
 
 # -----------------------------------------------------------------------

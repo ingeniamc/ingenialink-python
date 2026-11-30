@@ -5,7 +5,7 @@ from typing import Any, Callable, Optional
 
 import pytest
 import xmlschema
-from summit_testing_framework import dynamic_loader
+from summit_testing_framework.module_loading import register_local_package
 from summit_testing_framework.pytest_selection.pytest_adapter import apply_marker_results_to_items
 from virtual_drive.core import VirtualDrive
 from virtual_drive.resources import VIRTUAL_DRIVE_CAN_V2_XDF
@@ -17,23 +17,19 @@ from ingenialink.virtual.canopen.network import VirtualCanopenNetwork
 from ingenialink.virtual.ethercat.network import VirtualEthercatNetwork
 from ingenialink.virtual.ethernet.network import VirtualEthernetNetwork
 from ingenialink.virtual.sdcp.network import VirtualSDCPNetwork
-from tests.ethercat.mock import pysoem_mock_network  # ruff: ignore[unused-import]
 
-pytest_plugins = [
-    "summit_testing_framework.pytest_addoptions",
-    "summit_testing_framework.pytest_markers",
-    "summit_testing_framework.setup_fixtures",
-    "tests.dictionaries.fixtures",
-]
 logger = logging.getLogger(__name__)
 
+_LOCAL_PACKAGES = ("summit_drives_ci_configs", "tests")
+_REPOSITORY_ROOT = Path(__file__).parents[1]
+for _package_name in _LOCAL_PACKAGES:
+    register_local_package(_REPOSITORY_ROOT / _package_name)
 
-# Pytest runs with importlib import mode, which means that it will run the tests with the installed
-# version of the package. Therefore, modules that are not included in the package cannot be imported
-# in the tests.
-# The issue is solved by dynamically importing them before the tests start. All modules that should
-# be imported and ARE NOT part of the package should be specified here
-_DYNAMIC_MODULES_IMPORT = ["summit_drives_ci_configs", "tests"]
+pytest_plugins = [
+    "summit_testing_framework",
+    "tests.dictionaries.fixtures",
+    "tests.ethercat.mock",
+]
 
 
 class SuppressSpecificLogs(logging.Filter):
@@ -46,19 +42,6 @@ class SuppressSpecificLogs(logging.Filter):
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):  # ruff: ignore[unused-function-argument]
     logging.getLogger("ingenialink.servo").addFilter(SuppressSpecificLogs())
-
-
-def pytest_sessionstart(session):
-    """Loads the modules that are not part of the package if import mode is importlib.
-
-    Args:
-        session: session.
-    """
-    if session.config.option.importmode != "importlib":
-        return
-    ingenialink_base_path = Path(__file__).parents[1]
-    for module_name in _DYNAMIC_MODULES_IMPORT:
-        dynamic_loader((ingenialink_base_path / module_name).resolve())
 
 
 def pytest_collection_modifyitems(

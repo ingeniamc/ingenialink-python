@@ -4,7 +4,7 @@ import time
 from abc import abstractmethod
 from collections.abc import Iterator
 from enum import Enum, auto
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, ClassVar, Optional, Union
 from xml.etree import ElementTree
 
 import ingenialogger
@@ -406,7 +406,11 @@ class Servo:
     even on those that frame register values in big endian.
     """
 
-    MAX_WRITE_SIZE = 1
+    MAX_WRITE_SIZE: ClassVar[int]
+    """Maximum bytes of disturbance data sent in each write.
+
+    Each protocol base defines it, so that the real and the virtual servos share it.
+    """
 
     STATUS_WORD_REGISTERS = "DRV_STATE_STATUS"
     STATUS_WORD_READY_TO_SWITCH_ON = "READY_TO_SWITCH_ON"
