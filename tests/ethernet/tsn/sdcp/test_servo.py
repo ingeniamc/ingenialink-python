@@ -258,6 +258,24 @@ def test_write_rejects_unexpected_response_type(
         servo._write_raw(register, b"\x12\x34")
 
 
+def test_disturbance_samples_are_sent_little_endian(virtual_drive_sdcp) -> None:
+    """Send disturbance samples little endian while the sample count stays big endian."""
+    _, _, servo = virtual_drive_sdcp
+    samples = list(range(-137, 138))
+
+    with patch.object(
+        servo._connection,
+        "request",
+        wraps=servo._connection.request,
+    ) as request_spy:
+        servo.disturbance_write_data(0, RegDtype.S32, samples)
+
+    requests = [call.args[0] for call in request_spy.call_args_list]
+    assert requests[0].value == len(samples).to_bytes(4, "big")
+    payload = b"".join(request.value for request in requests[1:])
+    assert payload == b"".join(sample.to_bytes(4, "little", signed=True) for sample in samples)
+
+
 def test_transaction_id_increments(servo: SDCPServo) -> None:
     """Allocate transaction IDs sequentially from zero."""
     assert servo._next_transaction_id() == 0x0000

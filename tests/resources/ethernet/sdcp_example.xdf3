@@ -53,6 +53,30 @@
               </Subitem>
             </Subitems>
           </CANopenObject>
+          <CANopenObject id="DIST_DATA" index="0x58B4" datatype="RECORD">
+            <Labels>
+              <Label lang="en_US">Disturbance data</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="1" address_type="NVM_NONE" access="w" dtype="byteArray512" id="DIST_DATA_VALUE" pdo_access="CONFIG" desc="" units="none" default="" cat_id="MONITORING">
+                <Labels>
+                  <Label lang="en_US">Disturbance data</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="DIST_CFG_SAMPLES" index="0x58C4" datatype="VAR">
+            <Labels>
+              <Label lang="en_US">Disturbance buffer size</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="u32" id="DIST_CFG_SAMPLES" pdo_access="CONFIG" desc="" units="none" default="00040000" cat_id="MONITORING">
+                <Labels>
+                  <Label lang="en_US">Disturbance buffer size</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
         </CANopenObjects>
         <Errors>
           <Error id="0x00003280" affected_module="Power stage" error_type="cyclic">
