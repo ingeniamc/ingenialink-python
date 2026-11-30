@@ -7,7 +7,7 @@ from collections import OrderedDict
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from threading import Thread
 from typing import TYPE_CHECKING, Callable, Generic, Optional, Union, cast
 
@@ -352,13 +352,20 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
             ValueError: If a group member is not connected to this network.
         """
         if group is None:
-            group = EthercatSlaveGroup(
-                servo for servo in self.servos if servo._rpdo_maps or servo._tpdo_maps
+            self._activate_pdos_with(
+                refresh_rate,
+                watchdog_timeout,
+                servos=self.servos,
+                start_pdos=self.start_pdos,
             )
-        else:
-            self.validate_slave_group(group)
-        self._active_slave_group = group
-        self._activate_pdos_with(refresh_rate, watchdog_timeout, servos=group.servos)
+            return
+        self.validate_slave_group(group)
+        self._activate_pdos_with(
+            refresh_rate,
+            watchdog_timeout,
+            servos=group.servos,
+            start_pdos=partial(self.start_pdos, group=group),
+        )
 
     def update_sdo_timeout(self, sdo_read_timeout: int, sdo_write_timeout: int) -> None:
         """Update SDO timeouts for all the drives.
@@ -753,11 +760,17 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
                     raise ILStateError("Drives can not reach Op state")
 
     @override
-    def start_pdos(self, timeout: float = 2.0) -> None:
-        """Set the active group's slaves with mapped PDOs to Operational State.
+    def start_pdos(
+        self,
+        timeout: float = 2.0,
+        *,
+        group: Optional[EthercatSlaveGroup] = None,
+    ) -> None:
+        """Set all slaves with mapped PDOs to Operational State.
 
         Args:
             timeout: timeout in seconds to reach Op state, 2.0 seconds by default.
+            group: Connected EtherCAT servos included in the process-data exchange.
 
         Raises:
             ILStateError: If slaves can not reach SafeOp or Op state.
@@ -766,11 +779,13 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
         """
         if not self.__is_master_running:
             raise RuntimeError("EtherCAT master is not running.")
-        group = self._active_slave_group
-        if not group.servos:
-            logger.warning("There are no PDOs assigned to any selected connected slave.")
-            return
         pdo_servo_list = [servo for servo in self.servos if servo._rpdo_maps or servo._tpdo_maps]
+        if group is None:
+            if not pdo_servo_list:
+                logger.warning("There are no PDOs assigned to any connected slave.")
+                return
+            group = EthercatSlaveGroup(pdo_servo_list)
+
         group = self._resolve_pdo_map_configuration(group=group)
         pdo_servo_ids = {servo.slave_id for servo in pdo_servo_list}
         servos_without_pdos = [
@@ -781,6 +796,9 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
                 "Selected slave IDs have no configured PDO maps: "
                 f"{sorted(servo.slave_id for servo in servos_without_pdos)}"
             )
+        if not group.servos:
+            logger.warning("There are no PDOs assigned to any selected connected slave.")
+            return
 
         try:
             self.config_pdo_maps(group=group)
