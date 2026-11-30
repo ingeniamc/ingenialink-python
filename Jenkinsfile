@@ -269,7 +269,7 @@ pipeline {
                     testManager.echoTestGroupsSummary()
                     testManager.collectTestsForDashboard()
                     testManager.resolveSessions()
-                    testManager.calculateSelectionCoverage(false) // https://novantamotion.atlassian.net/browse/CIT-977
+                    testManager.calculateSelectionCoverage()
                     testManager.generateTestDashboard()
                 }
             }
