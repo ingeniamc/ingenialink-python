@@ -25,14 +25,14 @@ def test_eoe_connection(servo, net):
     assert port == eoe_service_port
 
 
-@pytest.mark.eoe
-def test_eoe_connection_wrong_ip_address(setup_descriptor):
-    net = EoENetwork(setup_descriptor.ifname)
-    with pytest.raises(ValueError):
+def test_eoe_connection_wrong_ip_address(mocker):
+    net = EoENetwork.__new__(EoENetwork)
+    net._eoe_socket = mocker.Mock()
+    with pytest.raises(ValueError, match="ip_address must be a subnetwork"):
         net.connect_to_slave(
-            slave_id=setup_descriptor.slave,
+            slave_id=1,
             ip_address="192.168.2.22",
-            dictionary=setup_descriptor.dictionary,
+            dictionary="unused",
         )
 
 
