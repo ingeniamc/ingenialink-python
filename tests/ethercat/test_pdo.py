@@ -24,7 +24,7 @@ from ingenialink.servo import DictionaryFactory
 from ingenialink.utils._utils import convert_dtype_to_bytes, dtype_length_bits
 
 if TYPE_CHECKING:
-    from summit_testing_framework.connection.reconnect_utils import ConnectionWrapper
+    from summit_testing_framework.servo.connection import ConnectionWrapper
 
     from ingenialink.dictionary import Dictionary
     from ingenialink.ethercat.network import EthercatNetwork
