@@ -4,7 +4,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -346,23 +346,19 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
             watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
                 to the refresh rate.
             group: Connected EtherCAT servos included in the process-data exchange. If omitted,
-                the exchange uses the connected servos with PDOs, while the PDO manager receives
-                all the connected servos.
+                all the connected servos with PDOs are used.
 
         Raises:
             ValueError: If a group member is not connected to this network.
         """
         if group is None:
-            active_group = EthercatSlaveGroup(
+            group = EthercatSlaveGroup(
                 servo for servo in self.servos if servo._rpdo_maps or servo._tpdo_maps
             )
-            managed_servos: Sequence[EthercatServo] = self.servos
         else:
             self.validate_slave_group(group)
-            active_group = group
-            managed_servos = group.servos
-        self._active_slave_group = active_group
-        self._activate_pdos_with(refresh_rate, watchdog_timeout, servos=managed_servos)
+        self._active_slave_group = group
+        self._activate_pdos_with(refresh_rate, watchdog_timeout, servos=group.servos)
 
     def update_sdo_timeout(self, sdo_read_timeout: int, sdo_write_timeout: int) -> None:
         """Update SDO timeouts for all the drives.
