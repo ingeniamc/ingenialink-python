@@ -231,6 +231,11 @@ class SDCPServo(PDOServo, TSNServoBase):
             )
 
     def _find_missing_pdo_uids(self) -> tuple[str, ...]:
+        """Return the required PDO UIDs that the dictionary does not define.
+
+        Returns:
+            UIDs of the required PDO objects missing from the dictionary.
+        """
         communication_objects = self.dictionary.items.get(0, {})
         available_uids = set(communication_objects) | {
             register.identifier
