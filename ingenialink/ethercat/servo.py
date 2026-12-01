@@ -70,14 +70,14 @@ class EthercatServoBase(PDOServo):
     ETG_COMMS_TPDO_ASSIGN_TOTAL = "ETG_COMMS_TPDO_ASSIGN_TOTAL"
     ETG_COMMS_TPDO_ASSIGN_1 = "ETG_COMMS_TPDO_ASSIGN_1"
 
-    RPDO_ASSIGN_TOTAL_UID = ETG_COMMS_RPDO_ASSIGN_TOTAL
-    RPDO_ASSIGN_FIRST_UID = ETG_COMMS_RPDO_ASSIGN_1
-    TPDO_ASSIGN_TOTAL_UID = ETG_COMMS_TPDO_ASSIGN_TOTAL
-    TPDO_ASSIGN_FIRST_UID = ETG_COMMS_TPDO_ASSIGN_1
+    rpdo_assign_total_uid = ETG_COMMS_RPDO_ASSIGN_TOTAL
+    rpdo_assign_first_uid = ETG_COMMS_RPDO_ASSIGN_1
+    tpdo_assign_total_uid = ETG_COMMS_TPDO_ASSIGN_TOTAL
+    tpdo_assign_first_uid = ETG_COMMS_TPDO_ASSIGN_1
 
     # Default PDO maps to assign if not specified
-    DEFAULT_RPDO_MAP = "ETG_COMMS_RPDO_MAP1"
-    DEFAULT_TPDO_MAP = "ETG_COMMS_TPDO_MAP1"
+    default_rpdo_map = "ETG_COMMS_RPDO_MAP1"
+    default_tpdo_map = "ETG_COMMS_TPDO_MAP1"
 
     _SAFE_RPDO_MAP = "ETG_COMMS_RPDO_MAP256"
     _SAFE_TPDO_MAP = "ETG_COMMS_TPDO_MAP256"
@@ -85,10 +85,13 @@ class EthercatServoBase(PDOServo):
 
     @override
     def validate_pdo_config(self) -> bool:
-        """Check whether the assigned PDO maps include the safe PDO maps.
+        """Check that the PDO configuration meets the requirements of the drive.
+
+        Safety drives must have their safety PDO maps assigned. Non-safety drives have no
+        additional requirements.
 
         Returns:
-            True if the PDO configuration is safe, False otherwise.
+            True if the PDO configuration is valid, False otherwise.
         """
         if not self.dictionary.is_safe:
             return True

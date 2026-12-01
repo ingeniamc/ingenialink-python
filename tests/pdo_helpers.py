@@ -11,12 +11,12 @@ class RecordingPDOServo(PDOServo):
     """Minimal protocol-agnostic PDO servo that records every hook call."""
 
     interface = Interface.ECAT
-    RPDO_ASSIGN_TOTAL_UID = "ETG_COMMS_RPDO_ASSIGN_TOTAL"
-    RPDO_ASSIGN_FIRST_UID = "ETG_COMMS_RPDO_ASSIGN_1"
-    TPDO_ASSIGN_TOTAL_UID = "ETG_COMMS_TPDO_ASSIGN_TOTAL"
-    TPDO_ASSIGN_FIRST_UID = "ETG_COMMS_TPDO_ASSIGN_1"
-    DEFAULT_RPDO_MAP = "ETG_COMMS_RPDO_MAP1"
-    DEFAULT_TPDO_MAP = "ETG_COMMS_TPDO_MAP1"
+    rpdo_assign_total_uid = "ETG_COMMS_RPDO_ASSIGN_TOTAL"
+    rpdo_assign_first_uid = "ETG_COMMS_RPDO_ASSIGN_1"
+    tpdo_assign_total_uid = "ETG_COMMS_TPDO_ASSIGN_TOTAL"
+    tpdo_assign_first_uid = "ETG_COMMS_TPDO_ASSIGN_1"
+    default_rpdo_map = "ETG_COMMS_RPDO_MAP1"
+    default_tpdo_map = "ETG_COMMS_TPDO_MAP1"
 
     def __init__(self, dictionary_path: str = TEST_DICT_ETHERCAT) -> None:
         """Create the servo with empty call records and permissive flags."""

@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Callable, ClassVar, Final, Literal, Optional, TypeVar, Union
+from typing import TYPE_CHECKING, Callable, Final, Literal, Optional, TypeVar, Union
 
 import bitarray
 from typing_extensions import override
@@ -869,27 +869,45 @@ class TPDOMap(PDOMap):
 class PDOServo(Servo, ABC):
     """Abstract class to implement PDOs in a Servo class.
 
-    Subclasses must define the PDO UIDs listed in ``_REQUIRED_PDO_UIDS``.
-
-    Raises:
-        TypeError: If a subclass is instantiated without defining the required PDO UIDs.
+    Subclasses must define the PDO UIDs as class attributes. Otherwise, they cannot be
+    instantiated because the UIDs are abstract properties.
     """
 
-    RPDO_ASSIGN_TOTAL_UID: ClassVar[str]
-    RPDO_ASSIGN_FIRST_UID: ClassVar[str]
-    TPDO_ASSIGN_TOTAL_UID: ClassVar[str]
-    TPDO_ASSIGN_FIRST_UID: ClassVar[str]
-    DEFAULT_RPDO_MAP: ClassVar[str]
-    DEFAULT_TPDO_MAP: ClassVar[str]
+    @property
+    @abstractmethod
+    def rpdo_assign_total_uid(self) -> str:
+        """UID of the RPDO assignment total entry."""
+        raise NotImplementedError
 
-    _REQUIRED_PDO_UIDS: Final[tuple[str, ...]] = (
-        "RPDO_ASSIGN_TOTAL_UID",
-        "RPDO_ASSIGN_FIRST_UID",
-        "TPDO_ASSIGN_TOTAL_UID",
-        "TPDO_ASSIGN_FIRST_UID",
-        "DEFAULT_RPDO_MAP",
-        "DEFAULT_TPDO_MAP",
-    )
+    @property
+    @abstractmethod
+    def rpdo_assign_first_uid(self) -> str:
+        """UID of the first RPDO assignment entry."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def tpdo_assign_total_uid(self) -> str:
+        """UID of the TPDO assignment total entry."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def tpdo_assign_first_uid(self) -> str:
+        """UID of the first TPDO assignment entry."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def default_rpdo_map(self) -> str:
+        """UID of the default RPDO map."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def default_tpdo_map(self) -> str:
+        """UID of the default TPDO map."""
+        raise NotImplementedError
 
     def __init__(
         self,
@@ -898,12 +916,6 @@ class PDOServo(Servo, ABC):
         servo_status_listener: bool = False,
         disconnect_callback: Optional[Callable[[Servo], None]] = None,
     ):
-        missing_uids = [uid for uid in self._REQUIRED_PDO_UIDS if not hasattr(self, uid)]
-        if missing_uids:
-            raise TypeError(
-                f"Can't instantiate {type(self).__name__} without the PDO UIDs: "
-                f"{', '.join(missing_uids)}"
-            )
         super().__init__(
             target, dictionary_path, servo_status_listener, disconnect_callback=disconnect_callback
         )
@@ -1048,7 +1060,7 @@ class PDOServo(Servo, ABC):
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
         self.check_pdo_mapping_can_be_modified()
-        self.write(self.RPDO_ASSIGN_TOTAL_UID, 0, subnode=0)
+        self.write(self.rpdo_assign_total_uid, 0, subnode=0)
         self._rpdo_maps.clear()
 
     def reset_tpdo_mapping(self) -> None:
@@ -1057,7 +1069,7 @@ class PDOServo(Servo, ABC):
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
         self.check_pdo_mapping_can_be_modified()
-        self.write(self.TPDO_ASSIGN_TOTAL_UID, 0, subnode=0)
+        self.write(self.tpdo_assign_total_uid, 0, subnode=0)
         self._tpdo_maps.clear()
 
     def map_rpdos(self) -> None:
@@ -1071,7 +1083,7 @@ class PDOServo(Servo, ABC):
         """
         self.check_pdo_mapping_can_be_modified()
         self._write_pdo_assignment(
-            list(self._rpdo_maps.values()), self.RPDO_ASSIGN_TOTAL_UID, self.RPDO_ASSIGN_FIRST_UID
+            list(self._rpdo_maps.values()), self.rpdo_assign_total_uid, self.rpdo_assign_first_uid
         )
 
     def map_tpdos(self) -> None:
@@ -1085,7 +1097,7 @@ class PDOServo(Servo, ABC):
         """
         self.check_pdo_mapping_can_be_modified()
         self._write_pdo_assignment(
-            list(self._tpdo_maps.values()), self.TPDO_ASSIGN_TOTAL_UID, self.TPDO_ASSIGN_FIRST_UID
+            list(self._tpdo_maps.values()), self.tpdo_assign_total_uid, self.tpdo_assign_first_uid
         )
 
     def map_pdos(self, slave_index: int) -> None:  # ruff: ignore[unused-method-argument]
@@ -1203,9 +1215,9 @@ class PDOServo(Servo, ABC):
         else:
             # If map or index is not provided, use the default map
             if isinstance(pdo_map, RPDOMap):
-                map_object = self.dictionary.get_object(self.DEFAULT_RPDO_MAP)
+                map_object = self.dictionary.get_object(self.default_rpdo_map)
             elif isinstance(pdo_map, TPDOMap):
-                map_object = self.dictionary.get_object(self.DEFAULT_TPDO_MAP)
+                map_object = self.dictionary.get_object(self.default_tpdo_map)
             else:
                 raise NotImplementedError
 

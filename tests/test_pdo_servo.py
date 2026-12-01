@@ -21,9 +21,9 @@ def test_map_pdos_maps_tpdos_before_rpdos(servo):
     assert servo.calls == [
         ("check_mapping", None),
         ("check_mapping", None),
-        ("write_assignment", (0, servo.TPDO_ASSIGN_TOTAL_UID, servo.TPDO_ASSIGN_FIRST_UID)),
+        ("write_assignment", (0, servo.tpdo_assign_total_uid, servo.tpdo_assign_first_uid)),
         ("check_mapping", None),
-        ("write_assignment", (0, servo.RPDO_ASSIGN_TOTAL_UID, servo.RPDO_ASSIGN_FIRST_UID)),
+        ("write_assignment", (0, servo.rpdo_assign_total_uid, servo.rpdo_assign_first_uid)),
     ]
 
 
@@ -41,8 +41,8 @@ def test_map_pdos_does_not_touch_slave_when_mapping_is_not_allowed(servo):
 @pytest.mark.parametrize(
     ("read_method", "map_class", "map_uid"),
     [
-        ("read_rpdo_map_from_slave", RPDOMap, RecordingPDOServo.DEFAULT_RPDO_MAP),
-        ("read_tpdo_map_from_slave", TPDOMap, RecordingPDOServo.DEFAULT_TPDO_MAP),
+        ("read_rpdo_map_from_slave", RPDOMap, RecordingPDOServo.default_rpdo_map),
+        ("read_tpdo_map_from_slave", TPDOMap, RecordingPDOServo.default_tpdo_map),
     ],
 )
 def test_read_pdo_map_from_slave_delegates_to_protocol_hook(servo, read_method, map_class, map_uid):
@@ -59,12 +59,14 @@ def test_pdo_watchdog_is_not_implemented_by_generic_servo(servo):
         servo.set_pdo_watchdog_time(0.01)
 
 
-def test_instantiation_fails_without_required_pdo_uid(monkeypatch):
-    """Check that a missing required PDO UID is rejected at instantiation."""
-    monkeypatch.delattr(RecordingPDOServo, "DEFAULT_RPDO_MAP")
+def test_instantiation_fails_without_required_pdo_uid():
+    """Check that a PDO servo without the required PDO UIDs cannot be instantiated."""
 
-    with pytest.raises(TypeError, match="DEFAULT_RPDO_MAP"):
-        RecordingPDOServo()
+    class NoUIDPDOServo(PDOServo):
+        """PDO servo that declares no PDO UIDs."""
+
+    with pytest.raises(TypeError, match="default_rpdo_map"):
+        NoUIDPDOServo(1, "unused.xcf")
 
 
 def test_instantiation_fails_without_protocol_hooks():
@@ -73,12 +75,12 @@ def test_instantiation_fails_without_protocol_hooks():
     class IncompletePDOServo(PDOServo):
         """PDO servo that declares the UIDs but no protocol hooks."""
 
-        RPDO_ASSIGN_TOTAL_UID = "ETG_COMMS_RPDO_ASSIGN_TOTAL"
-        RPDO_ASSIGN_FIRST_UID = "ETG_COMMS_RPDO_ASSIGN_1"
-        TPDO_ASSIGN_TOTAL_UID = "ETG_COMMS_TPDO_ASSIGN_TOTAL"
-        TPDO_ASSIGN_FIRST_UID = "ETG_COMMS_TPDO_ASSIGN_1"
-        DEFAULT_RPDO_MAP = "ETG_COMMS_RPDO_MAP1"
-        DEFAULT_TPDO_MAP = "ETG_COMMS_TPDO_MAP1"
+        rpdo_assign_total_uid = "ETG_COMMS_RPDO_ASSIGN_TOTAL"
+        rpdo_assign_first_uid = "ETG_COMMS_RPDO_ASSIGN_1"
+        tpdo_assign_total_uid = "ETG_COMMS_TPDO_ASSIGN_TOTAL"
+        tpdo_assign_first_uid = "ETG_COMMS_TPDO_ASSIGN_1"
+        default_rpdo_map = "ETG_COMMS_RPDO_MAP1"
+        default_tpdo_map = "ETG_COMMS_TPDO_MAP1"
 
     with pytest.raises(TypeError, match="abstract"):
         IncompletePDOServo(1, "unused.xcf")
