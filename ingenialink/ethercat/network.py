@@ -830,9 +830,11 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         pdo_servo_list = [servo for servo in self.servos if servo._rpdo_maps or servo._tpdo_maps]
         if group is None:
             if not pdo_servo_list:
-                logger.warning("There are no PDOs assigned to any connected slave.")
                 self._active_slave_group = EthercatSlaveGroup((), group_id=0)
                 self._pdo_exchange_active = False
+                if not self.pdo_manager.check_safe_pdo_configuration():
+                    raise ILStateError("Safe PDO configuration is incomplete.")
+                logger.warning("There are no PDOs assigned to any connected slave.")
                 return
             group = EthercatSlaveGroup(pdo_servo_list)
 
@@ -847,9 +849,11 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
                 f"{sorted(servo.slave_id for servo in servos_without_pdos)}"
             )
         if not group.servos:
-            logger.warning("There are no PDOs assigned to any selected connected slave.")
             self._active_slave_group = EthercatSlaveGroup((), group_id=0)
             self._pdo_exchange_active = False
+            if not self.pdo_manager.check_safe_pdo_configuration():
+                raise ILStateError("Safe PDO configuration is incomplete.")
+            logger.warning("There are no PDOs assigned to any selected connected slave.")
             return
 
         try:
