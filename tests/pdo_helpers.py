@@ -26,9 +26,9 @@ class RecordingPDOServo(PDOServo):
         self.safe_pdo_configuration = True
         super().__init__(1, dictionary_path)
 
-    def check_servo_is_in_preoperational_state(self) -> None:
+    def check_pdo_mapping_can_be_modified(self) -> None:
         """Record the PREOP check and fail when mapping is disabled."""
-        self.calls.append(("check_preop", None))
+        self.calls.append(("check_mapping", None))
         if not self.mapping_allowed:
             raise RuntimeError("Mapping is not allowed in this state.")
 

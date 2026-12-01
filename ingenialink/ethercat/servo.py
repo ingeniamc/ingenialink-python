@@ -261,7 +261,7 @@ class EthercatServo(EthercatServoBase):
         self._lock.release()
 
     @override
-    def check_servo_is_in_preoperational_state(self) -> None:
+    def check_pdo_mapping_can_be_modified(self) -> None:
         """Checks if the servo is in preoperational state.
 
         Raises:

@@ -244,7 +244,7 @@ class SDCPServo(PDOServo, TSNServoBase):
         )
 
     @override
-    def check_servo_is_in_preoperational_state(self) -> None:
+    def check_pdo_mapping_can_be_modified(self) -> None:
         self._check_pdo_support()
         if self._is_cyclic_mode_enabled:
             raise ILStateError(

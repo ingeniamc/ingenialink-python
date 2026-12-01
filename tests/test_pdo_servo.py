@@ -19,10 +19,10 @@ def test_map_pdos_maps_tpdos_before_rpdos(servo):
     servo.map_pdos(slave_index=0)
 
     assert servo.calls == [
-        ("check_preop", None),
-        ("check_preop", None),
+        ("check_mapping", None),
+        ("check_mapping", None),
         ("write_assignment", (0, servo.TPDO_ASSIGN_TOTAL_UID, servo.TPDO_ASSIGN_FIRST_UID)),
-        ("check_preop", None),
+        ("check_mapping", None),
         ("write_assignment", (0, servo.RPDO_ASSIGN_TOTAL_UID, servo.RPDO_ASSIGN_FIRST_UID)),
     ]
 

@@ -313,9 +313,9 @@ class PDOMap:
     def slave(self, slave: Optional["PDOServo"]) -> None:
         self.__slave = slave
 
-    def __check_servo_is_in_preoperational_state(self) -> None:
+    def __check_pdo_mapping_can_be_modified(self) -> None:
         if self.slave is not None:
-            self.slave.check_servo_is_in_preoperational_state()
+            self.slave.check_pdo_mapping_can_be_modified()
 
     def subscribe_to_process_data_event(self, callback: Callable[[], None]) -> None:
         """Subscribe to process data notifications.
@@ -353,7 +353,7 @@ class PDOMap:
         Returns:
             PDO Map item.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         item = self._PDO_MAP_ITEM_CLASS(register, size_bits)
         return item
 
@@ -406,7 +406,7 @@ class PDOMap:
         Raises:
             ValueError: If the item is not of the expected type.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         if not isinstance(item, self._PDO_MAP_ITEM_CLASS):
             raise ValueError(
                 f"Expected {self._PDO_MAP_ITEM_CLASS}, got {type(item)}. "
@@ -430,7 +430,7 @@ class PDOMap:
         Args:
             registers: Register object or list of Registers.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         self.__is_dirty = True
         if not isinstance(registers, list):
             registers = [registers]
@@ -440,7 +440,7 @@ class PDOMap:
 
     def clear(self) -> None:
         """Clear all items."""
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         self.__is_dirty = True
         self.__items.clear()
 
@@ -469,7 +469,7 @@ class PDOMap:
             IndexError: If the index is out of range.
             ValueError: If the item is not of the expected type.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         if not isinstance(item, self._PDO_MAP_ITEM_CLASS):
             raise ValueError(
                 f"Expected {self._PDO_MAP_ITEM_CLASS}, got {type(item)}. "
@@ -487,7 +487,7 @@ class PDOMap:
         Raises:
             IndexError: If the index is out of range.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         self.__is_dirty = True
         self.__items.__delitem__(index)
 
@@ -764,7 +764,7 @@ class PDOMap:
             ValueError: If the slave is not set or the map_register_index is None.
 
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         if self.__slave is None:
             raise ValueError("To write the PDOMap to the slave, the slave must be set.")
         if self.map_register_index is None:
@@ -937,10 +937,10 @@ class PDOServo(Servo, ABC):
         return self._dictionary  # type: ignore[return-value]
 
     @abstractmethod
-    def check_servo_is_in_preoperational_state(self) -> None:
+    def check_pdo_mapping_can_be_modified(self) -> None:
         """Checks if the PDO mapping can be modified.
 
-        For EtherCAT, this is the preoperational state. For SDCP, the cyclic mode must be disabled.
+        Each protocol defines the conditions, for example the EtherCAT pre-operational state.
 
         Raises:
             ILError: If the PDO mapping can not be modified.
@@ -1047,7 +1047,7 @@ class PDOServo(Servo, ABC):
 
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         self.write(self.RPDO_ASSIGN_TOTAL_UID, 0, subnode=0)
         self._rpdo_maps.clear()
 
@@ -1056,7 +1056,7 @@ class PDOServo(Servo, ABC):
 
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         self.write(self.TPDO_ASSIGN_TOTAL_UID, 0, subnode=0)
         self._tpdo_maps.clear()
 
@@ -1069,7 +1069,7 @@ class PDOServo(Servo, ABC):
 
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         self._write_pdo_assignment(
             list(self._rpdo_maps.values()), self.RPDO_ASSIGN_TOTAL_UID, self.RPDO_ASSIGN_FIRST_UID
         )
@@ -1083,7 +1083,7 @@ class PDOServo(Servo, ABC):
 
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         self._write_pdo_assignment(
             list(self._tpdo_maps.values()), self.TPDO_ASSIGN_TOTAL_UID, self.TPDO_ASSIGN_FIRST_UID
         )
@@ -1096,7 +1096,7 @@ class PDOServo(Servo, ABC):
         Args:
             slave_index: salve index.
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         self.map_tpdos()
         self.map_rpdos()
 
@@ -1122,7 +1122,7 @@ class PDOServo(Servo, ABC):
         Raises:
             ValueError: If the RPDOMap instance is not in the RPDOMap list.
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         if rpdo_map_index is None and rpdo_map is None:
             raise ValueError("The RPDOMap instance or the map index should be provided.")
         if rpdo_map is not None:
@@ -1150,7 +1150,7 @@ class PDOServo(Servo, ABC):
             ValueError: If the TPDOMap instance is not in the TPDOMap list.
 
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         if tpdo_map_index is None and tpdo_map is None:
             raise ValueError("The TPDOMap instance or the map index should be provided.")
         if tpdo_map is not None:
