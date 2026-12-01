@@ -1,0 +1,485 @@
+<?xml version="1.0" encoding="utf-8"?>
+<IngeniaDictionary>
+  <Header>
+    <Version>3.1</Version>
+    <DefaultLanguage>en_US</DefaultLanguage>
+  </Header>
+  <Body>
+    <Categories>
+      <Category id="IDENTIFICATION">
+        <Labels>
+          <Label lang="en_US">Product Identification</Label>
+        </Labels>
+      </Category>
+    </Categories>
+    <Devices>
+      <ETH-SDCP firmwareVersion="2.11.0" ProductCode="12345678" PartNumber="EVS-NET" RevisionNumber="196635">
+        <CANopenObjects>
+          <CANopenObject id="DRV_ID_PRODUCT_CODE" index="0x1000" datatype="VAR" axis="1">
+            <Labels>
+              <Label lang="en_US">Product code</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="r" dtype="u32" id="DRV_ID_PRODUCT_CODE" pdo_access="CONFIG" desc="Contains the product code of the drive" units="none" default="4E61BC00" cat_id="IDENTIFICATION" axis="1">
+                <Labels>
+                  <Label lang="en_US">Product code</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="ETG_COMMS_RPDO_MAP1" index="0x1600" datatype="RECORD">
+            <Labels>
+              <Label lang="en_US">RxPDO Map 1</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="u8" id="ETG_COMMS_RPDO_MAP1_TOTAL" pdo_access="CONFIG" desc="" units="none" default="04" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">SubIndex 000</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="1" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_1" pdo_access="CONFIG" desc="" units="none" default="10004060" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 1</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="2" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_2" pdo_access="CONFIG" desc="" units="none" default="20007a60" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 2</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="3" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_3" pdo_access="CONFIG" desc="" units="none" default="2000ff60" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 3</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="4" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_4" pdo_access="CONFIG" desc="" units="none" default="08006060" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 4</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="5" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_5" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 5</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="6" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_6" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 6</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="7" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_7" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 7</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="8" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_8" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 8</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="9" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_9" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 9</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="10" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_10" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 10</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="11" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_11" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 11</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="12" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_12" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 12</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="13" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_13" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 13</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="14" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_14" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 14</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="15" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP1_15" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 1 Element 15</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="ETG_COMMS_RPDO_MAP2" index="0x1601" datatype="RECORD">
+            <Labels>
+              <Label lang="en_US">RxPDO Map 2</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="u8" id="ETG_COMMS_RPDO_MAP2_TOTAL" pdo_access="CONFIG" desc="" units="none" default="02" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">SubIndex 000</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="1" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_1" pdo_access="CONFIG" desc="" units="none" default="10004060" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 1</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="2" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_2" pdo_access="CONFIG" desc="" units="none" default="20007a60" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 2</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="3" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_3" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 3</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="4" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_4" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 4</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="5" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_5" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 5</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="6" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_6" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 6</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="7" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_7" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 7</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="8" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_8" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 8</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="9" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_9" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 9</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="10" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_10" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 10</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="11" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_11" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 11</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="12" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_12" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 12</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="13" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_13" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 13</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="14" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_14" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 14</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="15" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_RPDO_MAP2_15" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO Map 2 Element 15</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="ETG_COMMS_TPDO_MAP1" index="0x1A00" datatype="RECORD">
+            <Labels>
+              <Label lang="en_US">TxPDO Map 1</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="u8" id="ETG_COMMS_TPDO_MAP1_TOTAL" pdo_access="CONFIG" desc="" units="none" default="04" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">SubIndex 000</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="1" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_1" pdo_access="CONFIG" desc="" units="none" default="10004160" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 1</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="2" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_2" pdo_access="CONFIG" desc="" units="none" default="20006460" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 2</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="3" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_3" pdo_access="CONFIG" desc="" units="none" default="20006c60" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 3</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="4" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_4" pdo_access="CONFIG" desc="" units="none" default="08006160" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 4</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="5" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_5" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 5</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="6" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_6" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 6</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="7" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_7" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 7</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="8" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_8" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 8</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="9" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_9" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 9</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="10" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_10" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 10</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="11" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_11" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 11</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="12" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_12" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 12</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="13" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_13" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 13</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="14" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_14" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 14</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="15" address_type="NVM_NONE" access="rw" dtype="u32" id="ETG_COMMS_TPDO_MAP1_15" pdo_access="CONFIG" desc="" units="none" default="00000000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO Map 1 Element 15</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="ETG_COMMS_RPDO_ASSIGN" index="0x1C12" datatype="ARRAY">
+            <Labels>
+              <Label lang="en_US">RxPDO assign</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="u8" id="ETG_COMMS_RPDO_ASSIGN_TOTAL" pdo_access="CONFIG" desc="" units="cnt" default="01" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">SubIndex 000</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="1" address_type="NVM_NONE" access="rw" dtype="u16" id="ETG_COMMS_RPDO_ASSIGN_1" pdo_access="CONFIG" desc="" units="none" default="0016" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO assign Element 1</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="2" address_type="NVM_NONE" access="rw" dtype="u16" id="ETG_COMMS_RPDO_ASSIGN_2" pdo_access="CONFIG" desc="" units="none" default="0000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO assign Element 2</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="3" address_type="NVM_NONE" access="rw" dtype="u16" id="ETG_COMMS_RPDO_ASSIGN_3" pdo_access="CONFIG" desc="" units="none" default="0000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">RxPDO assign Element 3</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="ETG_COMMS_TPDO_ASSIGN" index="0x1C13" datatype="ARRAY">
+            <Labels>
+              <Label lang="en_US">TxPDO assign</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="u8" id="ETG_COMMS_TPDO_ASSIGN_TOTAL" pdo_access="CONFIG" desc="" units="cnt" default="01" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">SubIndex 000</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="1" address_type="NVM_NONE" access="rw" dtype="u16" id="ETG_COMMS_TPDO_ASSIGN_1" pdo_access="CONFIG" desc="" units="none" default="001a" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO assign Element 1</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="2" address_type="NVM_NONE" access="rw" dtype="u16" id="ETG_COMMS_TPDO_ASSIGN_2" pdo_access="CONFIG" desc="" units="none" default="0000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO assign Element 2</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="3" address_type="NVM_NONE" access="rw" dtype="u16" id="ETG_COMMS_TPDO_ASSIGN_3" pdo_access="CONFIG" desc="" units="none" default="0000" cat_id="COMMUNICATIONS">
+                <Labels>
+                  <Label lang="en_US">TxPDO assign Element 3</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="DRV_STATE_CONTROL" index="0x2010" datatype="VAR" axis="1">
+            <Labels>
+              <Label lang="en_US">Control word</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="u16" id="DRV_STATE_CONTROL" pdo_access="CYCLIC_RX" desc="Parameter to manage the drive state machine. It is compliant with DS402." units="none" default="0000" cat_id="TARGET" axis="1">
+                <MonDistV3 address="0x0010" subnode="1" cyclic="CYCLIC_RX"/>
+                <Labels>
+                  <Label lang="en_US">Control word</Label>
+                </Labels>
+                <BitFields>
+                  <BitField name="SWITCH_ON" start="0" end="0"/>
+                  <BitField name="VOLTAGE_ENABLE" start="1" end="1"/>
+                  <BitField name="QUICK_STOP" start="2" end="2"/>
+                  <BitField name="ENABLE_OPERATION" start="3" end="3"/>
+                  <BitField name="RUN_SET_POINT_MANAGER" start="4" end="4"/>
+                  <BitField name="FAULT_RESET" start="7" end="7"/>
+                </BitFields>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="DRV_STATE_STATUS" index="0x2011" datatype="VAR" axis="1">
+            <Labels>
+              <Label lang="en_US">Status word</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="r" dtype="u16" id="DRV_STATE_STATUS" pdo_access="CYCLIC_TX" desc="" units="none" default="0000" cat_id="REPORTING" axis="1">
+                <MonDistV3 address="0x0011" subnode="1" cyclic="CYCLIC_TX"/>
+                <Labels>
+                  <Label lang="en_US">Status word</Label>
+                </Labels>
+                <BitFields>
+                  <BitField name="READY_TO_SWITCH_ON" start="0" end="0"/>
+                  <BitField name="SWITCHED_ON" start="1" end="1"/>
+                  <BitField name="OPERATION_ENABLED" start="2" end="2"/>
+                  <BitField name="FAULT" start="3" end="3"/>
+                  <BitField name="VOLTAGE_ENABLED" start="4" end="4"/>
+                  <BitField name="QUICK_STOP" start="5" end="5"/>
+                  <BitField name="SWITCH_ON_DISABLED" start="6" end="6"/>
+                  <BitField name="WARNING" start="7" end="7"/>
+                  <BitField name="TARGET_REACHED" start="10" end="10"/>
+                  <BitField name="SWITCH_LIMITS_ACTIVE" start="11" end="11"/>
+                  <BitField name="COMMUTATION_FEEDBACK_ALIGNED" start="14" end="14"/>
+                </BitFields>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="CL_POS_SET_POINT_VALUE" index="0x2020" datatype="VAR" axis="1">
+            <Labels>
+              <Label lang="en_US">Position set-point</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="s32" id="CL_POS_SET_POINT_VALUE" pdo_access="CYCLIC_RX" desc="User position set-point in counts" units="cnt" default="00000000" cat_id="TARGET" axis="1">
+                <MonDistV3 address="0x0020" subnode="1" cyclic="CYCLIC_RX"/>
+                <Labels>
+                  <Label lang="en_US">Position set-point</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="CL_VEL_SET_POINT_VALUE" index="0x2021" datatype="VAR" axis="1">
+            <Labels>
+              <Label lang="en_US">Target velocity</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="float" id="CL_VEL_SET_POINT_VALUE" pdo_access="CYCLIC_RX" desc="User velocity set-point for velocity modes" units="rev/s" default="00000000" cat_id="TARGET" axis="1">
+                <MonDistV3 address="0x0021" subnode="1" cyclic="CYCLIC_RX"/>
+                <Labels>
+                  <Label lang="en_US">Target velocity</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="CL_POS_FBK_VALUE" index="0x2030" datatype="VAR" axis="1">
+            <Labels>
+              <Label lang="en_US">Position actual value</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="r" dtype="s32" id="CL_POS_FBK_VALUE" pdo_access="CYCLIC_TX" desc="Position obtained from position feedback sensor in counts" units="cnt" default="00000000" cat_id="REPORTING" axis="1">
+                <MonDistV3 address="0x0030" subnode="1" cyclic="CYCLIC_TX"/>
+                <Labels>
+                  <Label lang="en_US">Position actual value</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="CL_VEL_FBK_VALUE" index="0x2031" datatype="VAR" axis="1">
+            <Labels>
+              <Label lang="en_US">Velocity actual value</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="r" dtype="float" id="CL_VEL_FBK_VALUE" pdo_access="CYCLIC_TX" desc="Velocity obtained from velocity feedback sensor in revolution per second" units="rev/s" default="00000000" cat_id="REPORTING" axis="1">
+                <MonDistV3 address="0x0031" subnode="1" cyclic="CYCLIC_TX"/>
+                <Labels>
+                  <Label lang="en_US">Velocity actual value</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="DIST_CFG_SAMPLES" index="0x58C4" datatype="VAR">
+            <Labels>
+              <Label lang="en_US">Disturbance buffer size</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="rw" dtype="u32" id="DIST_CFG_SAMPLES" pdo_access="CONFIG" desc="" units="none" default="00040000" cat_id="MONITORING">
+                <Labels>
+                  <Label lang="en_US">Disturbance buffer size</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+          <CANopenObject id="DIST_DATA" index="0x58B4" datatype="RECORD">
+            <Labels>
+              <Label lang="en_US">Disturbance data</Label>
+            </Labels>
+            <Subitems>
+              <Subitem subindex="0" address_type="NVM_NONE" access="r" dtype="u8" id="DIST_DATA_SUBINDEX_0" pdo_access="CONFIG" desc="Subindex 0 for disturbance data" units="none" default="01" cat_id="MONITORING">
+                <Labels>
+                  <Label lang="en_US">SubIndex 000</Label>
+                </Labels>
+              </Subitem>
+              <Subitem subindex="1" address_type="NVM_NONE" access="w" dtype="byteArray512" id="DIST_DATA_VALUE" pdo_access="CONFIG" desc="" units="none" default="0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" cat_id="MONITORING">
+                <Labels>
+                  <Label lang="en_US">Disturbance data</Label>
+                </Labels>
+              </Subitem>
+            </Subitems>
+          </CANopenObject>
+        </CANopenObjects>
+        <Errors>
+          <Error id="0x00003280" affected_module="Power stage" error_type="cyclic">
+            <Labels>
+              <Label lang="en_US">STO Active and Power stage is shutdown</Label>
+            </Labels>
+          </Error>
+        </Errors>
+      </ETH-SDCP>
+    </Devices>
+  </Body>
+  <DriveImage encoding="xs:base64Binary"></DriveImage>
+</IngeniaDictionary>

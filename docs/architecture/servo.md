@@ -12,6 +12,9 @@ classDiagram
   class EthernetServoBase {
     <<abstract>>
   }
+  class PDOServo {
+    <<abstract>>
+  }
   class EthercatServoBase {
     <<abstract>>
   }
@@ -35,9 +38,11 @@ classDiagram
   class VirtualSDCPServo
 
   Servo <|-- EthernetServoBase
-  Servo <|-- EthercatServoBase
+  Servo <|-- PDOServo
   Servo <|-- CanopenServoBase
   Servo <|-- TSNServoBase
+  PDOServo <|-- EthercatServoBase
+  PDOServo <|-- SDCPServo
 
   EthernetServoBase <|-- EthernetServo
   EthernetServoBase <|-- VirtualEthernetServo
@@ -57,6 +62,7 @@ classDiagram
 ```
 - **`Servo` (base)**: Common API for reading/writing registers and device state.
 - **`*ServoBase` (protocol base)**: Shared protocol rules for register access.
+- **`PDOServo` (PDO base)**: Protocol-agnostic PDO mapping. Protocols that support PDOs (EtherCAT, and experimental SDCP) inherit from it.
 - **`*Servo` (real)**: Real hardware implementation.
 - **`VirtualServoBase` (virtual common)**: Shared virtual device state + socket helpers.
 - **`Virtual*Servo` (virtual protocol)**: Protocol-specific virtual behavior (composes `VirtualServoBase`).

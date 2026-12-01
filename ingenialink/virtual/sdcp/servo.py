@@ -1,5 +1,7 @@
 from typing import Callable, Optional
 
+from typing_extensions import override
+
 from ingenialink import Servo
 from ingenialink.ethernet.tsn.sdcp.connection import DEFAULT_SDCP_PORT, SDCPConnection
 from ingenialink.ethernet.tsn.sdcp.servo import SDCPServo
@@ -41,6 +43,10 @@ class VirtualSDCPServo(SDCPServo):
             Connection to the virtual SDCP servo.
         """
         return SDCPConnection(target, interface, connection_timeout, self._port)
+
+    @override
+    def _check_pdo_support(self) -> None:
+        raise NotImplementedError("The virtual SDCP servo does not support PDOs.")
 
 
 __all__ = ["VIRTUAL_SDCP_INTERFACE", "VirtualSDCPServo"]

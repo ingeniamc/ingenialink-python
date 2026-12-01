@@ -661,24 +661,42 @@ class PDOMap:
         Returns:
             PDOMap instance.
         """
-        pdo_map = cls()
-        pdo_map.map_object = map_obj
-
         # First element of 8 bits, indicates the number of elements in the mapping.
         n_elements = value[0]
 
-        # Second byte is padding
-
-        for i in range(n_elements):
-            # Start reading from the third byte
-            item_map = int.from_bytes(
+        # Second byte is padding. Mappings start from the third byte.
+        mappings = [
+            int.from_bytes(
                 value[2 + i * MAP_REGISTER_BYTES : 2 + (i + 1) * MAP_REGISTER_BYTES], BIT_ENDIAN
             )
-            item = cls._PDO_MAP_ITEM_CLASS.from_register_mapping(item_map, dictionary)
-            pdo_map.add_item(item)
+            for i in range(n_elements)
+        ]
+        return cls.from_register_mappings(mappings, map_obj, dictionary, is_dirty)
 
+    @classmethod
+    def from_register_mappings(
+        cls: type[PDO_MAP_TYPE],
+        mappings: Sequence[int],
+        map_obj: "CanOpenObject",
+        dictionary: "CanopenDictionary",
+        is_dirty: bool,
+    ) -> PDO_MAP_TYPE:
+        """Create a PDOMap from its register mappings.
+
+        Args:
+            mappings: Register mappings of the items, in order.
+            map_obj: Mapping Canopen object.
+            dictionary: Canopen dictionary to retrieve the registers.
+            is_dirty: If the map has been modified since last read and not written to the slave.
+
+        Returns:
+            PDOMap instance.
+        """
+        pdo_map = cls()
+        pdo_map.map_object = map_obj
+        for item_map in mappings:
+            pdo_map.add_item(cls._PDO_MAP_ITEM_CLASS.from_register_mapping(item_map, dictionary))
         pdo_map.__is_dirty = is_dirty
-
         return pdo_map
 
     @classmethod
@@ -920,10 +938,12 @@ class PDOServo(Servo, ABC):
 
     @abstractmethod
     def check_servo_is_in_preoperational_state(self) -> None:
-        """Checks if the servo is in preoperational state.
+        """Checks if the PDO mapping can be modified.
+
+        For EtherCAT, this is the preoperational state. For SDCP, the cyclic mode must be disabled.
 
         Raises:
-            ILEcatStateError: if servo is not in preoperational state.
+            ILError: If the PDO mapping can not be modified.
         """
         raise NotImplementedError
 
@@ -1118,6 +1138,8 @@ class PDOServo(Servo, ABC):
     ) -> None:
         """Remove a TPDOMap from the TPDOMap list.
 
+        WARNING: This operation can not be done if the servo is not in pre-operational state.
+
         Args:
             tpdo_map: The TPDOMap instance to be removed.
             tpdo_map_index: The map index of the TPDOMap list to be removed.
@@ -1126,6 +1148,7 @@ class PDOServo(Servo, ABC):
             ValueError: If the TPDOMap instance is not in the TPDOMap list.
 
         """
+        self.check_servo_is_in_preoperational_state()
         if tpdo_map_index is None and tpdo_map is None:
             raise ValueError("The TPDOMap instance or the map index should be provided.")
         if tpdo_map is not None:

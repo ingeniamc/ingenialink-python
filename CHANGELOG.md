@@ -5,12 +5,14 @@
 - Added support for parsing and querying generic XDF register tags.
 - Added support for Python 3.13 and 3.14.
 - Add `EthercatSlaveGroup` support for configuring PDO maps and activating PDO exchange with selected EtherCAT servos.
+- Add experimental PDO mapping support for `SDCPServo`. The SDCP PDO UIDs and registers are provisional until the firmware supports PDOs.
 
 ### Changed
 - Make the PDO mapping and `PDONetworkManager` protocol-agnostic, so PDO support can be shared by other protocols. EtherCAT behaviour is unchanged.
 
 ### Fixed
 - Validate RPDO serialization before entering SafeOP and improve slave-state recovery when PDO startup fails.
+- `remove_tpdo_map` now checks the servo state before removing the map, as `remove_rpdo_map` does.
 - Ethernet `NetStatusListener` not detecting the drive reconnection on Windows when the socket was recreated while the drive was unreachable. The recreated socket now keeps its original source IP.
 
 ### Removed
