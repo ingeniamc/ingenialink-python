@@ -1,6 +1,6 @@
 import contextlib
 from abc import ABC
-from collections.abc import Iterator
+from collections.abc import Generator
 from typing import Callable, Optional, Union
 
 import canopen
@@ -39,6 +39,8 @@ class CanopenEmergencyMessage(EmergencyMessage):
 class CanopenServoBase(Servo, ABC):
     """Declaration of the base CANopen servo behavior."""
 
+    MAX_WRITE_SIZE = CAN_MAX_WRITE_SIZE
+
 
 class CanopenServo(CanopenServoBase):
     """CANopen Servo instance.
@@ -53,8 +55,6 @@ class CanopenServo(CanopenServoBase):
             If not specified, no callback will be called.
 
     """
-
-    MAX_WRITE_SIZE = CAN_MAX_WRITE_SIZE
 
     STATUS_WORD_REGISTERS = "DRV_STATE_STATUS"
     RESTORE_COCO_ALL = "CIA301_COMMS_RESTORE_ALL"
@@ -172,7 +172,7 @@ class CanopenServo(CanopenServoBase):
         self.__node.sdo.RESPONSE_TIMEOUT = value
 
     @contextlib.contextmanager
-    def _minimum_sdo_timeout(self, value: float) -> Iterator[None]:
+    def _minimum_sdo_timeout(self, value: float) -> Generator[None, None, None]:
         """Context manager to ensure a minimum SDO timeout for the node.
 
         This context manager will only increase the current SDO timeout; it will
@@ -272,4 +272,7 @@ class CanopenServo(CanopenServoBase):
     @node.setter
     def node(self, node: canopen.RemoteNode) -> None:
         """Remote node of the servo."""
+        if node is self.__node:
+            return
+        node.emcy.add_callback(self._on_emcy)
         self.__node = node

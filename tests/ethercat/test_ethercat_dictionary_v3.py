@@ -1,3 +1,5 @@
+from xml.etree import ElementTree
+
 import pytest
 
 import tests.resources
@@ -59,6 +61,26 @@ def test_read_dictionary_registers():
         assert expected_regs_per_subnode[subnode] == list(subnode_registers)
         for reg in subnode_registers.values():
             assert isinstance(reg, EthercatRegister)
+
+
+def test_read_canopen_subitem_tags(tmp_path):
+    """CANopen subitem tags preserve unknown strings and default to empty."""
+    tree = ElementTree.parse(tests.resources.TEST_DICT_ECAT_EOE_v3)
+    subitem = tree.find('.//ECATDevice//Subitem[@id="DRV_DIAG_ERROR_LAST_COM"]')
+    assert subitem is not None
+    tags_element = ElementTree.SubElement(subitem, "Tags")
+    for tag_value in ("vendor-extension", " vendor-specific ", "vendor-extension"):
+        ElementTree.SubElement(tags_element, "Tag").text = tag_value
+
+    dictionary_path = tmp_path / "tagged-ethercat.xdf"
+    tree.write(dictionary_path, encoding="utf-8", xml_declaration=True)
+    dictionary = EthercatDictionaryV3(dictionary_path.as_posix())
+
+    assert dictionary.registers(0)["DRV_DIAG_ERROR_LAST_COM"].tags == frozenset({
+        "vendor-extension",
+        "vendor-specific",
+    })
+    assert dictionary.registers(0)["TEST_SISO_REGISTER"].tags == frozenset()
 
 
 def test_read_dictionary_categories():

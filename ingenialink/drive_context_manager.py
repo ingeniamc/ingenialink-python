@@ -47,7 +47,7 @@ def _execute_with_retry(
     for attempt in range(1, max_attempts + 1):
         try:
             return operation()
-        except Exception as e:  # noqa: PERF203
+        except Exception as e:  # ruff: ignore[try-except-in-loop]
             if attempt < max_attempts:
                 logger.info(
                     f"{register.identifier} failed to {action_name} on axis={register.subnode} "
@@ -428,7 +428,7 @@ class DriveRegistersSession:
 
     def _register_update_callback(
         self,
-        servo: Servo,  # noqa: ARG002 - required by callback signature, unused here
+        servo: Servo,  # ruff: ignore[unused-method-argument] - required by callback signature, unused here
         register: Register,
         value: REG_VALUE,
     ) -> None:
@@ -555,6 +555,27 @@ class DriveRegistersSession:
             if baseline_value is None:
                 result.skipped.append(SkippedEntry(register, "No baseline value"))
                 continue
+
+            if current_value is None:
+                live_value = _read_with_retry(self.servo, register)
+                logger.debug(
+                    f"Reconciling dirty register {register.identifier!s}: "
+                    f"baseline={baseline_value!r}, live={live_value!r}, "
+                    f"axis={register.subnode}"
+                )
+                if live_value is None:
+                    logger.debug(
+                        f"Could not determine the live value of {register.identifier!s} "
+                        f"on axis={register.subnode}; falling back to baseline write"
+                    )
+                if live_value == baseline_value:
+                    logger.debug(
+                        f"Skipping restore for {register.identifier!s} because live value "
+                        "already matches baseline"
+                    )
+                    del self._changes[register]
+                    continue
+                current_value = live_value
 
             if current_value == baseline_value:
                 del self._changes[register]
@@ -807,7 +828,7 @@ class DriveContextManager:
 
     def _complete_access_callback(
         self,
-        servo: Servo,  # noqa: ARG002
+        servo: Servo,
         register: Union["CanopenRegister"],
         value: Union[int, float, str, bytes],
         operation: RegisterAccessOperation,

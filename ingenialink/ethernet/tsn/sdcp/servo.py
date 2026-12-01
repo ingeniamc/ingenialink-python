@@ -3,6 +3,7 @@
 from threading import Lock
 from typing import Any, Callable, Optional
 
+from ingenialink.constants import SDCP_MAX_WRITE_SIZE
 from ingenialink.dictionary import Interface
 from ingenialink.ethernet.register import SDCPRegister
 from ingenialink.ethernet.tsn.servo import TSNServoBase
@@ -36,6 +37,8 @@ class SDCPServo(TSNServoBase):
     """
 
     interface = Interface.SDCP
+    MAX_WRITE_SIZE = SDCP_MAX_WRITE_SIZE
+    """Maximum bytes of disturbance data sent in each SDCP Write request."""
 
     _CONNECTION_TIMEOUT_S = 1.0
     _INITIAL_TRANSACTION_ID = 0x0000
@@ -94,7 +97,7 @@ class SDCPServo(TSNServoBase):
             request = SDCPWriteRequest(self._next_transaction_id(), reg.idx, reg.subidx, data)
             response = self._connection.request(request)
             if isinstance(response, SDCPWriteResponseError):
-                raise ILIOError(f"SDCP write failed with error code 0x{response.error_code:08X}")
+                raise ILIOError(f"SDCP write failed with error code 0x{response.error_code:04X}")
             if not isinstance(response, SDCPWriteResponse):
                 raise ILIOError(f"Unexpected SDCP write response: {response}")
 
@@ -115,7 +118,7 @@ class SDCPServo(TSNServoBase):
             request = SDCPReadRequest(self._next_transaction_id(), reg.idx, reg.subidx)
             response = self._connection.request(request)
             if isinstance(response, SDCPReadResponseError):
-                raise ILIOError(f"SDCP read failed with error code 0x{response.error_code:08X}")
+                raise ILIOError(f"SDCP read failed with error code 0x{response.error_code:04X}")
             if not isinstance(response, SDCPReadResponse):
                 raise ILIOError(f"Unexpected SDCP read response: {response}")
             return response.value

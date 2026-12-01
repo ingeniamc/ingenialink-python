@@ -107,7 +107,7 @@ def _canopen_connection_register_assertions(
 
 
 @pytest.mark.canopen
-@pytest.mark.valid_versions_for_standard_comocos(max="2.7.9")
+@pytest.mark.valid_versions_for_standard_comocos(fw_ranges=[(None, "2.7.9")])
 def test_canopen_connection_register_old_firmware(
     servo: "CanopenServo", net: "CanopenNetwork"
 ) -> None:
@@ -117,7 +117,7 @@ def test_canopen_connection_register_old_firmware(
 
 
 @pytest.mark.canopen
-@pytest.mark.valid_versions_for_standard_comocos(min="2.8.0")
+@pytest.mark.valid_versions_for_standard_comocos(fw_ranges=[("2.8.0", None)])
 @pytest.mark.not_valid_for_standard_cocomoco()  # CoCo-MoCos units have never been cleaned
 def test_canopen_connection_register(servo: "CanopenServo", net: "CanopenNetwork") -> None:
     """New firmware versions represent None units with None, not '-'."""

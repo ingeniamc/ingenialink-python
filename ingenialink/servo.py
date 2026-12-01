@@ -4,7 +4,7 @@ import time
 from abc import abstractmethod
 from collections.abc import Iterator
 from enum import Enum, auto
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, ClassVar, Optional, Union
 from xml.etree import ElementTree
 
 import ingenialogger
@@ -398,8 +398,20 @@ class Servo:
     """
 
     _REGISTER_BYTE_ORDER: ByteOrder = ByteOrder.LITTLE
+    """Byte order of the register values read and written through SDOs."""
 
-    MAX_WRITE_SIZE = 1
+    _MONITORING_DISTURBANCE_BYTE_ORDER: ByteOrder = ByteOrder.LITTLE
+    """Byte order of the samples packed in the monitoring and disturbance data buffers.
+
+    The buffers carry the drive's raw memory, so they are little endian on every protocol,
+    even on those that frame register values in big endian.
+    """
+
+    MAX_WRITE_SIZE: ClassVar[int]
+    """Maximum bytes of disturbance data sent in each write.
+
+    Each protocol base defines it, so that the real and the virtual servos share it.
+    """
 
     STATUS_WORD_REGISTERS = "DRV_STATE_STATUS"
     STATUS_WORD_READY_TO_SWITCH_ON = "READY_TO_SWITCH_ON"
@@ -569,7 +581,7 @@ class Servo:
             try:
                 target_reg = self._get_reg(config_reg.uid, subnode=config_reg.subnode)
                 stored_data = self.read(target_reg, config_reg.subnode)
-            except ILError as e:  # noqa: PERF203
+            except ILError as e:  # ruff: ignore[try-except-in-loop]
                 il_error = f"{config_reg.uid} -- {e}"
                 logger.error(
                     "Exception during check_configuration, register %s: %s",
@@ -612,7 +624,7 @@ class Servo:
 
             try:
                 table_helper = Table(self, dict_table)
-            except Exception as e:  # noqa: PERF203
+            except Exception as e:
                 logger.error(
                     "Exception during check_configuration creating Table %s: %s",
                     config_table.uid,
@@ -632,7 +644,7 @@ class Servo:
 
     def _adapt_configuration_file_storage_value(
         self,
-        configuration_file: ConfigurationFile,  # noqa: ARG002
+        configuration_file: ConfigurationFile,  # ruff: ignore[unused-method-argument]
         config_register: ConfigRegister,
         target_register: Register,
     ) -> bytes:
@@ -699,7 +711,7 @@ class Servo:
                     xcf_instance, config_register, target_register
                 )
                 self._write_raw(target_register, data)
-            except ILError as e:  # noqa: PERF203
+            except ILError as e:  # ruff: ignore[try-except-in-loop]
                 exception_message = (
                     f"Exception during load_configuration, register {config_register.uid}: {e}"
                 )
@@ -724,7 +736,7 @@ class Servo:
             # Load values of the table
             try:
                 Table(self, dict_table).load_from_config_table(config_table)
-            except ILError as e:  # noqa: PERF203
+            except ILError as e:
                 exception_message = (
                     f"Exception during load_configuration, table {config_table.uid}: {e}"
                 )
@@ -781,7 +793,7 @@ class Servo:
                     configuration_register.storage = storage
                     configuration_register.storage_valid = True
                     xcf_instance.add_register(configuration_register, storage)
-                except (ILError, NotImplementedError) as e:  # noqa: PERF203
+                except (ILError, NotImplementedError) as e:  # ruff: ignore[try-except-in-loop]
                     logger.error(
                         "Exception during save_configuration, register %s: %s",
                         str(configuration_register.identifier),
@@ -792,7 +804,7 @@ class Servo:
             try:
                 config_table = Table(self, dict_table).to_config_table()
                 xcf_instance.add_config_table(config_table)
-            except Exception as e:  # noqa: PERF203
+            except Exception as e:  # ruff: ignore[try-except-in-loop]
                 logger.error(f"Exception during save_configuration, table {dict_table.id}: {e}")
 
         xcf_instance.save_to_xcf(config_file)
@@ -1517,7 +1529,7 @@ class Servo:
                 val = convert_bytes_to_dtype(
                     block_data[:channel_data_size],
                     self.__monitoring_dtype[channel],
-                    self._REGISTER_BYTE_ORDER,
+                    self._MONITORING_DISTURBANCE_BYTE_ORDER,
                 )
                 if not isinstance(val, (int, float)):
                     continue
@@ -1577,7 +1589,9 @@ class Servo:
         for sample_idx in range(num_samples):
             for channel in range(len(data_arr_aux)):
                 val = convert_dtype_to_bytes(
-                    data_arr_aux[channel][sample_idx], dtypes[channel], self._REGISTER_BYTE_ORDER
+                    data_arr_aux[channel][sample_idx],
+                    dtypes[channel],
+                    self._MONITORING_DISTURBANCE_BYTE_ORDER,
                 )
                 data += val
         chunks = [data[i : i + max_size] for i in range(0, len(data), max_size)]
