@@ -831,6 +831,8 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         if group is None:
             if not pdo_servo_list:
                 logger.warning("There are no PDOs assigned to any connected slave.")
+                self._active_slave_group = EthercatSlaveGroup((), group_id=0)
+                self._pdo_exchange_active = False
                 return
             group = EthercatSlaveGroup(pdo_servo_list)
 
@@ -846,6 +848,8 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
             )
         if not group.servos:
             logger.warning("There are no PDOs assigned to any selected connected slave.")
+            self._active_slave_group = EthercatSlaveGroup((), group_id=0)
+            self._pdo_exchange_active = False
             return
 
         try:
@@ -923,6 +927,8 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         if release_gil is None:
             release_gil = self.__gil_release_config.send_receive_processdata
         active_servos = list(self._active_slave_group.servos)
+        if not active_servos:
+            return
         group_id = self._active_slave_group.group_id
         assert group_id is not None
         for servo in active_servos:

@@ -643,6 +643,34 @@ def test_config_pdo_maps_rejects_group_zero_for_subset(
 
 
 @pytest.mark.pcap
+@pytest.mark.usefixtures(pysoem_mock_network.__name__)
+@pytest.mark.parametrize(
+    ("requested_group", "exchange_active"),
+    [(None, True), (EthercatSlaveGroup(()), False)],
+    ids=["default-group", "empty-group"],
+)
+def test_start_pdos_without_mappings_clears_active_group(
+    mocker: "MockerFixture", requested_group, exchange_active: bool
+) -> None:
+    net = EthercatNetwork("dummy_ifname")
+    servo = mocker.Mock(slave_id=1, _rpdo_maps={}, _tpdo_maps={})
+    net.servos = [servo]
+    net._active_slave_group = EthercatSlaveGroup([servo], group_id=1)
+    net._pdo_exchange_active = exchange_active
+    net._EthercatNetwork__is_master_running = True
+    send_mock = mocker.patch.object(net._ecat_master, "send_processdata", create=True)
+
+    net.start_pdos(group=requested_group)
+    net.send_receive_processdata()
+
+    assert not net._pdo_exchange_active
+    assert not net._active_slave_group.servos
+    servo.generate_pdo_outputs.assert_not_called()
+    send_mock.assert_not_called()
+    net.close_ecat_master()
+
+
+@pytest.mark.pcap
 @pytest.mark.parametrize("overlapping_io_map", [False, True])
 @pytest.mark.usefixtures(pysoem_mock_network.__name__)
 def test_send_receive_processdata_uses_active_group_and_group_wkc(
