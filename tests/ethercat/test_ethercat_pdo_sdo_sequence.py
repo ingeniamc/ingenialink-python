@@ -290,4 +290,4 @@ class TestProtocolHooks:
     def test_safe_pdo_check_passes_without_safe_dictionary(self, servo) -> None:
         """Test that the safe PDO check passes when the dictionary has no safe configuration."""
         assert servo.dictionary.is_safe is False
-        assert servo.check_safe_pdo_configuration() is True
+        assert servo.validate_pdo_config() is True

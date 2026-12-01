@@ -32,8 +32,8 @@ class RecordingPDOServo(PDOServo):
         if not self.mapping_allowed:
             raise RuntimeError("Mapping is not allowed in this state.")
 
-    def check_safe_pdo_configuration(self) -> bool:
-        """Record the safe PDO check.
+    def validate_pdo_config(self) -> bool:
+        """Record the PDO config validation.
 
         Returns:
             The configured safe PDO result.

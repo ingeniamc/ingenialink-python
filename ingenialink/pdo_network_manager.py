@@ -228,12 +228,13 @@ class PDONetworkManager:
         finally:
             self._is_starting_pdos = False
 
-    def check_safe_pdo_configuration(self) -> bool:
-        """Returns True if safe drives have their safe PDOs configured.
+    def validate_pdo_config(self) -> bool:
+        """Check the PDO configuration of every PDO servo supervised by the network.
 
-        If there are no safe drives connected to the network, it also returns True.
+        Returns:
+            True if every PDO servo has a valid PDO configuration, or if there are none.
         """
-        return all(servo.check_safe_pdo_configuration() for servo in self._net.pdo_servos)
+        return all(servo.validate_pdo_config() for servo in self._net.pdo_servos)
 
     def start_pdos(
         self,
@@ -372,10 +373,10 @@ class PDONetworkManager:
         Args:
             exc: Exception that was raised in the PDO process data thread.
         """
-        if not self.check_safe_pdo_configuration():
+        if not self.validate_pdo_config():
             exc = ILError(
-                f"{exc} \nThe PDO exchange has been stopped due to a wrong PDO configuration "
-                "in a safe drive. Please, check that the safe PDOs are correctly mapped. "
+                f"{exc} \nThe PDO exchange has been stopped due to an invalid PDO configuration. "
+                "Please, check that the PDO maps are correctly configured."
             )
         self.logger.error(exc)
         self._pdo_exception_publisher.notify(exc)

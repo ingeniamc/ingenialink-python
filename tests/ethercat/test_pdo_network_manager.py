@@ -368,22 +368,18 @@ def test_pdo_mapping_can_change_after_stop(net: "EthercatNetwork", servo: "Ether
 
 
 @pytest.mark.ethercat
-def test_check_safe_pdo_configuration_not_safe_drive(
-    net: "EthercatNetwork", servo: "EthercatServo"
-) -> None:
+def test_validate_pdo_config_not_safe_drive(net: "EthercatNetwork", servo: "EthercatServo") -> None:
     """If drive is not safe, it is considered that the configuration is valid."""
     assert servo.dictionary.is_safe is False
-    valid_safe_pdo_config: bool = net.pdo_manager.check_safe_pdo_configuration()
+    valid_safe_pdo_config: bool = net.pdo_manager.validate_pdo_config()
     assert valid_safe_pdo_config is True
 
 
 @pytest.mark.fsoe
-def test_check_safe_pdo_configuration_safe_drive(
-    net: "EthercatNetwork", servo: "EthercatServo"
-) -> None:
+def test_validate_pdo_config_safe_drive(net: "EthercatNetwork", servo: "EthercatServo") -> None:
     # Nothing mapped yet
     assert servo.dictionary.is_safe is True
-    valid_safe_pdo_config = net.pdo_manager.check_safe_pdo_configuration()
+    valid_safe_pdo_config = net.pdo_manager.validate_pdo_config()
     assert valid_safe_pdo_config is False
 
     # Add a padding item to both RPDO and TPDO maps
@@ -400,7 +396,7 @@ def test_check_safe_pdo_configuration_safe_drive(
 
     # Map safe PDOs
     servo.set_pdo_map_to_slave(rpdo_maps=[rpdo_map], tpdo_maps=[tpdo_map])
-    valid_safe_pdo_config = net.pdo_manager.check_safe_pdo_configuration()
+    valid_safe_pdo_config = net.pdo_manager.validate_pdo_config()
     assert valid_safe_pdo_config is True
 
 
@@ -410,7 +406,7 @@ def test_start_pdos_in_safe_drive_without_safe_pdos_mapped_triggers_error(
 ) -> None:
     """If drive is safe, but safe PDOs are not mapped, an error is raised when starting PDOs."""
     assert servo.dictionary.is_safe is True
-    valid_safe_pdo_config = net.pdo_manager.check_safe_pdo_configuration()
+    valid_safe_pdo_config = net.pdo_manager.validate_pdo_config()
     assert valid_safe_pdo_config is False
 
     exceptions = []
@@ -427,8 +423,8 @@ def test_start_pdos_in_safe_drive_without_safe_pdos_mapped_triggers_error(
     assert len(exceptions) == 1
 
     assert (
-        "The PDO exchange has been stopped due to a wrong PDO configuration in a safe drive. "
-        "Please, check that the safe PDOs are correctly mapped."
+        "The PDO exchange has been stopped due to an invalid PDO configuration. "
+        "Please, check that the PDO maps are correctly configured."
     ) in str(exceptions[0])
 
 
