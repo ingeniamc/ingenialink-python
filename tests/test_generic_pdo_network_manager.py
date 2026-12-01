@@ -159,8 +159,8 @@ def test_pdo_exchange_error_stops_pdos_and_notifies(error, expected_text):
 
 def test_exchange_error_with_unsafe_servo_notifies_safe_configuration_error():
     """Test that an exchange error on a wrong safe PDO configuration reports both problems."""
-    safe = MagicMock(check_safe_pdo_configuration=MagicMock(return_value=True))
-    unsafe = MagicMock(check_safe_pdo_configuration=MagicMock(return_value=False))
+    safe = MagicMock(validate_pdo_config=MagicMock(return_value=True))
+    unsafe = MagicMock(validate_pdo_config=MagicMock(return_value=False))
     net = FakePDONetwork(
         servos=[safe, unsafe], fail_on_cycle=2, error=ILPDOExchangeError("link lost")
     )
@@ -174,7 +174,7 @@ def test_exchange_error_with_unsafe_servo_notifies_safe_configuration_error():
 
     message = str(errors[0])
     assert "link lost" in message
-    assert "wrong PDO configuration in a safe drive" in message
+    assert "invalid PDO configuration" in message
     assert net.cycles == 2
     assert net.stopped == 1
 
@@ -224,19 +224,19 @@ def test_slow_iteration_mentions_watchdog_only_when_supervised(supervised):
     assert ("higher than the watchdog timeout" in str(errors[0])) is supervised
 
 
-def test_check_safe_pdo_configuration_requires_every_servo_to_be_safe():
-    """Test that the safe check passes only when every supervised servo is safe."""
-    safe = MagicMock(check_safe_pdo_configuration=MagicMock(return_value=True))
-    unsafe = MagicMock(check_safe_pdo_configuration=MagicMock(return_value=False))
+def test_validate_pdo_config_requires_every_servo_to_be_valid():
+    """Test that the PDO config check passes only when every supervised servo is valid."""
+    safe = MagicMock(validate_pdo_config=MagicMock(return_value=True))
+    unsafe = MagicMock(validate_pdo_config=MagicMock(return_value=False))
 
-    assert FakePDONetwork(servos=[safe]).pdo_manager.check_safe_pdo_configuration() is True
-    assert FakePDONetwork(servos=[safe, unsafe]).pdo_manager.check_safe_pdo_configuration() is False
+    assert FakePDONetwork(servos=[safe]).pdo_manager.validate_pdo_config() is True
+    assert FakePDONetwork(servos=[safe, unsafe]).pdo_manager.validate_pdo_config() is False
 
 
 def test_watchdog_and_safe_check_only_apply_to_pdo_servos():
     """Test that watchdog and safe checks ignore connected servos outside the PDO set."""
-    supervised = MagicMock(check_safe_pdo_configuration=MagicMock(return_value=True))
-    excluded = MagicMock(check_safe_pdo_configuration=MagicMock(return_value=False))
+    supervised = MagicMock(validate_pdo_config=MagicMock(return_value=True))
+    excluded = MagicMock(validate_pdo_config=MagicMock(return_value=False))
     excluded.set_pdo_watchdog_time.side_effect = RuntimeError("must not be touched")
     net = FakePDONetwork(servos=[supervised])
     net.connected_servos = [supervised, excluded]
@@ -251,7 +251,7 @@ def test_watchdog_and_safe_check_only_apply_to_pdo_servos():
     assert net.started == 1
     supervised.set_pdo_watchdog_time.assert_called_once()
     excluded.set_pdo_watchdog_time.assert_not_called()
-    assert net.pdo_manager.check_safe_pdo_configuration() is True
+    assert net.pdo_manager.validate_pdo_config() is True
 
 
 def test_network_initializes_pdo_network_behind_it_in_mro():

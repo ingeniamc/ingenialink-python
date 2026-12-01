@@ -84,7 +84,12 @@ class EthercatServoBase(PDOServo):
     _SAFE_PDO_MAP_SUBNODE = 1
 
     @override
-    def check_safe_pdo_configuration(self) -> bool:
+    def validate_pdo_config(self) -> bool:
+        """Check whether the assigned PDO maps include the safe PDO maps.
+
+        Returns:
+            True if the PDO configuration is safe, False otherwise.
+        """
         if not self.dictionary.is_safe:
             return True
         safe_rpdo_idx = self.dictionary.get_object(

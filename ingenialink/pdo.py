@@ -948,11 +948,13 @@ class PDOServo(Servo, ABC):
         raise NotImplementedError
 
     @abstractmethod
-    def check_safe_pdo_configuration(self) -> bool:
-        """Check whether the assigned PDO maps include the safe PDO maps.
+    def validate_pdo_config(self) -> bool:
+        """Validate the PDO configuration of the servo.
+
+        Each protocol defines what is validated.
 
         Returns:
-            True if the PDO configuration is safe, False otherwise.
+            True if the PDO configuration is valid, False otherwise.
         """
         raise NotImplementedError
 
