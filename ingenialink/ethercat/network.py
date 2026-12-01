@@ -6,7 +6,6 @@ import time
 from collections import OrderedDict
 from collections.abc import Generator
 from contextlib import contextmanager
-from functools import lru_cache
 from threading import Thread
 from typing import TYPE_CHECKING, Callable, Generic, Optional, Union, cast
 
@@ -38,6 +37,7 @@ from ingenialink.exceptions import (
     ILWrongWorkingCountError,
 )
 from ingenialink.network import NetDevEvt, NetProt, NetState, Network, ServoTarget, SlaveInfo
+from ingenialink.utils._utils import weak_lru
 
 logger = ingenialogger.get_logger(__name__)
 
@@ -747,7 +747,7 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         for servo in self.servos:
             servo.process_pdo_inputs()
 
-    @lru_cache
+    @weak_lru()
     def __get_servo_by_slave(self, slave: "CdefSlave") -> Optional[EthercatServo]:
         """Get the EthercatServo instance corresponding to a given CdefSlave.
 

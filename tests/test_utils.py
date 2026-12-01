@@ -1,10 +1,17 @@
+import gc
 import time
+import weakref
 
 import pytest
 
 from ingenialink.enums.register import ByteOrder, RegDtype
 from ingenialink.exceptions import ILValueError
-from ingenialink.utils._utils import convert_bytes_to_dtype, convert_dtype_to_bytes, weak_lru
+from ingenialink.utils._utils import (
+    convert_bytes_to_dtype,
+    convert_dtype_to_bytes,
+    weak_lru,
+    weak_lru_property,
+)
 from ingenialink.utils.event import create_event
 from ingenialink.utils.timeout import Timeout
 
@@ -88,6 +95,102 @@ def test_weak_lru_cache():
 
     assert result1 == 50
     assert result2 == 50
+
+
+def test_weak_lru_cache_is_independent_per_instance():
+    """Each instance owns its cache, so results do not leak between instances."""
+    first = ExpensiveCalculator(2)
+    second = ExpensiveCalculator(3)
+
+    assert first.compute(5) == 10
+    assert second.compute(5) == 15
+    assert first.calls == 1
+    assert second.calls == 1
+
+
+def test_weak_lru_cache_releases_instance_with_self_referencing_result():
+    """A cached result that references its instance must not keep the instance alive."""
+
+    class SelfReferencing:
+        @weak_lru()
+        def me(self):
+            return self
+
+    obj = SelfReferencing()
+    obj.me()
+    ref = weakref.ref(obj)
+    del obj
+    gc.collect()
+
+    assert ref() is None
+
+
+def test_weak_lru_cache_respects_maxsize():
+    """Entries beyond maxsize are evicted, so the least recently used value is recomputed."""
+
+    class Bounded:
+        def __init__(self):
+            self.calls = 0
+
+        @weak_lru(maxsize=2)
+        def double(self, x):
+            self.calls += 1
+            return x * 2
+
+    obj = Bounded()
+    obj.double(1)
+    obj.double(2)
+    obj.double(3)
+    obj.double(1)
+
+    assert obj.calls == 4
+
+
+def test_weak_lru_property_returns_value_and_caches_it():
+    """The property returns the getter value and computes it only once per instance."""
+
+    class WithProperty:
+        def __init__(self):
+            self.calls = 0
+
+        @weak_lru_property()
+        def value(self):
+            self.calls += 1
+            return 42
+
+    obj = WithProperty()
+
+    assert obj.value == 42
+    assert obj.value == 42
+    assert obj.calls == 1
+
+
+def test_weak_lru_property_accessed_on_class_returns_property():
+    """Accessing the property through the class returns the property object itself."""
+
+    class WithProperty:
+        @weak_lru_property()
+        def value(self):
+            return 42
+
+    assert isinstance(WithProperty.value, property)
+
+
+def test_weak_lru_property_releases_instance_with_self_referencing_result():
+    """A cached property value that references its instance must not keep the instance alive."""
+
+    class SelfReferencing:
+        @weak_lru_property()
+        def me(self):
+            return self
+
+    obj = SelfReferencing()
+    assert obj.me is obj
+    ref = weakref.ref(obj)
+    del obj
+    gc.collect()
+
+    assert ref() is None
 
 
 def test_timeout():

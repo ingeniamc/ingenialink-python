@@ -2,8 +2,7 @@ import functools
 import logging
 import struct
 import warnings
-import weakref
-from typing import Any, Callable, Optional, TypeVar, Union, cast
+from typing import Any, Callable, Generic, Optional, TypeVar, Union, cast
 from xml.etree import ElementTree
 
 import ingenialogger
@@ -83,31 +82,120 @@ def deprecated(
 _T = TypeVar("_T")
 
 
+class _WeakLRUDescriptor(Generic[_T]):
+    """Descriptor that creates an independent LRU cache per instance."""
+
+    def __init__(
+        self,
+        func: Callable[..., _T],
+        *,
+        maxsize: Optional[int],
+        typed: bool,
+    ) -> None:
+        self._func = func
+        self._maxsize = maxsize
+        self._typed = typed
+        self._cache_attribute: Optional[str] = None
+        functools.update_wrapper(self, func)  # type: ignore[arg-type]
+
+    def __set_name__(self, owner: type[Any], name: str) -> None:
+        """Store the attribute name used to keep the per-instance cache.
+
+        Args:
+            owner: class that owns the descriptor.
+            name: attribute name of the decorated method.
+        """
+        self._cache_attribute = f"__weak_lru_cache_{name}"
+
+    def __get__(self, instance: Any, owner: Optional[type[Any]] = None) -> Any:
+        """Return the cached method bound to the given instance.
+
+        Args:
+            instance: instance the method is accessed from.
+            owner: class of the instance.
+
+        Returns:
+            The per-instance cached method, or the descriptor when accessed through the class.
+
+        Raises:
+            RuntimeError: if the descriptor was not initialized by its owner class.
+        """
+        if instance is None:
+            return self
+        if self._cache_attribute is None:
+            raise RuntimeError("weak_lru descriptor has not been initialized")
+        try:
+            return instance.__dict__[self._cache_attribute]
+        except KeyError:
+            pass
+        bound_method = self._func.__get__(instance, owner)
+        cached_method = functools.lru_cache(maxsize=self._maxsize, typed=self._typed)(bound_method)
+        instance.__dict__[self._cache_attribute] = cached_method
+        return cached_method
+
+
 def weak_lru(
-    maxsize: int = 128, typed: bool = False
+    maxsize: Optional[int] = 128, typed: bool = False
 ) -> Callable[[Callable[..., _T]], Callable[..., _T]]:
-    """Decorator that allows safe use of lru_cache in class methods.
+    """Cache method results using an independent LRU cache per instance.
+
+    The cache is stored on the instance, not on the class, so the cache never keeps
+    the instance alive. Use it on instance methods instead of `functools.lru_cache`.
 
     Args:
-        maxsize: maximum size. Defaults to 128.
-        typed: typed. Defaults to False.
+        maxsize: maximum number of entries kept per instance. None means unbounded.
+        typed: if True, arguments of different types are cached separately.
 
     Returns:
-        wrapped method.
+        decorator that wraps the method with a per-instance cache.
     """
 
     def decorator(func: Callable[..., _T]) -> Callable[..., _T]:
-        ref = weakref.ref
+        return cast("Callable[..., _T]", _WeakLRUDescriptor(func, maxsize=maxsize, typed=typed))
 
-        @functools.lru_cache(maxsize, typed)
-        def _func(_self: Any, /, *args: Any, **kwargs: Any) -> _T:
-            return func(_self(), *args, **kwargs)
+    return decorator
 
-        @functools.wraps(func)
-        def wrapper(self: Any, /, *args: Any, **kwargs: Any) -> _T:
-            return _func(ref(self), *args, **kwargs)
 
-        return cast("Callable[..., _T]", wrapper)
+class _WeakLRUProperty(property):
+    """Property whose getter result is cached per instance."""
+
+    def __init__(
+        self,
+        func: Callable[..., _T],
+        *,
+        maxsize: Optional[int],
+        typed: bool,
+    ) -> None:
+        super().__init__(func)
+        self._descriptor = _WeakLRUDescriptor(func, maxsize=maxsize, typed=typed)
+
+    def __set_name__(self, owner: type[Any], name: str) -> None:
+        self._descriptor.__set_name__(owner, name)
+
+    def __get__(self, instance: Any, owner: Optional[type[Any]] = None) -> Any:
+        if instance is None:
+            return self
+        return self._descriptor.__get__(instance, owner)()
+
+
+def weak_lru_property(
+    *, maxsize: Optional[int] = 128, typed: bool = False
+) -> Callable[[Callable[..., _T]], _WeakLRUProperty]:
+    """Create a property whose value is cached per instance.
+
+    Use this instead of stacking `@property` over `@weak_lru()`, which raises
+    `TypeError` because the descriptor is not callable.
+
+    Args:
+        maxsize: maximum number of entries kept per instance. None means unbounded.
+        typed: if True, arguments of different types are cached separately.
+
+    Returns:
+        decorator that wraps the getter with a per-instance cache.
+    """
+
+    def decorator(func: Callable[..., _T]) -> _WeakLRUProperty:
+        return _WeakLRUProperty(func, maxsize=maxsize, typed=typed)
 
     return decorator
 

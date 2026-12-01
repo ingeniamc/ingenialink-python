@@ -7,6 +7,9 @@
 ### Changed
 - Fix race condition where network state is notified before being updated
 
+### Fixed
+- Memory leak where `weak_lru`-decorated methods retained instances through a class-level cache. Caches are now per-instance.
+
 ## [7.6.2] - 2026-08-12
 ### Added
 - Extended the `ConfigurationFile` API with `from_dictionary_defaults()`, `override_values()`, and direct `ConfigurationFile` support in `load_configuration()`.
