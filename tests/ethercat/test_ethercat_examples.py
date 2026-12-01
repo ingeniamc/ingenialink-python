@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 if TYPE_CHECKING:
-    from summit_testing_framework.setup_fixtures import ConnectionWrapper
+    from summit_testing_framework.servo.connection import ConnectionWrapper
 
 
 @pytest.fixture

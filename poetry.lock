@@ -3758,13 +3758,13 @@ test = ["pytest"]
 
 [[package]]
 name = "summit-testing-framework"
-version = "0.3.1.post1264+develop.7fb2314"
+version = "0.3.1.post1307+develop.6ea1d2c"
 description = "Testing framework for Novanta drives"
 optional = false
 python-versions = ">=3.11"
 groups = ["tests"]
 files = [
-    {file = "summit_testing_framework-0.3.1.post1264+develop.7fb2314-py3-none-any.whl", hash = "sha256:51ff11a862a5f410f0038d25def2dd7a34cb7f8f87425030f663e04487cdc647"},
+    {file = "summit_testing_framework-0.3.1.post1307+develop.6ea1d2c-py3-none-any.whl", hash = "sha256:960249e610e3ca099b02220784fb21f61b7086c8ca8197bab34ff8f8f4565bda"},
 ]
 
 [package.dependencies]
@@ -4000,13 +4000,13 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 
 [[package]]
 name = "virtual-drive"
-version = "0.1.2.post131+develop.474b6c8"
+version = "0.1.2.post154+develop.b7ac785"
 description = "Emulates a Summit drive for development and testing purposes."
 optional = false
 python-versions = ">=3.11"
 groups = ["tests"]
 files = [
-    {file = "virtual_drive-0.1.2.post131+develop.474b6c8-py3-none-any.whl", hash = "sha256:12dd44460c042be73a1ec6880365798cce84d4e756d2ada0c25392d5ca005b97"},
+    {file = "virtual_drive-0.1.2.post154+develop.b7ac785-py3-none-any.whl", hash = "sha256:e7ebc9d90d98ce52a84ea5bd26c2a4a5e79a4d83fcc44df1458bc735dea3eb5c"},
 ]
 
 [package.dependencies]
@@ -4297,4 +4297,4 @@ testing = ["coverage[toml]", "zope.event", "zope.testing"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11"
-content-hash = "e8e5fa3c3d5643fa32c5f363c5bac1d7399c034b6bb172180dca0e94ee3b2669"
+content-hash = "62bd78e0db0e22ca7e20335f7c464da24d878b40fb508f404e6c1e8f6ac3108f"

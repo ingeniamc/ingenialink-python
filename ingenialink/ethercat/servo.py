@@ -63,6 +63,8 @@ class EthercatEmergencyMessage(EmergencyMessage):
 class EthercatServoBase(PDOServo):
     """Declaration of the base EtherCAT servo behavior."""
 
+    MAX_WRITE_SIZE = CAN_MAX_WRITE_SIZE
+
     ETG_COMMS_RPDO_ASSIGN_TOTAL = "ETG_COMMS_RPDO_ASSIGN_TOTAL"
     ETG_COMMS_RPDO_ASSIGN_1 = "ETG_COMMS_RPDO_ASSIGN_1"
     ETG_COMMS_TPDO_ASSIGN_TOTAL = "ETG_COMMS_TPDO_ASSIGN_TOTAL"

@@ -33,6 +33,7 @@ class EthernetServoBase(Servo, ABC):
     """Declaration of the base Ethernet servo behavior."""
 
     interface = Interface.ETH
+    MAX_WRITE_SIZE = ETH_MAX_WRITE_SIZE
 
     def __init__(
         self,
@@ -93,8 +94,6 @@ class EthernetServo(EthernetServoBase):
         is_eoe: True if communication is EoE. ``False`` by default.
 
     """
-
-    MAX_WRITE_SIZE = ETH_MAX_WRITE_SIZE
 
     COMMS_ETH_IP = "COMMS_ETH_IP"
     COMMS_ETH_NET_MASK = "COMMS_ETH_NET_MASK"
