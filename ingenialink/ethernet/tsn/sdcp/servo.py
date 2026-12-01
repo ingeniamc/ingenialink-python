@@ -32,11 +32,6 @@ if TYPE_CHECKING:
 class SDCPServo(PDOServo, TSNServoBase):
     """SDCP Servo instance.
 
-    PDO mapping support is experimental: the firmware does not implement PDOs yet. Maps are
-    written and read entry by entry, following CiA 301. The PDO object UIDs and the cyclic mode
-    and watchdog registers are provisional until the firmware defines them. There is no cyclic
-    PDO exchange over SDCP yet.
-
     Args:
         target: IPv6 address of the SDCP device.
         interface: Network interface in the same format as
