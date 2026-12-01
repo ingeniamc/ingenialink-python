@@ -253,7 +253,9 @@ class SDCPServo(PDOServo, TSNServoBase):
 
     @override
     def check_safe_pdo_configuration(self) -> bool:
-        return True
+        # SDCP has no safe PDO maps yet, so a safe dictionary cannot be confirmed as configured.
+        # Returning False (not raising) keeps the PDO exception handler from being interrupted.
+        return not self.dictionary.is_safe
 
     @override
     def set_pdo_map_to_slave(self, rpdo_maps: list[RPDOMap], tpdo_maps: list[TPDOMap]) -> None:

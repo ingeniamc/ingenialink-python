@@ -62,7 +62,7 @@ classDiagram
 ```
 - **`Servo` (base)**: Common API for reading/writing registers and device state.
 - **`*ServoBase` (protocol base)**: Shared protocol rules for register access.
-- **`PDOServo` (PDO base)**: Protocol-agnostic PDO mapping. Protocols that support PDOs (EtherCAT, and experimental SDCP) inherit from it.
+- **`PDOServo` (PDO base)**: Protocol-agnostic PDO mapping. Protocols that support PDOs (EtherCAT and SDCP) inherit from it.
 - **`*Servo` (real)**: Real hardware implementation.
 - **`VirtualServoBase` (virtual common)**: Shared virtual device state + socket helpers.
 - **`Virtual*Servo` (virtual protocol)**: Protocol-specific virtual behavior (composes `VirtualServoBase`).

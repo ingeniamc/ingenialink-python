@@ -1,4 +1,4 @@
-"""Tests for the experimental PDO mapping of SDCP servos."""
+"""Tests for the PDO mapping of SDCP servos."""
 
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Union, cast
