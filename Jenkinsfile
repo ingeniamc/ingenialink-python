@@ -1,4 +1,4 @@
-@Library('cicd-lib@efcdf73df43ce743cc78f84fdf0773d8aa949929') _
+@Library('cicd-lib@804f74b') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -269,7 +269,7 @@ pipeline {
                     testManager.echoTestGroupsSummary()
                     testManager.collectTestsForDashboard()
                     testManager.resolveSessions()
-                    testManager.calculateSelectionCoverage(false) // https://novantamotion.atlassian.net/browse/CIT-977
+                    testManager.calculateSelectionCoverage()
                     testManager.generateTestDashboard()
                 }
             }
