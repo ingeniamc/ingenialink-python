@@ -657,6 +657,7 @@ def test_config_pdo_maps_rejects_group_zero_for_subset(
 def test_start_pdos_without_mappings_clears_active_group(
     mocker: "MockerFixture", requested_group, exchange_active: bool
 ) -> None:
+    """Clear stale membership and skip process-data calls when mappings are absent."""
     net = EthercatNetwork("dummy_ifname")
     servo = mocker.Mock(slave_id=1, _rpdo_maps={}, _tpdo_maps={})
     servo.dictionary.is_safe = False
@@ -681,6 +682,7 @@ def test_start_pdos_without_mappings_clears_active_group(
 def test_start_pdos_without_mappings_rejects_invalid_safe_configuration(
     mocker: "MockerFixture",
 ) -> None:
+    """Reject an invalid safe-PDO configuration before returning for no mappings."""
     net = EthercatNetwork("dummy_ifname")
     servo = mocker.Mock(slave_id=1, _rpdo_maps={}, _tpdo_maps={})
     net.servos = [servo]

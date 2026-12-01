@@ -438,6 +438,7 @@ def test_start_pdos_in_safe_drive_without_safe_pdos_mapped_triggers_error(
 @pytest.mark.pcap
 @pytest.mark.usefixtures(pysoem_mock_network.__name__)
 def test_invalid_safe_pdo_configuration_notifies_worker_subscribers(mocker) -> None:
+    """Notify PDO subscribers when safe-PDO validation prevents exchange startup."""
     net = EthercatNetwork("dummy_ifname")
     net._EthercatNetwork__is_master_running = True
     mocker.patch.object(net.pdo_manager, "check_safe_pdo_configuration", return_value=False)

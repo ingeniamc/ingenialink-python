@@ -788,6 +788,7 @@ def test_pdo_item_bool():
 def test_pdo_map_missing_data_error_names_direction_and_register(
     map_class, item_class, pdo_access: RegCyclicType, direction: str
 ):
+    """Identify the PDO direction and register when mapped item data is missing."""
     register_id = "MOCK_REGISTER"
     register = EthercatRegister(
         0, 1, RegDtype.BOOL, RegAccess.RW, pdo_access=pdo_access, identifier=register_id
