@@ -73,6 +73,8 @@ class SDCPServo(PDOServo, TSNServoBase):
     _SECONDS_TO_MS_CONVERSION_FACTOR: ClassVar[int] = 1000
     _SUB_BYTE_PDO_ITEMS_SUPPORTED: ClassVar[bool] = False
 
+    _missing_pdo_uids: Optional[tuple[str, ...]] = None
+
     def __init__(
         self,
         target: str,
@@ -220,22 +222,26 @@ class SDCPServo(PDOServo, TSNServoBase):
         Raises:
             NotImplementedError: If any of the required PDO objects is missing.
         """
+        if self._missing_pdo_uids is None:
+            self._missing_pdo_uids = self._find_missing_pdo_uids()
+        if self._missing_pdo_uids:
+            raise NotImplementedError(
+                f"The dictionary of the drive does not have the PDO objects "
+                f"{', '.join(self._missing_pdo_uids)}: its firmware does not support PDOs yet."
+            )
+
+    def _find_missing_pdo_uids(self) -> tuple[str, ...]:
         communication_objects = self.dictionary.items.get(0, {})
         available_uids = set(communication_objects) | {
             register.identifier
             for pdo_object in communication_objects.values()
             for register in pdo_object.registers
         }
-        missing_uids = [
+        return tuple(
             getattr(self, uid)
             for uid in self._REQUIRED_PDO_UIDS
             if getattr(self, uid) not in available_uids
-        ]
-        if missing_uids:
-            raise NotImplementedError(
-                f"The dictionary of the drive does not have the PDO objects "
-                f"{', '.join(missing_uids)}: its firmware does not support PDOs yet."
-            )
+        )
 
     @override
     def check_servo_is_in_preoperational_state(self) -> None:

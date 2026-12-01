@@ -435,6 +435,19 @@ def test_firmware_without_pdo_objects_rejects_pdo_operations(
     assert connection.accesses == []
 
 
+def test_missing_pdo_objects_are_reported_on_every_call(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """The missing PDO objects keep raising on later calls, even though they are cached."""
+    servo = _create_servo(ProvisionalSDCPServo, TEST_DICT_SDCP_v3)
+
+    for _ in range(2):
+        with pytest.raises(NotImplementedError, match="does not support PDOs"):
+            servo.map_pdos(1)
+
+    assert connection.accesses == []
+
+
 @pytest.mark.parametrize(
     ("operation", "match"),
     [
