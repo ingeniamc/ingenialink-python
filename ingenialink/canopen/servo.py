@@ -39,6 +39,8 @@ class CanopenEmergencyMessage(EmergencyMessage):
 class CanopenServoBase(Servo, ABC):
     """Declaration of the base CANopen servo behavior."""
 
+    MAX_WRITE_SIZE = CAN_MAX_WRITE_SIZE
+
 
 class CanopenServo(CanopenServoBase):
     """CANopen Servo instance.
@@ -53,8 +55,6 @@ class CanopenServo(CanopenServoBase):
             If not specified, no callback will be called.
 
     """
-
-    MAX_WRITE_SIZE = CAN_MAX_WRITE_SIZE
 
     STATUS_WORD_REGISTERS = "DRV_STATE_STATUS"
     RESTORE_COCO_ALL = "CIA301_COMMS_RESTORE_ALL"

@@ -4,7 +4,7 @@ import time
 from abc import abstractmethod
 from collections.abc import Iterator
 from enum import Enum, auto
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, ClassVar, Optional, Union
 from xml.etree import ElementTree
 
 import ingenialogger
@@ -397,8 +397,20 @@ class Servo:
     """
 
     _REGISTER_BYTE_ORDER: ByteOrder = ByteOrder.LITTLE
+    """Byte order of the register values read and written through SDOs."""
 
-    MAX_WRITE_SIZE = 1
+    _MONITORING_DISTURBANCE_BYTE_ORDER: ByteOrder = ByteOrder.LITTLE
+    """Byte order of the samples packed in the monitoring and disturbance data buffers.
+
+    The buffers carry the drive's raw memory, so they are little endian on every protocol,
+    even on those that frame register values in big endian.
+    """
+
+    MAX_WRITE_SIZE: ClassVar[int]
+    """Maximum bytes of disturbance data sent in each write.
+
+    Each protocol base defines it, so that the real and the virtual servos share it.
+    """
 
     STATUS_WORD_REGISTERS = "DRV_STATE_STATUS"
     STATUS_WORD_READY_TO_SWITCH_ON = "READY_TO_SWITCH_ON"
@@ -1517,7 +1529,7 @@ class Servo:
                 val = convert_bytes_to_dtype(
                     block_data[:channel_data_size],
                     self.__monitoring_dtype[channel],
-                    self._REGISTER_BYTE_ORDER,
+                    self._MONITORING_DISTURBANCE_BYTE_ORDER,
                 )
                 if not isinstance(val, (int, float)):
                     continue
@@ -1577,7 +1589,9 @@ class Servo:
         for sample_idx in range(num_samples):
             for channel in range(len(data_arr_aux)):
                 val = convert_dtype_to_bytes(
-                    data_arr_aux[channel][sample_idx], dtypes[channel], self._REGISTER_BYTE_ORDER
+                    data_arr_aux[channel][sample_idx],
+                    dtypes[channel],
+                    self._MONITORING_DISTURBANCE_BYTE_ORDER,
                 )
                 data += val
         chunks = [data[i : i + max_size] for i in range(0, len(data), max_size)]
