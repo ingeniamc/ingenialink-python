@@ -349,22 +349,17 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
                 all the connected servos with PDOs are used.
 
         Raises:
-            ValueError: If a group member is not connected to this network.
+            ValueError: If a group member is not connected to this network or has no
+                configured PDO maps.
         """
-        if group is None:
-            self._activate_pdos_with(
-                refresh_rate,
-                watchdog_timeout,
-                servos=self.servos,
-                start_pdos=self.start_pdos,
-            )
-            return
-        self.validate_slave_group(group)
+        if group is not None:
+            self.validate_slave_group(group)
+            self._validate_group_pdo_maps(group)
         self._activate_pdos_with(
             refresh_rate,
             watchdog_timeout,
-            servos=group.servos,
-            start_pdos=partial(self.start_pdos, group=group),
+            servos=self.servos if group is None else group.servos,
+            pdo_starter=partial(self.start_pdos, group=group),
         )
 
     def update_sdo_timeout(self, sdo_read_timeout: int, sdo_write_timeout: int) -> None:
@@ -741,6 +736,25 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
                 f"Selected slave IDs were not discovered: {sorted(undiscovered_slave_ids)}"
             )
 
+    @staticmethod
+    def _validate_group_pdo_maps(group: EthercatSlaveGroup) -> None:
+        """Ensure every group member has configured PDO maps.
+
+        Args:
+            group: The EthercatSlaveGroup to validate.
+
+        Raises:
+            ValueError: If a group member has no configured PDO maps.
+        """
+        servos_without_pdos = [
+            servo for servo in group.servos if not (servo._rpdo_maps or servo._tpdo_maps)
+        ]
+        if servos_without_pdos:
+            raise ValueError(
+                "Selected slave IDs have no configured PDO maps: "
+                f"{sorted(servo.slave_id for servo in servos_without_pdos)}"
+            )
+
     def _set_pdo_servos_to_op(self, servos: list[EthercatServo], timeout: float) -> None:
         """Transition the selected PDO servos through SafeOP to OP.
 
@@ -787,15 +801,7 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
             group = EthercatSlaveGroup(pdo_servo_list)
 
         group = self._resolve_pdo_map_configuration(group=group)
-        pdo_servo_ids = {servo.slave_id for servo in pdo_servo_list}
-        servos_without_pdos = [
-            servo for servo in group.servos if servo.slave_id not in pdo_servo_ids
-        ]
-        if servos_without_pdos:
-            raise ValueError(
-                "Selected slave IDs have no configured PDO maps: "
-                f"{sorted(servo.slave_id for servo in servos_without_pdos)}"
-            )
+        self._validate_group_pdo_maps(group)
         if not group.servos:
             logger.warning("There are no PDOs assigned to any selected connected slave.")
             return
