@@ -1,4 +1,6 @@
+import gc
 import time
+import weakref
 
 import pytest
 
@@ -88,6 +90,30 @@ def test_weak_lru_cache():
 
     assert result1 == 50
     assert result2 == 50
+
+
+def test_weak_lru_cache_is_independent_per_instance():
+    """Each instance computes its own result, so caches are not shared."""
+    first = ExpensiveCalculator(10)
+    second = ExpensiveCalculator(10)
+
+    first.compute(5)
+    second.compute(5)
+
+    assert first.calls == 1
+    assert second.calls == 1
+
+
+def test_weak_lru_does_not_keep_instance_alive():
+    """Cached results must not keep the instance alive after the caller drops it."""
+    calc = ExpensiveCalculator(10)
+    calc.compute(5)
+    calc_ref = weakref.ref(calc)
+
+    del calc
+    gc.collect()
+
+    assert calc_ref() is None
 
 
 def test_timeout():

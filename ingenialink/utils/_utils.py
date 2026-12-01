@@ -2,8 +2,7 @@ import functools
 import logging
 import struct
 import warnings
-import weakref
-from typing import Any, Callable, Optional, TypeVar, Union, cast
+from typing import Any, Callable, Generic, Optional, TypeVar, Union, cast
 from xml.etree import ElementTree
 
 import ingenialogger
@@ -83,31 +82,48 @@ def deprecated(
 _T = TypeVar("_T")
 
 
+class _WeakLRUDescriptor(Generic[_T]):
+    """Descriptor that gives each instance its own LRU cache for the decorated method."""
+
+    def __init__(self, func: Callable[..., _T], maxsize: int, typed: bool) -> None:
+        self._func = func
+        self._maxsize = maxsize
+        self._typed = typed
+        self._cache_attribute = ""
+
+    def __set_name__(self, _owner: type, name: str) -> None:
+        self._cache_attribute = f"__weak_lru_cache_{name}"
+
+    def __get__(self, instance: Any, owner: Optional[type] = None) -> Any:
+        if instance is None:
+            return self._func
+        cached_method = instance.__dict__.get(self._cache_attribute)
+        if cached_method is None:
+            bound_method = self._func.__get__(instance, owner)
+            cached_method = functools.lru_cache(maxsize=self._maxsize, typed=self._typed)(
+                bound_method
+            )
+            instance.__dict__[self._cache_attribute] = cached_method
+        return cached_method
+
+
 def weak_lru(
     maxsize: int = 128, typed: bool = False
 ) -> Callable[[Callable[..., _T]], Callable[..., _T]]:
-    """Decorator that allows safe use of lru_cache in class methods.
+    """Cache method results in an LRU cache kept per instance.
+
+    Use on instance methods instead of `functools.lru_cache`, which keeps every instance alive.
 
     Args:
-        maxsize: maximum size. Defaults to 128.
-        typed: typed. Defaults to False.
+        maxsize: maximum number of results kept per instance.
+        typed: if True, arguments of different types are cached separately.
 
     Returns:
-        wrapped method.
+        decorator that wraps the method with a per-instance cache.
     """
 
     def decorator(func: Callable[..., _T]) -> Callable[..., _T]:
-        ref = weakref.ref
-
-        @functools.lru_cache(maxsize, typed)
-        def _func(_self: Any, /, *args: Any, **kwargs: Any) -> _T:
-            return func(_self(), *args, **kwargs)
-
-        @functools.wraps(func)
-        def wrapper(self: Any, /, *args: Any, **kwargs: Any) -> _T:
-            return _func(ref(self), *args, **kwargs)
-
-        return cast("Callable[..., _T]", wrapper)
+        return cast("Callable[..., _T]", _WeakLRUDescriptor(func, maxsize, typed))
 
     return decorator
 
