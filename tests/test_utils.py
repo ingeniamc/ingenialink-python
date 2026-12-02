@@ -105,6 +105,24 @@ def test_weak_lru_cache_is_independent_per_instance():
     assert second.calls == 1
 
 
+def test_weak_lru_methods_on_same_instance_do_not_share_cache():
+    """Two weak_lru methods on one instance keep separate results."""
+
+    class TwoMethods:
+        @weak_lru()
+        def double(self, x: int) -> int:
+            return x * 2
+
+        @weak_lru()
+        def triple(self, x: int) -> int:
+            return x * 3
+
+    obj = TwoMethods()
+
+    assert obj.double(2) == 4
+    assert obj.triple(2) == 6
+
+
 def test_weak_lru_does_not_keep_instance_alive():
     """Cached results must not keep the instance alive after the caller drops it."""
     calc = ExpensiveCalculator(10)

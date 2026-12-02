@@ -89,10 +89,7 @@ class _WeakLRUDescriptor(Generic[_T]):
         self._func = func
         self._maxsize = maxsize
         self._typed = typed
-        self._cache_attribute = ""
-
-    def __set_name__(self, _owner: type, name: str) -> None:
-        self._cache_attribute = f"__weak_lru_cache_{name}"
+        self._cache_attribute = f"__weak_lru_cache_{func.__qualname__}"
 
     def __get__(self, instance: Any, owner: Optional[type] = None) -> Any:
         if instance is None:
