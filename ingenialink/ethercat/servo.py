@@ -1,5 +1,5 @@
 import os
-from abc import ABC
+from collections.abc import Sequence
 from enum import Enum
 from typing import TYPE_CHECKING, Callable, Optional, Union, cast
 
@@ -31,7 +31,7 @@ from ingenialink.constants import (
 from ingenialink.dictionary import CanOpenObject, Interface
 from ingenialink.ethercat.register import EthercatRegister
 from ingenialink.exceptions import ILEcatStateError, ILError, ILIOError, ILRegisterAccessError
-from ingenialink.pdo import PDOMap, PDOServo, RPDOMap, TPDOMap
+from ingenialink.pdo import MAP_REGISTER_BYTES, PDO_MAP_TYPE, PDOMap, PDOServo, RPDOMap, TPDOMap
 
 logger = ingenialogger.get_logger(__name__)
 
@@ -60,10 +60,94 @@ class EthercatEmergencyMessage(EmergencyMessage):
         super().__init__(servo, emergency_msg.error_code, emergency_msg.error_reg, data)
 
 
-class EthercatServoBase(PDOServo, Servo, ABC):
+class EthercatServoBase(PDOServo):
     """Declaration of the base EtherCAT servo behavior."""
 
     MAX_WRITE_SIZE = CAN_MAX_WRITE_SIZE
+
+    ETG_COMMS_RPDO_ASSIGN_TOTAL = "ETG_COMMS_RPDO_ASSIGN_TOTAL"
+    ETG_COMMS_RPDO_ASSIGN_1 = "ETG_COMMS_RPDO_ASSIGN_1"
+    ETG_COMMS_TPDO_ASSIGN_TOTAL = "ETG_COMMS_TPDO_ASSIGN_TOTAL"
+    ETG_COMMS_TPDO_ASSIGN_1 = "ETG_COMMS_TPDO_ASSIGN_1"
+
+    rpdo_assign_total_uid = ETG_COMMS_RPDO_ASSIGN_TOTAL
+    rpdo_assign_first_uid = ETG_COMMS_RPDO_ASSIGN_1
+    tpdo_assign_total_uid = ETG_COMMS_TPDO_ASSIGN_TOTAL
+    tpdo_assign_first_uid = ETG_COMMS_TPDO_ASSIGN_1
+
+    # Default PDO maps to assign if not specified
+    default_rpdo_map = "ETG_COMMS_RPDO_MAP1"
+    default_tpdo_map = "ETG_COMMS_TPDO_MAP1"
+
+    _SAFE_RPDO_MAP = "ETG_COMMS_RPDO_MAP256"
+    _SAFE_TPDO_MAP = "ETG_COMMS_TPDO_MAP256"
+    _SAFE_PDO_MAP_SUBNODE = 1
+
+    @override
+    def validate_pdo_config(self) -> bool:
+        """Check that the PDO configuration meets the requirements of the drive.
+
+        Safety drives must have their safety PDO maps assigned. Non-safety drives have no
+        additional requirements.
+
+        Returns:
+            True if the PDO configuration is valid, False otherwise.
+        """
+        if not self.dictionary.is_safe:
+            return True
+        safe_rpdo_idx = self.dictionary.get_object(
+            self._SAFE_RPDO_MAP, subnode=self._SAFE_PDO_MAP_SUBNODE
+        ).idx
+        if self._rpdo_maps.get(safe_rpdo_idx, None) is None:
+            return False
+        safe_tpdo_idx = self.dictionary.get_object(
+            self._SAFE_TPDO_MAP, subnode=self._SAFE_PDO_MAP_SUBNODE
+        ).idx
+        return self._tpdo_maps.get(safe_tpdo_idx, None) is not None
+
+    @override
+    def _read_pdo_map_from_slave(
+        self,
+        pdo_map_class: type[PDO_MAP_TYPE],
+        map_obj: Union[str, "CanOpenObject"],
+        subnode: int,
+        buffer_size: Optional[int],
+    ) -> PDO_MAP_TYPE:
+        if isinstance(map_obj, str):
+            map_obj = self.dictionary.get_object(map_obj, subnode)
+        value = self.read_complete_access(map_obj, subnode, buffer_size)
+        return pdo_map_class.from_pdo_value(value, map_obj, self.dictionary, is_dirty=False)
+
+    @override
+    def _write_pdo_assignment(
+        self, pdo_maps: Sequence[PDOMap], total_uid: str, first_uid: str
+    ) -> None:
+        self.write(total_uid, len(pdo_maps), subnode=0)
+        assigns = b""
+        for pdo_map in pdo_maps:
+            if pdo_map.is_editable and pdo_map.is_dirty:
+                pdo_map.write_to_slave()
+            assigns += pdo_map.map_register_index_bytes
+        self.write_complete_access(first_uid, assigns, subnode=0)
+
+    @override
+    def _write_pdo_map(
+        self, pdo_map: PDOMap, max_pdo_items_for_padding: Optional[int], padding: bool
+    ) -> None:
+        if pdo_map.map_register_index is None:
+            raise ValueError(
+                "To write the PDOMap to the slave, the map_register_index must be set."
+            )
+        reg = self.dictionary.get_register_by_index_subindex(pdo_map.map_register_index, subindex=0)
+        value = pdo_map.to_pdo_value()
+        if padding:
+            if pdo_map.map_object is None:
+                raise ValueError("The map_object must be set to pad the PDOMap.")
+            max_pdo_items_for_padding = len(pdo_map.map_object.registers) - 1
+        if max_pdo_items_for_padding:
+            unused_items = max_pdo_items_for_padding - len(pdo_map.items)
+            value += b"\x00" * (unused_items * MAP_REGISTER_BYTES)
+        self.write_complete_access(reg, value)
 
 
 class EthercatServo(EthercatServoBase):
@@ -103,10 +187,6 @@ class EthercatServo(EthercatServoBase):
 
     DEFAULT_EEPROM_OPERATION_TIMEOUT_uS = 200_000
     DEFAULT_EEPROM_READ_BYTES_LENGTH = 2
-
-    # Default PDO maps to assign if not specified
-    DEFAULT_RPDO_MAP = "ETG_COMMS_RPDO_MAP1"
-    DEFAULT_TPDO_MAP = "ETG_COMMS_TPDO_MAP1"
 
     def __init__(
         self,
@@ -183,7 +263,8 @@ class EthercatServo(EthercatServoBase):
         self.__slave = None
         self._lock.release()
 
-    def check_servo_is_in_preoperational_state(self) -> None:
+    @override
+    def check_pdo_mapping_can_be_modified(self) -> None:
         """Checks if the servo is in preoperational state.
 
         Raises:
@@ -389,89 +470,10 @@ class EthercatServo(EthercatServoBase):
         for callback in self.__emcy_observers:
             callback(emergency_message)
 
-    def read_rpdo_map_from_slave(
-        self, map_obj: Union[str, CanOpenObject], subnode: int = 0, buffer_size: Optional[int] = 0
-    ) -> RPDOMap:
-        """Read the RPDO map from the slave.
-
-        Args:
-            map_obj: UID or object of the RPDO map.
-            subnode: Subnode of the rpdo map.
-            buffer_size: Size of the buffer to read the pdo map.
-
-        Returns:
-            RPDOMap: The RPDO map read from the slave.
-        """
-        if isinstance(map_obj, str):
-            map_obj = self.dictionary.get_object(map_obj, subnode)
-        value = self.read_complete_access(map_obj, subnode, buffer_size)
-        return RPDOMap.from_pdo_value(value, map_obj, self.dictionary, is_dirty=False)
-
-    def read_tpdo_map_from_slave(
-        self,
-        map_obj: Union[str, CanOpenObject],
-        subnode: int = 0,
-        buffer_size: Optional[int] = None,
-    ) -> TPDOMap:
-        """Read the TPDO map from the slave.
-
-        Args:
-            map_obj: UID or object of the RPDO map.
-            subnode: Subnode of the rpdo map.
-            buffer_size: Size of the buffer to read the pdo map.
-
-        Returns:
-            TPDOMap: The TPDO map read from the slave.
-        """
-        if isinstance(map_obj, str):
-            map_obj = self.dictionary.get_object(map_obj, subnode)
-        value = self.read_complete_access(map_obj, subnode, buffer_size)
-        return TPDOMap.from_pdo_value(value, map_obj, self.dictionary, is_dirty=False)
-
     @override
     def set_pdo_map_to_slave(self, rpdo_maps: list[RPDOMap], tpdo_maps: list[TPDOMap]) -> None:
-        for rpdo_map in rpdo_maps:
-            if rpdo_map not in self._rpdo_maps.values():
-                rpdo_map.slave = self
-                map_obj = self.__resolve_missing_pdo_map_info(rpdo_map)
-                self._rpdo_maps[map_obj.idx] = rpdo_map
-        for tpdo_map in tpdo_maps:
-            if tpdo_map not in self._tpdo_maps.values():
-                tpdo_map.slave = self
-                map_obj = self.__resolve_missing_pdo_map_info(tpdo_map)
-                self._tpdo_maps[map_obj.idx] = tpdo_map
+        super().set_pdo_map_to_slave(rpdo_maps, tpdo_maps)
         self.slave.config_func = self.map_pdos
-
-    def __resolve_missing_pdo_map_info(self, pdo_map: PDOMap) -> CanOpenObject:
-        """Resolve missing PDO map information.
-
-        Sets the map_object of the PDOMap if it is not already set.
-        It is extracted from map_register_index if indicated.
-        Alternatively, it uses the default map if no map or index is provided.
-
-        Args:
-            pdo_map: PDOMap instance (RPDOMap or TPDOMap).
-
-        Returns:
-            The map_object of the PDOMap instance.
-        """
-        if pdo_map.map_object:
-            return pdo_map.map_object
-
-        if pdo_map.map_register_index is not None:
-            # Extract the map object from the dictionary using the index
-            map_object = self.dictionary.get_object_by_index(pdo_map.map_register_index)
-        else:
-            # If map or index is not provided, use the default map
-            if isinstance(pdo_map, RPDOMap):
-                map_object = self.dictionary.get_object(self.DEFAULT_RPDO_MAP)
-            elif isinstance(pdo_map, TPDOMap):
-                map_object = self.dictionary.get_object(self.DEFAULT_TPDO_MAP)
-            else:
-                raise NotImplementedError
-
-        pdo_map.map_object = map_object
-        return map_object
 
     @override
     def process_pdo_inputs(self) -> None:
@@ -481,6 +483,7 @@ class EthercatServo(EthercatServoBase):
     def generate_pdo_outputs(self) -> None:
         self.slave.output = self._process_rpdo()
 
+    @override
     def set_pdo_watchdog_time(self, timeout: float) -> None:
         """Set the process data watchdog time.
 
@@ -492,6 +495,7 @@ class EthercatServo(EthercatServoBase):
             self.ETHERCAT_PDO_WATCHDOG, self.SECONDS_TO_MS_CONVERSION_FACTOR * timeout
         )
 
+    @override
     def get_pdo_watchdog_time(self) -> float:
         """Get the process data watchdog time.
 
@@ -505,6 +509,7 @@ class EthercatServo(EthercatServoBase):
             / self.SECONDS_TO_MS_CONVERSION_FACTOR,
         )
 
+    @override
     def get_max_pdo_watchdog_time(self) -> float:
         """Get the maximum process data watchdog time.
 

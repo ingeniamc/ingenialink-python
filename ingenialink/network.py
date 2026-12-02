@@ -35,6 +35,7 @@ class Network(ABC, Generic[ServoT]):
     """Declaration of a general Network object."""
 
     def __init__(self) -> None:
+        super().__init__()
         self.servos: list[ServoT] = []
         """List of the connected servos in the network."""
 
