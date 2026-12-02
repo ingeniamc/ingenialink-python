@@ -179,7 +179,7 @@ class PDONetworkManager:
             for servo in self._servos:
                 try:
                     servo.set_pdo_watchdog_time(self._watchdog_timeout)
-                except NotImplementedError:  # noqa: PERF203
+                except NotImplementedError:
                     logger.warning("The PDO watchdog is not supported by a connected servo.")
                     continue
                 except AttributeError as e:
