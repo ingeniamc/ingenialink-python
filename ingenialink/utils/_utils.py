@@ -95,17 +95,8 @@ class _WeakLRUDescriptor(Generic[_T]):
         self._func = func
         self._maxsize = maxsize
         self._typed = typed
-        self._cache_attribute: Optional[str] = None
+        self._cache_attribute = f"__weak_lru_cache_{func.__qualname__}"
         functools.update_wrapper(self, func)  # type: ignore[arg-type]
-
-    def __set_name__(self, owner: type[Any], name: str) -> None:
-        """Store the attribute name used to keep the per-instance cache.
-
-        Args:
-            owner: class that owns the descriptor.
-            name: attribute name of the decorated method.
-        """
-        self._cache_attribute = f"__weak_lru_cache_{name}"
 
     def __get__(self, instance: Any, owner: Optional[type[Any]] = None) -> Any:
         """Return the cached method bound to the given instance.
@@ -116,14 +107,9 @@ class _WeakLRUDescriptor(Generic[_T]):
 
         Returns:
             The per-instance cached method, or the descriptor when accessed through the class.
-
-        Raises:
-            RuntimeError: if the descriptor was not initialized by its owner class.
         """
         if instance is None:
             return self
-        if self._cache_attribute is None:
-            raise RuntimeError("weak_lru descriptor has not been initialized")
         try:
             return instance.__dict__[self._cache_attribute]
         except KeyError:
@@ -151,7 +137,13 @@ def weak_lru(
     """
 
     def decorator(func: Callable[..., _T]) -> Callable[..., _T]:
-        return cast("Callable[..., _T]", _WeakLRUDescriptor(func, maxsize=maxsize, typed=typed))
+        descriptor = _WeakLRUDescriptor(func, maxsize=maxsize, typed=typed)
+
+        @functools.wraps(func)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> _T:
+            return cast("_T", descriptor.__get__(self)(*args, **kwargs))
+
+        return wrapper
 
     return decorator
 
@@ -169,9 +161,6 @@ class _WeakLRUProperty(property):
         super().__init__(func)
         self._descriptor = _WeakLRUDescriptor(func, maxsize=maxsize, typed=typed)
 
-    def __set_name__(self, owner: type[Any], name: str) -> None:
-        self._descriptor.__set_name__(owner, name)
-
     def __get__(self, instance: Any, owner: Optional[type[Any]] = None) -> Any:
         if instance is None:
             return self
@@ -183,8 +172,7 @@ def weak_lru_property(
 ) -> Callable[[Callable[..., _T]], _WeakLRUProperty]:
     """Create a property whose value is cached per instance.
 
-    Use this instead of stacking `@property` over `@weak_lru()`, which raises
-    `TypeError` because the descriptor is not callable.
+    Equivalent to stacking `@property` over `@weak_lru()`, but caches the property value.
 
     Args:
         maxsize: maximum number of entries kept per instance. None means unbounded.
