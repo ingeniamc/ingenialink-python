@@ -123,7 +123,14 @@ def weak_lru(
     """
 
     def decorator(func: Callable[..., _T]) -> Callable[..., _T]:
-        return cast("Callable[..., _T]", _WeakLRUDescriptor(func, maxsize, typed))
+        descriptor = _WeakLRUDescriptor(func, maxsize=maxsize, typed=typed)
+
+        # Plain function so pydantic ignores it in model namespaces.
+        @functools.wraps(func)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> _T:
+            return cast("_T", descriptor.__get__(self)(*args, **kwargs))
+
+        return wrapper
 
     return decorator
 

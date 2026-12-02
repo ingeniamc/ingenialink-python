@@ -3,6 +3,7 @@ import time
 import weakref
 
 import pytest
+from pydantic import BaseModel
 
 from ingenialink.enums.register import ByteOrder, RegDtype
 from ingenialink.exceptions import ILValueError
@@ -114,6 +115,17 @@ def test_weak_lru_does_not_keep_instance_alive():
     gc.collect()
 
     assert calc_ref() is None
+
+
+def test_weak_lru_method_is_accepted_by_pydantic_model():
+    """A pydantic model may declare a weak_lru method without a schema error."""
+
+    class Model(BaseModel):
+        @weak_lru()
+        def compute(self) -> int:
+            return 1
+
+    assert Model().compute() == 1
 
 
 def test_timeout():
