@@ -2,7 +2,7 @@
 
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Union, cast
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -14,7 +14,7 @@ from ingenialink.ethernet.tsn.sdcp.messages import (
     SDCPWriteResponse,
 )
 from ingenialink.ethernet.tsn.sdcp.servo import SDCPServo
-from ingenialink.exceptions import ILError, ILStateError
+from ingenialink.exceptions import ILError, ILRegisterNotFoundError, ILStateError
 from ingenialink.pdo import RPDOMap, TPDOMap
 from tests.resources.ethernet import TEST_DICT_SDCP_PDO, TEST_DICT_SDCP_v3
 
@@ -167,7 +167,7 @@ def test_set_pdo_map_to_slave_resolves_default_maps(connection: RecordingSDCPCon
 
 
 def test_map_pdos_writes_tpdo_then_rpdo(connection: RecordingSDCPConnection) -> None:
-    """Mapping writes each map entry by entry, then the assign, TPDO first."""
+    """Mapping writes each map's entries first, then assigns it, TPDO before RPDO."""
     servo = _create_servo(SDCPServo)
     rpdo = _rpdo_map(servo, "DRV_STATE_CONTROL", "CL_POS_SET_POINT_VALUE")
     tpdo = _tpdo_map(servo, "DRV_STATE_STATUS", "CL_POS_FBK_VALUE")
@@ -176,18 +176,18 @@ def test_map_pdos_writes_tpdo_then_rpdo(connection: RecordingSDCPConnection) -> 
     servo.map_pdos(1)
 
     assert connection.accesses == [
-        (TPDO_ASSIGN, 0, b"\x00"),
         (TPDO_MAP_1, 0, b"\x00"),
         (TPDO_MAP_1, 1, TPDO_ENTRY_DRV_STATE_STATUS),
         (TPDO_MAP_1, 2, TPDO_ENTRY_CL_POS_FBK),
         (TPDO_MAP_1, 0, b"\x02"),
+        (TPDO_ASSIGN, 0, b"\x00"),
         (TPDO_ASSIGN, 1, TPDO_MAP_1.to_bytes(2, "big")),
         (TPDO_ASSIGN, 0, b"\x01"),
-        (RPDO_ASSIGN, 0, b"\x00"),
         (RPDO_MAP_1, 0, b"\x00"),
         (RPDO_MAP_1, 1, RPDO_ENTRY_DRV_STATE_CONTROL),
         (RPDO_MAP_1, 2, RPDO_ENTRY_CL_POS_SET_POINT),
         (RPDO_MAP_1, 0, b"\x02"),
+        (RPDO_ASSIGN, 0, b"\x00"),
         (RPDO_ASSIGN, 1, RPDO_MAP_1.to_bytes(2, "big")),
         (RPDO_ASSIGN, 0, b"\x01"),
     ]
@@ -374,16 +374,13 @@ def test_sub_byte_items_are_accepted_when_the_servo_supports_them(
 
 
 def test_cyclic_mode_blocks_pdo_mapping_changes(connection: RecordingSDCPConnection) -> None:
-    """While the cyclic mode is enabled, the PDO maps can not be changed."""
+    """While the drive reports the cyclic mode enabled, the PDO maps can not be changed."""
     servo = _create_servo(ProvisionalSDCPServo)
     rpdo = _rpdo_map(servo, "DRV_STATE_CONTROL")
     tpdo = _tpdo_map(servo, "DRV_STATE_STATUS")
     servo.set_pdo_map_to_slave([rpdo], [tpdo])
 
-    with patch.object(servo, "write") as write:
-        servo.enable_cyclic_mode()
-        write.assert_called_once_with("TEST_CYCLIC_MODE", 1, subnode=0)
-        assert servo.is_cyclic_mode_enabled
+    with patch.object(servo, "read", return_value=1) as read:
         with pytest.raises(ILStateError):
             servo.map_pdos(1)
         with pytest.raises(ILStateError):
@@ -392,58 +389,77 @@ def test_cyclic_mode_blocks_pdo_mapping_changes(connection: RecordingSDCPConnect
                     "CL_POS_SET_POINT_VALUE", servo.dictionary, 1, 0
                 )
             )
-
-        servo.disable_cyclic_mode()
-        write.assert_called_with("TEST_CYCLIC_MODE", 0, subnode=0)
-
-    assert not servo.is_cyclic_mode_enabled
+        read.assert_called_with("TEST_CYCLIC_MODE", subnode=0)
     assert connection.accesses == []
-    servo.map_pdos(1)
+
+    with patch.object(servo, "read", return_value=0):
+        servo.map_pdos(1)
+    assert connection.accesses[-1] == (RPDO_ASSIGN, 0, b"\x01")
+
+
+def test_cyclic_mode_is_enabled_and_disabled_through_its_register(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """Enabling and disabling the cyclic mode writes its register."""
+    servo = _create_servo(ProvisionalSDCPServo)
+
+    with patch.object(servo, "write") as write:
+        servo.enable_cyclic_mode()
+        servo.disable_cyclic_mode()
+
+    assert write.call_args_list == [
+        call("TEST_CYCLIC_MODE", 1, subnode=0),
+        call("TEST_CYCLIC_MODE", 0, subnode=0),
+    ]
+    assert connection.accesses == []
+
+
+def test_pdo_mapping_without_cyclic_mode_register_reads_nothing(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """Without a cyclic mode register, PDO mapping changes do not read the cyclic mode."""
+    servo = _create_servo(SDCPServo)
+    rpdo = _rpdo_map(servo, "DRV_STATE_CONTROL")
+    tpdo = _tpdo_map(servo, "DRV_STATE_STATUS")
+    servo.set_pdo_map_to_slave([rpdo], [tpdo])
+
+    with patch.object(servo, "read") as read:
+        servo.map_pdos(1)
+    read.assert_not_called()
     assert connection.accesses[-1] == (RPDO_ASSIGN, 0, b"\x01")
 
 
 @pytest.mark.parametrize(
-    "operation",
+    ("operation", "error"),
     [
-        pytest.param(lambda servo: servo.set_pdo_map_to_slave([], []), id="set-map-to-slave"),
         pytest.param(
             lambda servo: servo.read_rpdo_map_from_slave("ETG_COMMS_RPDO_MAP1"),
+            KeyError,
             id="read-rpdo-map",
         ),
         pytest.param(
             lambda servo: servo.read_tpdo_map_from_slave("ETG_COMMS_TPDO_MAP1"),
+            KeyError,
             id="read-tpdo-map",
         ),
-        pytest.param(lambda servo: servo.map_pdos(1), id="map-pdos"),
-        pytest.param(lambda servo: servo.reset_pdo_mapping(), id="reset-pdo-mapping"),
-        pytest.param(lambda servo: servo.remove_tpdo_map(), id="remove-tpdo-map"),
-        pytest.param(lambda servo: servo.enable_cyclic_mode(), id="enable-cyclic-mode"),
-        pytest.param(lambda servo: servo.disable_cyclic_mode(), id="disable-cyclic-mode"),
-        pytest.param(lambda servo: servo.set_pdo_watchdog_time(0.1), id="set-watchdog"),
-        pytest.param(lambda servo: servo.get_pdo_watchdog_time(), id="get-watchdog"),
+        pytest.param(lambda servo: servo.map_pdos(1), KeyError, id="map-pdos"),
+        pytest.param(
+            lambda servo: servo.reset_pdo_mapping(),
+            ILRegisterNotFoundError,
+            id="reset-pdo-mapping",
+        ),
     ],
 )
 def test_firmware_without_pdo_objects_rejects_pdo_operations(
-    connection: RecordingSDCPConnection, operation: Callable[[SDCPServo], object]
-) -> None:
-    """A dictionary without the PDO objects makes every PDO operation fail without any access."""
-    servo = _create_servo(ProvisionalSDCPServo, TEST_DICT_SDCP_v3)
-
-    with pytest.raises(NotImplementedError, match="does not support PDOs"):
-        operation(servo)
-
-    assert connection.accesses == []
-
-
-def test_missing_pdo_objects_are_reported_on_every_call(
     connection: RecordingSDCPConnection,
+    operation: Callable[[SDCPServo], object],
+    error: type[Exception],
 ) -> None:
-    """The missing PDO objects keep raising on later calls, even though they are cached."""
-    servo = _create_servo(ProvisionalSDCPServo, TEST_DICT_SDCP_v3)
+    """A dictionary without the PDO objects makes the PDO operations fail before any access."""
+    servo = _create_servo(SDCPServo, TEST_DICT_SDCP_v3)
 
-    for _ in range(2):
-        with pytest.raises(NotImplementedError, match="does not support PDOs"):
-            servo.map_pdos(1)
+    with pytest.raises(error):
+        operation(servo)
 
     assert connection.accesses == []
 
@@ -451,6 +467,11 @@ def test_missing_pdo_objects_are_reported_on_every_call(
 @pytest.mark.parametrize(
     ("operation", "match"),
     [
+        pytest.param(
+            lambda servo: servo.is_cyclic_mode_enabled,
+            "cyclic mode is not defined",
+            id="is-cyclic-mode-enabled",
+        ),
         pytest.param(
             lambda servo: servo.enable_cyclic_mode(),
             "cyclic mode is not defined",
@@ -480,7 +501,6 @@ def test_undefined_provisional_registers_reject_operations(
         operation(servo)
 
     assert connection.accesses == []
-    assert not servo.is_cyclic_mode_enabled
 
 
 def test_pdo_watchdog_time_is_converted_to_milliseconds(

@@ -34,6 +34,9 @@ classDiagram
   class CanopenServo
   class VirtualCanopenServo
 
+  class SDCPServoBase {
+    <<abstract>>
+  }
   class SDCPServo
   class VirtualSDCPServo
 
@@ -56,8 +59,9 @@ classDiagram
   CanopenServoBase <|-- VirtualCanopenServo
   VirtualCanopenServo *-- VirtualServoBase
   
-  TSNServoBase <|-- SDCPServo
-  SDCPServo <|-- VirtualSDCPServo
+  TSNServoBase <|-- SDCPServoBase
+  SDCPServoBase <|-- SDCPServo
+  SDCPServoBase <|-- VirtualSDCPServo
 
 ```
 - **`Servo` (base)**: Common API for reading/writing registers and device state.

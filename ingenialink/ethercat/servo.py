@@ -179,7 +179,6 @@ class EthercatServo(EthercatServoBase):
     UNKNOWN_FRAME_WORKING_COUNTER = -2
 
     ETHERCAT_PDO_WATCHDOG = "processdata"
-    SECONDS_TO_MS_CONVERSION_FACTOR = 1000
 
     interface = Interface.ECAT
 

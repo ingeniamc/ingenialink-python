@@ -873,6 +873,8 @@ class PDOServo(Servo, ABC):
     instantiated because the UIDs are abstract properties.
     """
 
+    SECONDS_TO_MS_CONVERSION_FACTOR = 1000
+
     @property
     @abstractmethod
     def rpdo_assign_total_uid(self) -> str:
