@@ -3758,13 +3758,13 @@ test = ["pytest"]
 
 [[package]]
 name = "summit-testing-framework"
-version = "0.3.1.post1300+pr.219.b14"
+version = "0.3.1.post1306+pr.223.b2"
 description = "Testing framework for Novanta drives"
 optional = false
 python-versions = ">=3.11"
 groups = ["tests"]
 files = [
-    {file = "summit_testing_framework-0.3.1.post1300+pr.219.b14-py3-none-any.whl", hash = "sha256:c88b2aab3e342423da5e89179ef96c2d72be5165096aefe94ef4aabb633e96e5"},
+    {file = "summit_testing_framework-0.3.1.post1306+pr.223.b2-py3-none-any.whl", hash = "sha256:a3db64393179bcea229e9f73dce74028ca4dd53bbba23c76982e3899075c6acd"},
 ]
 
 [package.dependencies]
@@ -4297,4 +4297,4 @@ testing = ["coverage[toml]", "zope.event", "zope.testing"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11"
-content-hash = "b67fe226fc5b0b3e4bbf1db2eb1f3a38a8d6e70de71420408a1681bfc580d706"
+content-hash = "e61dc6605a1779bb3a1ee0f7f2ca9165f1ca4cc9ded5db03022c32cff0290182"
