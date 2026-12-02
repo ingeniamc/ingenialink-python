@@ -796,8 +796,10 @@ def test_pdo_map_missing_data_error_names_direction_and_register(
     pdo_map = map_class()
     pdo_map.add_item(item_class(register))
 
-    with pytest.raises(ILError, match=rf"{direction}.*{register_id}"):
+    with pytest.raises(ILError) as exc_info:
         pdo_map.get_item_bytes()
+
+    assert str(exc_info.value) == f"{direction} item {register_id} does not have data stored."
 
 
 def test_pdo_item_custom_size(open_dictionary):

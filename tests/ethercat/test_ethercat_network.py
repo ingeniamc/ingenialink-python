@@ -691,9 +691,10 @@ def test_start_pdos_without_mappings_rejects_invalid_safe_configuration(
         net.pdo_manager, "check_safe_pdo_configuration", return_value=False
     )
 
-    with pytest.raises(ILStateError, match="Safe PDO"):
+    with pytest.raises(ILStateError) as exc_info:
         net.start_pdos()
 
+    assert str(exc_info.value) == "Safe PDO configuration is incomplete."
     safe_pdo_config_mock.assert_called_once_with()
     assert not net._pdo_exchange_active
     net.close_ecat_master()
