@@ -743,15 +743,15 @@ def test_start_pdos_without_mappings_rejects_invalid_safe_configuration(
     servo = mocker.Mock(slave_id=1, _rpdo_maps={}, _tpdo_maps={})
     net.servos = [servo]
     net._EthercatNetwork__is_master_running = True
-    safe_pdo_config_mock = mocker.patch.object(
-        net.pdo_manager, "check_safe_pdo_configuration", return_value=False
+    pdo_config_mock = mocker.patch.object(
+        net.pdo_manager, "validate_pdo_config", return_value=False
     )
 
     with pytest.raises(ILStateError) as exc_info:
         net.start_pdos()
 
     assert str(exc_info.value) == "Safe PDO configuration is incomplete."
-    safe_pdo_config_mock.assert_called_once_with()
+    pdo_config_mock.assert_called_once_with()
     assert not net._pdo_exchange_active
     net.close_ecat_master()
 

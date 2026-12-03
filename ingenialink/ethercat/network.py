@@ -798,7 +798,7 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
             if not pdo_servo_list:
                 self._active_slave_group = EthercatSlaveGroup((), group_id=0)
                 self._pdo_exchange_active = False
-                if not self.pdo_manager.check_safe_pdo_configuration():
+                if not self.pdo_manager.validate_pdo_config():
                     raise ILStateError("Safe PDO configuration is incomplete.")
                 logger.warning("There are no PDOs assigned to any connected slave.")
                 return
@@ -809,7 +809,7 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
         if not group.servos:
             self._active_slave_group = EthercatSlaveGroup((), group_id=0)
             self._pdo_exchange_active = False
-            if not self.pdo_manager.check_safe_pdo_configuration():
+            if not self.pdo_manager.validate_pdo_config():
                 raise ILStateError("Safe PDO configuration is incomplete.")
             logger.warning("There are no PDOs assigned to any selected connected slave.")
             return

@@ -435,7 +435,7 @@ def test_invalid_safe_pdo_configuration_notifies_worker_subscribers(mocker) -> N
     """Notify PDO subscribers when safe-PDO validation prevents exchange startup."""
     net = EthercatNetwork("dummy_ifname")
     net._EthercatNetwork__is_master_running = True
-    mocker.patch.object(net.pdo_manager, "check_safe_pdo_configuration", return_value=False)
+    mocker.patch.object(net.pdo_manager, "validate_pdo_config", return_value=False)
     exceptions: list[ILError] = []
     net.pdo_manager.subscribe_to_exceptions(exceptions.append)
 
@@ -448,8 +448,8 @@ def test_invalid_safe_pdo_configuration_notifies_worker_subscribers(mocker) -> N
     assert len(exceptions) == 1
     assert "Safe PDO configuration is incomplete." in str(exceptions[0])
     assert (
-        "The PDO exchange has been stopped due to a wrong PDO configuration in a safe drive. "
-        "Please, check that the safe PDOs are correctly mapped."
+        "The PDO exchange has been stopped due to an invalid PDO configuration. "
+        "Please, check that the PDO maps are correctly configured."
     ) in str(exceptions[0])
     assert not net.pdo_manager.is_active
     net.close_ecat_master()
