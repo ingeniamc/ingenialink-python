@@ -26,7 +26,12 @@ from ingenialink.ethercat.network import (
     set_network_reference,
 )
 from ingenialink.ethercat.slave_group import EthercatSlaveGroup
-from ingenialink.exceptions import ILError, ILFirmwareLoadError, ILWrongWorkingCountError
+from ingenialink.exceptions import (
+    ILError,
+    ILFirmwareLoadError,
+    ILStateError,
+    ILWrongWorkingCountError,
+)
 from ingenialink.network import NetDevEvt, NetState
 from ingenialink.pdo import PDOMap, RPDOMap, TPDOMap
 from tests.conftest import refresh_registers_for_test_rollback
@@ -639,6 +644,59 @@ def test_config_pdo_maps_rejects_group_zero_for_subset(
         net.config_pdo_maps(group=EthercatSlaveGroup([servo], group_id=0))
 
     map_mock.assert_not_called()
+    net.close_ecat_master()
+
+
+@pytest.mark.pcap
+@pytest.mark.usefixtures(pysoem_mock_network.__name__)
+@pytest.mark.parametrize(
+    ("requested_group", "exchange_active"),
+    [(None, True), (EthercatSlaveGroup(()), False)],
+    ids=["default-group", "empty-group"],
+)
+def test_start_pdos_without_mappings_clears_active_group(
+    mocker: "MockerFixture", requested_group, exchange_active: bool
+) -> None:
+    """Clear stale membership and skip process-data calls when mappings are absent."""
+    net = EthercatNetwork("dummy_ifname")
+    servo = mocker.Mock(slave_id=1, _rpdo_maps={}, _tpdo_maps={})
+    servo.dictionary.is_safe = False
+    net.servos = [servo]
+    net._active_slave_group = EthercatSlaveGroup([servo], group_id=1)
+    net._pdo_exchange_active = exchange_active
+    net._EthercatNetwork__is_master_running = True
+    send_mock = mocker.patch.object(net._ecat_master, "send_processdata", create=True)
+
+    net.start_pdos(group=requested_group)
+    net.send_receive_processdata()
+
+    assert not net._pdo_exchange_active
+    assert not net._active_slave_group.servos
+    servo.generate_pdo_outputs.assert_not_called()
+    send_mock.assert_not_called()
+    net.close_ecat_master()
+
+
+@pytest.mark.pcap
+@pytest.mark.usefixtures(pysoem_mock_network.__name__)
+def test_start_pdos_without_mappings_rejects_invalid_safe_configuration(
+    mocker: "MockerFixture",
+) -> None:
+    """Reject an invalid safe-PDO configuration before returning for no mappings."""
+    net = EthercatNetwork("dummy_ifname")
+    servo = mocker.Mock(slave_id=1, _rpdo_maps={}, _tpdo_maps={})
+    net.servos = [servo]
+    net._EthercatNetwork__is_master_running = True
+    safe_pdo_config_mock = mocker.patch.object(
+        net.pdo_manager, "check_safe_pdo_configuration", return_value=False
+    )
+
+    with pytest.raises(ILStateError) as exc_info:
+        net.start_pdos()
+
+    assert str(exc_info.value) == "Safe PDO configuration is incomplete."
+    safe_pdo_config_mock.assert_called_once_with()
+    assert not net._pdo_exchange_active
     net.close_ecat_master()
 
 
