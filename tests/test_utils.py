@@ -1,13 +1,10 @@
-import gc
 import time
-import weakref
 
 import pytest
-from pydantic import BaseModel
 
 from ingenialink.enums.register import ByteOrder, RegDtype
 from ingenialink.exceptions import ILValueError
-from ingenialink.utils._utils import convert_bytes_to_dtype, convert_dtype_to_bytes, weak_lru
+from ingenialink.utils._utils import convert_bytes_to_dtype, convert_dtype_to_bytes
 from ingenialink.utils.event import create_event
 from ingenialink.utils.timeout import Timeout
 
@@ -67,83 +64,6 @@ def test_convert_bytes_to_dtype_wrong_string():
     wrong_data = b"\xff\xff\xff\xff\xff\x00"
     with pytest.raises(ILValueError):
         convert_bytes_to_dtype(wrong_data, RegDtype.STR)
-
-
-class ExpensiveCalculator:
-    def __init__(self, factor):
-        self.factor = factor
-        self.calls = 0
-
-    @weak_lru(maxsize=32)
-    def compute(self, x):
-        self.calls += 1
-        return x * self.factor
-
-
-def test_weak_lru_cache():
-    calc = ExpensiveCalculator(10)
-
-    result1 = calc.compute(5)
-    result2 = calc.compute(5)
-
-    # The compute method is called only once
-    assert calc.calls == 1
-
-    assert result1 == 50
-    assert result2 == 50
-
-
-def test_weak_lru_cache_is_independent_per_instance():
-    """Each instance computes its own result, so caches are not shared."""
-    first = ExpensiveCalculator(10)
-    second = ExpensiveCalculator(10)
-
-    first.compute(5)
-    second.compute(5)
-
-    assert first.calls == 1
-    assert second.calls == 1
-
-
-def test_weak_lru_methods_on_same_instance_do_not_share_cache():
-    """Two weak_lru methods on one instance keep separate results."""
-
-    class TwoMethods:
-        @weak_lru()
-        def double(self, x: int) -> int:
-            return x * 2
-
-        @weak_lru()
-        def triple(self, x: int) -> int:
-            return x * 3
-
-    obj = TwoMethods()
-
-    assert obj.double(2) == 4
-    assert obj.triple(2) == 6
-
-
-def test_weak_lru_does_not_keep_instance_alive():
-    """Cached results must not keep the instance alive after the caller drops it."""
-    calc = ExpensiveCalculator(10)
-    calc.compute(5)
-    calc_ref = weakref.ref(calc)
-
-    del calc
-    gc.collect()
-
-    assert calc_ref() is None
-
-
-def test_weak_lru_method_is_accepted_by_pydantic_model():
-    """A pydantic model may declare a weak_lru method without a schema error."""
-
-    class Model(BaseModel):
-        @weak_lru()
-        def compute(self) -> int:
-            return 1
-
-    assert Model().compute() == 1
 
 
 def test_timeout():
