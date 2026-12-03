@@ -811,8 +811,11 @@ class PDOMap:
         try:
             for item in self.items:
                 data_bits += item.raw_data_bits
-        except ILError:
-            raise ILError(f"PDO item {item.register.identifier} does not have data stored.")
+        except ILError as exc:
+            direction = type(self).__name__.replace("Map", "")
+            raise ILError(
+                f"{direction} item {item.register.identifier} does not have data stored."
+            ) from exc
 
         if len(data_bits) != self.data_length_bits:
             raise ILError(
