@@ -1,4 +1,4 @@
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar
 
 if TYPE_CHECKING:
     from ingenialink.register import Register
@@ -93,9 +93,14 @@ class ILConfigurationFileParseError(ILError):
 class ILPDOExchangeError(ILError):
     """Error during the cyclic PDO process data exchange."""
 
+    error_kind: ClassVar[str] = ""
+    """Short protocol-specific description added to the notified message, if any."""
 
-class ILWrongWorkingCountError(ILError):
+
+class ILWrongWorkingCountError(ILPDOExchangeError):
     """PDOs process data working count expected and received differ."""
+
+    error_kind: ClassVar[str] = "wrong working count"
 
 
 class ILEcatStateError(ILError):

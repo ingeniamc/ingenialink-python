@@ -6,9 +6,12 @@
 - Added support for Python 3.13 and 3.14.
 - Add `EthercatSlaveGroup` support for configuring PDO maps and activating PDO exchange with selected EtherCAT servos.
 - Add PDO mapping support for `SDCPServo`.
+- Add PDO exchange for `SDCPServo` through `EthernetNetwork`, with a selectable backend (best-effort by default, or native TSN).
 
 ### Changed
 - Make the PDO mapping and `PDONetworkManager` protocol-agnostic, so PDO support can be shared by other protocols. EtherCAT behaviour is unchanged.
+- `ILWrongWorkingCountError` now inherits from `ILPDOExchangeError`.
+- `EthernetNetwork` now inherits from `PDONetwork`.
 
 ### Fixed
 - Validate RPDO serialization before entering SafeOP and improve slave-state recovery when PDO startup fails.

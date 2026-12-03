@@ -6,6 +6,7 @@ from unittest.mock import call, patch
 
 import pytest
 
+from ingenialink.ethernet.tsn.process_data import ProcessDataChannelConfig
 from ingenialink.ethernet.tsn.sdcp import servo as sdcp_servo_module
 from ingenialink.ethernet.tsn.sdcp.messages import (
     SDCPReadRequest,
@@ -13,9 +14,14 @@ from ingenialink.ethernet.tsn.sdcp.messages import (
     SDCPWriteRequest,
     SDCPWriteResponse,
 )
-from ingenialink.ethernet.tsn.sdcp.servo import SDCPServo
-from ingenialink.exceptions import ILError, ILRegisterNotFoundError, ILStateError
-from ingenialink.pdo import RPDOMap, TPDOMap
+from ingenialink.ethernet.tsn.sdcp.servo import SDCPProcessDataPorts, SDCPServo
+from ingenialink.exceptions import (
+    ILError,
+    ILPDOExchangeError,
+    ILRegisterNotFoundError,
+    ILStateError,
+)
+from ingenialink.pdo import RPDOMap, RPDOMapItem, TPDOMap
 from tests.resources.ethernet import TEST_DICT_SDCP_PDO, TEST_DICT_SDCP_v3
 
 if TYPE_CHECKING:
@@ -63,10 +69,11 @@ class RecordingSDCPConnection:
 
 
 class ProvisionalSDCPServo(SDCPServo):
-    """SDCP servo with provisional cyclic mode and PDO watchdog registers."""
+    """SDCP servo with provisional cyclic mode, PDO watchdog and process data port."""
 
     _CYCLIC_MODE_UID = "TEST_CYCLIC_MODE"
     _PDO_WATCHDOG_UID = "TEST_PDO_WATCHDOG"
+    _PROCESS_DATA_REMOTE_PORT = 5000
 
 
 class SubByteItemsSDCPServo(SDCPServo):
@@ -516,4 +523,206 @@ def test_pdo_watchdog_time_is_converted_to_milliseconds(
     with patch.object(servo, "read", return_value=250) as read:
         assert servo.get_pdo_watchdog_time() == pytest.approx(0.25)
         read.assert_called_once_with("TEST_PDO_WATCHDOG", subnode=0)
+    assert connection.accesses == []
+
+
+def test_generate_pdo_outputs_serializes_the_rpdo_items(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """The RPDO output is the little endian concatenation of the RPDO items."""
+    servo = _create_servo(SDCPServo)
+    rpdo = RPDOMap()
+    rpdo.add_item(
+        RPDOMap.create_item_from_register_uid("DRV_STATE_CONTROL", servo.dictionary, 1, 0x0102)
+    )
+    rpdo.add_item(
+        RPDOMap.create_item_from_register_uid(
+            "CL_POS_SET_POINT_VALUE", servo.dictionary, 1, 0x01020304
+        )
+    )
+    servo.set_pdo_map_to_slave([rpdo], [])
+
+    servo.generate_pdo_outputs()
+
+    assert servo._get_pdo_output() == b"\x02\x01" + b"\x04\x03\x02\x01"
+    assert connection.accesses == []
+
+
+def test_process_pdo_inputs_updates_every_item(connection: RecordingSDCPConnection) -> None:
+    """Feedback of the exact size updates every TPDO item and clears the input buffer."""
+    servo = _create_servo(SDCPServo)
+    tpdo = _tpdo_map(servo, "DRV_STATE_STATUS", "CL_POS_FBK_VALUE")
+    servo.set_pdo_map_to_slave([], [tpdo])
+
+    servo._set_pdo_input(b"\x34\x12" + b"\x08\x07\x06\x05")
+    servo.process_pdo_inputs()
+
+    assert [item.value for item in tpdo.items] == [0x1234, 0x05060708]
+    assert servo._pdo_input is None
+    assert connection.accesses == []
+
+
+@pytest.mark.parametrize(
+    "feedback",
+    [
+        pytest.param(None, id="no-feedback"),
+        pytest.param(b"\x00" * 5, id="too-short"),
+        pytest.param(b"\x00" * 7, id="too-long"),
+    ],
+)
+def test_process_pdo_inputs_rejects_wrong_feedback_size(
+    connection: RecordingSDCPConnection, feedback: Union[bytes, None]
+) -> None:
+    """Feedback whose size is not the TPDO size is rejected and no item value changes."""
+    servo = _create_servo(SDCPServo)
+    tpdo = _tpdo_map(servo, "DRV_STATE_STATUS", "CL_POS_FBK_VALUE")
+    servo.set_pdo_map_to_slave([], [tpdo])
+    tpdo.set_item_bytes(b"\x11\x11\x22\x22\x22\x22")
+    servo._pdo_input = feedback
+
+    with pytest.raises(ILPDOExchangeError, match="Expected 6 bytes of TPDO data"):
+        servo.process_pdo_inputs()
+
+    assert tpdo.get_item_bytes() == b"\x11\x11\x22\x22\x22\x22"
+    assert connection.accesses == []
+
+
+@pytest.mark.usefixtures("connection")
+def test_process_data_ports_default_to_the_class_values() -> None:
+    """Without a value set, the ports are the ones defined by the class."""
+    servo = _create_servo(ProvisionalSDCPServo)
+
+    assert servo.process_data_ports == SDCPProcessDataPorts(remote=5000, local=0)
+
+
+@pytest.mark.usefixtures("connection")
+def test_process_data_ports_are_undefined_without_remote_port() -> None:
+    """A servo whose class does not define the remote port has no process data ports."""
+    servo = _create_servo(SDCPServo)
+
+    with pytest.raises(NotImplementedError, match="process data port is not defined"):
+        _ = servo.process_data_ports
+
+
+@pytest.mark.usefixtures("connection")
+def test_process_data_ports_setter_takes_priority_over_the_class_values() -> None:
+    """Ports set with the setter are returned instead of the class defaults."""
+    servo = _create_servo(ProvisionalSDCPServo)
+
+    servo.process_data_ports = SDCPProcessDataPorts(remote=7000, local=7001)
+
+    assert servo.process_data_ports == SDCPProcessDataPorts(remote=7000, local=7001)
+
+
+@pytest.mark.usefixtures("connection")
+@pytest.mark.parametrize(
+    ("ports", "match"),
+    [
+        pytest.param(
+            SDCPProcessDataPorts(0, 0), "remote port must be between 1 and 65535", id="remote-zero"
+        ),
+        pytest.param(
+            SDCPProcessDataPorts(65_536, 0),
+            "remote port must be between 1 and 65535",
+            id="remote-too-high",
+        ),
+        pytest.param(
+            SDCPProcessDataPorts(5000, -1),
+            "local port must be between 0 and 65535",
+            id="local-negative",
+        ),
+        pytest.param(
+            SDCPProcessDataPorts(5000, 65_536),
+            "local port must be between 0 and 65535",
+            id="local-too-high",
+        ),
+    ],
+)
+def test_process_data_ports_setter_rejects_out_of_range_ports(
+    ports: SDCPProcessDataPorts, match: str
+) -> None:
+    """Ports outside their range are rejected and the previous ports stay in use."""
+    servo = _create_servo(ProvisionalSDCPServo)
+
+    with pytest.raises(ValueError, match=match):
+        servo.process_data_ports = ports
+
+    assert servo.process_data_ports == SDCPProcessDataPorts(remote=5000, local=0)
+
+
+def test_build_process_data_config_uses_target_scope_and_map_sizes(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """The channel config uses the target, the interface scope and the size of the PDO maps."""
+    servo = _create_servo(ProvisionalSDCPServo)
+    rpdo = _rpdo_map(servo, "DRV_STATE_CONTROL", "CL_POS_SET_POINT_VALUE")
+    tpdo = _tpdo_map(servo, "DRV_STATE_STATUS", "CL_POS_FBK_VALUE")
+    servo.set_pdo_map_to_slave([rpdo], [tpdo])
+
+    with patch.object(sdcp_servo_module, "resolve_ipv6_scope_id", return_value=7) as resolve:
+        config = servo._build_process_data_config()
+
+    resolve.assert_called_once_with(TARGET, INTERFACE)
+    assert config == ProcessDataChannelConfig(
+        remote_address=TARGET,
+        remote_port=5000,
+        interface_index=7,
+        command_size=6,
+        feedback_size=6,
+        local_port=0,
+    )
+    assert connection.accesses == []
+
+
+@pytest.mark.parametrize(
+    ("servo_cls", "expected_result", "expects_write"),
+    [
+        pytest.param(SDCPServo, False, False, id="register-not-defined"),
+        pytest.param(ProvisionalSDCPServo, True, True, id="register-defined"),
+    ],
+)
+def test_enable_cyclic_mode_if_supported(
+    connection: RecordingSDCPConnection,
+    servo_cls: type[SDCPServo],
+    expected_result: bool,
+    expects_write: bool,
+) -> None:
+    """The cyclic mode is only enabled when the drive defines its register."""
+    servo = _create_servo(servo_cls)
+
+    with patch.object(servo, "write") as write:
+        assert servo._enable_cyclic_mode_if_supported() is expected_result
+
+    if expects_write:
+        write.assert_called_once_with("TEST_CYCLIC_MODE", 1, subnode=0)
+    else:
+        write.assert_not_called()
+    assert connection.accesses == []
+
+
+def test_validate_rpdo_output_data_accepts_complete_maps(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """RPDO maps whose items all hold data pass the validation without accesses."""
+    servo = _create_servo(SDCPServo)
+    servo.set_pdo_map_to_slave([_rpdo_map(servo, "DRV_STATE_CONTROL")], [])
+
+    servo.validate_rpdo_output_data()
+
+    assert connection.accesses == []
+
+
+def test_validate_rpdo_output_data_rejects_items_without_data(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """An RPDO item without a value makes the output data invalid before any exchange."""
+    servo = _create_servo(SDCPServo)
+    rpdo = RPDOMap()
+    register = cast("CanopenRegister", servo.dictionary.get_register("DRV_STATE_CONTROL", 1))
+    rpdo.add_item(RPDOMapItem(register))
+    servo.set_pdo_map_to_slave([rpdo], [])
+
+    with pytest.raises(ILError, match="does not have data stored"):
+        servo.validate_rpdo_output_data()
+
     assert connection.accesses == []

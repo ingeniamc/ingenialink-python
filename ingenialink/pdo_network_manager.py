@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 
 import ingenialogger
 
-from ingenialink.exceptions import ILError, ILPDOExchangeError, ILWrongWorkingCountError
+from ingenialink.exceptions import ILError, ILPDOExchangeError, ILValueError
 from ingenialink.utils.event import create_event
 
 if TYPE_CHECKING:
@@ -81,6 +81,13 @@ class PDONetworkManager:
         def run(self) -> None:
             """Start the PDO exchange."""
             try:
+                self._net._prepare_pdo_thread()
+            except Exception as e:
+                self._notify_exceptions(
+                    ILError(f"Could not prepare the PDO thread due to exception: {e}")
+                )
+                return
+            try:
                 self.__set_watchdog_timeout()
             except ILError as e:
                 self._notify_exceptions(e)
@@ -101,7 +108,7 @@ class PDONetworkManager:
                         first_iteration = False
                     else:
                         self._net.send_receive_processdata(self._refresh_rate)
-                except (ILPDOExchangeError, ILWrongWorkingCountError) as il_error:
+                except ILPDOExchangeError as il_error:
                     self._pd_thread_stop_event.set()
                     duration_error = (
                         (
@@ -116,11 +123,7 @@ class PDONetworkManager:
                         )
                         else ""
                     )
-                    error_kind = (
-                        " (wrong working count)"
-                        if isinstance(il_error, ILWrongWorkingCountError)
-                        else ""
-                    )
+                    error_kind = f" ({il_error.error_kind})" if il_error.error_kind else ""
                     self._notify_exceptions(
                         ILError(f"PDO exchange error{error_kind}: {il_error} {duration_error}")
                     )
@@ -182,7 +185,7 @@ class PDONetworkManager:
                 except NotImplementedError:
                     logger.warning("The PDO watchdog is not supported by a connected servo.")
                     continue
-                except AttributeError as e:
+                except ILValueError as e:
                     max_pdo_watchdog_s = servo.get_max_pdo_watchdog_time()
                     if is_watchdog_timeout_manually_set:
                         error_msg = (
@@ -398,6 +401,13 @@ class PDONetwork(ABC):
     def pdo_servos(self) -> "Sequence[PDOServo]":
         """Servos that can take part in the PDO exchange."""
 
+    def _prepare_pdo_thread(self) -> None:
+        """Prepare the network before the PDO thread configures the servos.
+
+        The PDO thread calls it before writing the PDO watchdog. Networks that must
+        wait for other traffic to finish override it; the default does nothing.
+        """
+
     @abstractmethod
     def start_pdos(self) -> None:
         """Start the process-data exchange."""
@@ -421,6 +431,14 @@ class PDONetwork(ABC):
     def pdo_manager(self) -> PDONetworkManager:
         """The PDO manager."""
         return self._pdo_manager
+
+    def _is_pdo_exchange_in_progress(self) -> bool:
+        """Whether the network must be kept free from other cyclic traffic.
+
+        Returns:
+            True while the PDO exchange is active.
+        """
+        return self.pdo_manager.is_active
 
     def subscribe_to_pdo_thread_status(self, callback: Callable[[bool], None]) -> None:
         """Subscribe be notified when the PDO process data thread status changes.

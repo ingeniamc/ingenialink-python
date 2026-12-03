@@ -22,6 +22,25 @@ DEFAULT_SDCP_TIMEOUT_S = 1.0
 DEFAULT_SDCP_PORT = 22_334
 
 
+def resolve_ipv6_scope_id(address: str, interface: str) -> int:
+    """Return the IPv6 scope ID used to reach an address.
+
+    Args:
+        address: IPv6 address of the device.
+        interface: Network interface in the same format as
+            :func:`ingenialink.ethernet.tsn.ipv6_discovery.discover_ipv6_devices`.
+
+    Returns:
+        ``0`` for loopback addresses, otherwise the index of the interface.
+
+    Raises:
+        OSError: If the interface cannot be resolved.
+    """
+    if ipaddress.IPv6Address(address).is_loopback:
+        return 0
+    return get_interface_index(interface)
+
+
 class SDCPConnection:
     """Execute SDCP transactions over UDP/IPv6.
 
@@ -47,15 +66,11 @@ class SDCPConnection:
         timeout: float,
         port: int = DEFAULT_SDCP_PORT,
     ) -> None:
-        interface_index = (
-            0 if ipaddress.IPv6Address(address).is_loopback else get_interface_index(interface)
-        )
-
         self._destination = IPv6SocketAddress(
             address,
             port,
             0,
-            interface_index,
+            resolve_ipv6_scope_id(address, interface),
         )
         self._timeout = timeout
         self._closed = False
