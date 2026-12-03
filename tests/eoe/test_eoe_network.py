@@ -8,6 +8,9 @@ from ingenialink.ethernet.servo import EthernetServo
 
 
 @pytest.mark.eoe
+@pytest.mark.selection_coverage_exception(
+    issue="https://novantamotion.atlassian.net/browse/INGK-1343"
+)
 def test_eoe_connection(servo, net):
     eoe_service_ip = "127.0.0.1"
     eoe_service_port = 8888
@@ -25,18 +28,21 @@ def test_eoe_connection(servo, net):
     assert port == eoe_service_port
 
 
-@pytest.mark.eoe
-def test_eoe_connection_wrong_ip_address(setup_descriptor):
-    net = EoENetwork(setup_descriptor.ifname)
-    with pytest.raises(ValueError):
+def test_eoe_connection_wrong_ip_address(mocker):
+    net = EoENetwork.__new__(EoENetwork)
+    net._eoe_socket = mocker.Mock()
+    with pytest.raises(ValueError, match="ip_address must be a subnetwork"):
         net.connect_to_slave(
-            slave_id=setup_descriptor.slave,
+            slave_id=1,
             ip_address="192.168.2.22",
-            dictionary=setup_descriptor.dictionary,
+            dictionary="unused",
         )
 
 
 @pytest.mark.eoe
+@pytest.mark.selection_coverage_exception(
+    issue="https://novantamotion.atlassian.net/browse/INGK-1343"
+)
 def test_eoe_disconnection(setup_descriptor):
     disconnected_servos = []
 
@@ -70,7 +76,6 @@ def test_eoe_disconnection(setup_descriptor):
         (EoECommand.CONFIG, b"\x01\x00\x16\x03\xa8\xc0\x00\xff\xff\xff"),
     ],
 )
-@pytest.mark.eoe
 def test_eoe_command_msg(cmd, data):
     data_bytes = b"" if data is None else data
     data_filling = EoENetwork.NULL_TERMINATOR * (EoENetwork.EOE_MSG_DATA_SIZE - len(data_bytes))

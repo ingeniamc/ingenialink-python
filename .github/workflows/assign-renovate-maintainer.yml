@@ -1,0 +1,26 @@
+name: Assign Renovate maintainer
+
+on:
+  pull_request_target:
+    types:
+      - opened
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to assign a maintainer to.
+        required: true
+        type: number
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  assign-maintainer:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.user.login == 'ingeniajenkins'
+    uses: CeleraMotion/summit_drives_workflows/.github/workflows/assign-pr-maintainer.yml@dcdf043f4f0f6b95248688328bab4266befb3c8b
+    with:
+      pr-number: ${{ github.event.pull_request.number || inputs.pr_number }}

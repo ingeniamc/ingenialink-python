@@ -169,6 +169,29 @@ def test_write_preserves_explicit_bytes(
     notify_mock.assert_called_once_with(register, raw_value)
 
 
+def test_disturbance_data_is_written_in_chunks_of_the_register_size(
+    virtual_drive_sdcp,
+) -> None:
+    """Send disturbance data in DIST_DATA_VALUE-sized chunks instead of byte by byte."""
+    _, _, servo = virtual_drive_sdcp
+    samples = list(range(-137, 138))
+
+    with patch.object(
+        servo._connection,
+        "request",
+        wraps=servo._connection.request,
+    ) as request_spy:
+        servo.disturbance_write_data(0, RegDtype.S32, samples)
+
+    requests = [call.args[0] for call in request_spy.call_args_list]
+    assert requests[0].value == len(samples).to_bytes(4, "big")
+    data_requests = requests[1:]
+    assert [len(request.value) for request in data_requests] == [512, 512, 76]
+    assert len({request.index for request in data_requests}) == 1
+    payload = b"".join(request.value for request in data_requests)
+    assert payload == b"".join(sample.to_bytes(4, "little", signed=True) for sample in samples)
+
+
 def test_read_error_response_raises_il_io_error(
     servo: SDCPServo,
     register: CanopenRegister,
@@ -256,6 +279,24 @@ def test_write_rejects_unexpected_response_type(
         match="Unexpected SDCP write response",
     ):
         servo._write_raw(register, b"\x12\x34")
+
+
+def test_disturbance_samples_are_sent_little_endian(virtual_drive_sdcp) -> None:
+    """Send disturbance samples little endian while the sample count stays big endian."""
+    _, _, servo = virtual_drive_sdcp
+    samples = list(range(-137, 138))
+
+    with patch.object(
+        servo._connection,
+        "request",
+        wraps=servo._connection.request,
+    ) as request_spy:
+        servo.disturbance_write_data(0, RegDtype.S32, samples)
+
+    requests = [call.args[0] for call in request_spy.call_args_list]
+    assert requests[0].value == len(samples).to_bytes(4, "big")
+    payload = b"".join(request.value for request in requests[1:])
+    assert payload == b"".join(sample.to_bytes(4, "little", signed=True) for sample in samples)
 
 
 def test_transaction_id_increments(servo: SDCPServo) -> None:

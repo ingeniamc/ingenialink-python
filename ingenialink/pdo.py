@@ -1,6 +1,6 @@
-from abc import abstractmethod
+from abc import ABC, abstractmethod
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Callable, Final, Literal, Optional, TypeVar, Union
 
 import bitarray
@@ -32,6 +32,7 @@ MAP_REGISTER_BYTES = 4
 """Number of bytes used to store each mapping register information."""
 
 PDO_MAP_ITEM_TYPE = TypeVar("PDO_MAP_ITEM_TYPE", bound="PDOMapItem")
+PDO_MAP_TYPE = TypeVar("PDO_MAP_TYPE", bound="PDOMap")
 
 
 class PDOMapItem:
@@ -288,9 +289,6 @@ class TPDOMapItem(PDOMapItem):
     )
 
 
-PDO_MAP_TYPE = TypeVar("PDO_MAP_TYPE", bound="PDOMap")
-
-
 class PDOMap:
     """Abstract class that contains PDO mapping information."""
 
@@ -315,9 +313,9 @@ class PDOMap:
     def slave(self, slave: Optional["PDOServo"]) -> None:
         self.__slave = slave
 
-    def __check_servo_is_in_preoperational_state(self) -> None:
+    def __check_pdo_mapping_can_be_modified(self) -> None:
         if self.slave is not None:
-            self.slave.check_servo_is_in_preoperational_state()
+            self.slave.check_pdo_mapping_can_be_modified()
 
     def subscribe_to_process_data_event(self, callback: Callable[[], None]) -> None:
         """Subscribe to process data notifications.
@@ -355,7 +353,7 @@ class PDOMap:
         Returns:
             PDO Map item.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         item = self._PDO_MAP_ITEM_CLASS(register, size_bits)
         return item
 
@@ -408,7 +406,7 @@ class PDOMap:
         Raises:
             ValueError: If the item is not of the expected type.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         if not isinstance(item, self._PDO_MAP_ITEM_CLASS):
             raise ValueError(
                 f"Expected {self._PDO_MAP_ITEM_CLASS}, got {type(item)}. "
@@ -432,7 +430,7 @@ class PDOMap:
         Args:
             registers: Register object or list of Registers.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         self.__is_dirty = True
         if not isinstance(registers, list):
             registers = [registers]
@@ -442,7 +440,7 @@ class PDOMap:
 
     def clear(self) -> None:
         """Clear all items."""
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         self.__is_dirty = True
         self.__items.clear()
 
@@ -471,7 +469,7 @@ class PDOMap:
             IndexError: If the index is out of range.
             ValueError: If the item is not of the expected type.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         if not isinstance(item, self._PDO_MAP_ITEM_CLASS):
             raise ValueError(
                 f"Expected {self._PDO_MAP_ITEM_CLASS}, got {type(item)}. "
@@ -489,7 +487,7 @@ class PDOMap:
         Raises:
             IndexError: If the index is out of range.
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         self.__is_dirty = True
         self.__items.__delitem__(index)
 
@@ -748,7 +746,7 @@ class PDOMap:
             ValueError: If the slave is not set or the map_register_index is None.
 
         """
-        self.__check_servo_is_in_preoperational_state()
+        self.__check_pdo_mapping_can_be_modified()
         if self.__slave is None:
             raise ValueError("To write the PDOMap to the slave, the slave must be set.")
         if self.map_register_index is None:
@@ -756,18 +754,7 @@ class PDOMap:
                 "To write the PDOMap to the slave, the map_register_index must be set."
             )
 
-        reg = self.__slave.dictionary.get_register_by_index_subindex(
-            self.map_register_index, subindex=0
-        )
-        value = self.to_pdo_value()
-        if padding:
-            if self.map_object is None:
-                raise ValueError("The map_object must be set to pad the PDOMap.")
-            max_pdo_items_for_padding = len(self.map_object.registers) - 1
-        if max_pdo_items_for_padding:
-            unused_items = max_pdo_items_for_padding - len(self.__items)
-            value += b"\x00" * (unused_items * MAP_REGISTER_BYTES)
-        self.__slave.write_complete_access(reg, value)
+        self.__slave._write_pdo_map(self, max_pdo_items_for_padding, padding)
         self.__is_dirty = False
 
     def set_item_bytes(self, data_bytes: bytes) -> None:
@@ -806,8 +793,11 @@ class PDOMap:
         try:
             for item in self.items:
                 data_bits += item.raw_data_bits
-        except ILError:
-            raise ILError(f"PDO item {item.register.identifier} does not have data stored.")
+        except ILError as exc:
+            direction = type(self).__name__.replace("Map", "")
+            raise ILError(
+                f"{direction} item {item.register.identifier} does not have data stored."
+            ) from exc
 
         if len(data_bits) != self.data_length_bits:
             raise ILError(
@@ -861,14 +851,48 @@ class TPDOMap(PDOMap):
     _PDO_MAP_ITEM_CLASS = TPDOMapItem
 
 
-class PDOServo(Servo):
-    """Abstract class to implement PDOs in a Servo class."""
+class PDOServo(Servo, ABC):
+    """Abstract class to implement PDOs in a Servo class.
 
-    ETG_COMMS_RPDO_ASSIGN_TOTAL = "ETG_COMMS_RPDO_ASSIGN_TOTAL"
-    ETG_COMMS_RPDO_ASSIGN_1 = "ETG_COMMS_RPDO_ASSIGN_1"
+    Subclasses must define the PDO UIDs as class attributes. Otherwise, they cannot be
+    instantiated because the UIDs are abstract properties.
+    """
 
-    ETG_COMMS_TPDO_ASSIGN_TOTAL = "ETG_COMMS_TPDO_ASSIGN_TOTAL"
-    ETG_COMMS_TPDO_ASSIGN_1 = "ETG_COMMS_TPDO_ASSIGN_1"
+    @property
+    @abstractmethod
+    def rpdo_assign_total_uid(self) -> str:
+        """UID of the RPDO assignment total entry."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def rpdo_assign_first_uid(self) -> str:
+        """UID of the first RPDO assignment entry."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def tpdo_assign_total_uid(self) -> str:
+        """UID of the TPDO assignment total entry."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def tpdo_assign_first_uid(self) -> str:
+        """UID of the first TPDO assignment entry."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def default_rpdo_map(self) -> str:
+        """UID of the default RPDO map."""
+        raise NotImplementedError
+
+    @property
+    @abstractmethod
+    def default_tpdo_map(self) -> str:
+        """UID of the default TPDO map."""
+        raise NotImplementedError
 
     def __init__(
         self,
@@ -910,21 +934,118 @@ class PDOServo(Servo):
         return self._dictionary  # type: ignore[return-value]
 
     @abstractmethod
-    def check_servo_is_in_preoperational_state(self) -> None:
-        """Checks if the servo is in preoperational state.
+    def check_pdo_mapping_can_be_modified(self) -> None:
+        """Checks if the PDO mapping can be modified.
+
+        Each protocol defines the conditions, for example the EtherCAT pre-operational state.
 
         Raises:
-            ILEcatStateError: if servo is not in preoperational state.
+            ILError: If the PDO mapping can not be modified.
         """
         raise NotImplementedError
+
+    @abstractmethod
+    def validate_pdo_config(self) -> bool:
+        """Validate the PDO configuration of the servo.
+
+        Each protocol defines what is validated.
+
+        Returns:
+            True if the PDO configuration is valid, False otherwise.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def _write_pdo_assignment(
+        self, pdo_maps: Sequence[PDOMap], total_uid: str, first_uid: str
+    ) -> None:
+        """Write the PDO maps and their assignment to the slave.
+
+        Args:
+            pdo_maps: PDO maps to assign, in order.
+            total_uid: UID of the object holding the number of assigned maps.
+            first_uid: UID of the object holding the assigned map indexes.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def _write_pdo_map(
+        self, pdo_map: PDOMap, max_pdo_items_for_padding: Optional[int], padding: bool
+    ) -> None:
+        """Write the content of a PDO map to the slave.
+
+        Args:
+            pdo_map: PDO map to write.
+            max_pdo_items_for_padding: Maximum number of items for padding. If None, no padding
+                is done.
+            padding: If True, the unused items are zeroed.
+        """
+        raise NotImplementedError
+
+    @abstractmethod
+    def _read_pdo_map_from_slave(
+        self,
+        pdo_map_class: type[PDO_MAP_TYPE],
+        map_obj: Union[str, "CanOpenObject"],
+        subnode: int,
+        buffer_size: Optional[int],
+    ) -> PDO_MAP_TYPE:
+        """Read a PDO map from the slave.
+
+        Args:
+            pdo_map_class: Class of the PDO map to create (RPDOMap or TPDOMap).
+            map_obj: UID or object of the PDO map.
+            subnode: Subnode of the PDO map.
+            buffer_size: Size of the buffer to read the PDO map.
+
+        Returns:
+            The PDO map read from the slave.
+        """
+        raise NotImplementedError
+
+    def read_rpdo_map_from_slave(
+        self,
+        map_obj: Union[str, "CanOpenObject"],
+        subnode: int = 0,
+        buffer_size: Optional[int] = None,
+    ) -> RPDOMap:
+        """Read the RPDO map from the slave.
+
+        Args:
+            map_obj: UID or object of the RPDO map.
+            subnode: Subnode of the RPDO map.
+            buffer_size: Size of the buffer to read the PDO map.
+
+        Returns:
+            RPDOMap: The RPDO map read from the slave.
+        """
+        return self._read_pdo_map_from_slave(RPDOMap, map_obj, subnode, buffer_size)
+
+    def read_tpdo_map_from_slave(
+        self,
+        map_obj: Union[str, "CanOpenObject"],
+        subnode: int = 0,
+        buffer_size: Optional[int] = None,
+    ) -> TPDOMap:
+        """Read the TPDO map from the slave.
+
+        Args:
+            map_obj: UID or object of the TPDO map.
+            subnode: Subnode of the TPDO map.
+            buffer_size: Size of the buffer to read the PDO map.
+
+        Returns:
+            TPDOMap: The TPDO map read from the slave.
+        """
+        return self._read_pdo_map_from_slave(TPDOMap, map_obj, subnode, buffer_size)
 
     def reset_rpdo_mapping(self) -> None:
         """Delete the RPDO mapping stored in the servo slave.
 
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
-        self.check_servo_is_in_preoperational_state()
-        self.write(self.ETG_COMMS_RPDO_ASSIGN_TOTAL, 0, subnode=0)
+        self.check_pdo_mapping_can_be_modified()
+        self.write(self.rpdo_assign_total_uid, 0, subnode=0)
         self._rpdo_maps.clear()
 
     def reset_tpdo_mapping(self) -> None:
@@ -932,8 +1053,8 @@ class PDOServo(Servo):
 
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
-        self.check_servo_is_in_preoperational_state()
-        self.write(self.ETG_COMMS_TPDO_ASSIGN_TOTAL, 0, subnode=0)
+        self.check_pdo_mapping_can_be_modified()
+        self.write(self.tpdo_assign_total_uid, 0, subnode=0)
         self._tpdo_maps.clear()
 
     def map_rpdos(self) -> None:
@@ -945,14 +1066,10 @@ class PDOServo(Servo):
 
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
-        self.check_servo_is_in_preoperational_state()
-        self.write(self.ETG_COMMS_RPDO_ASSIGN_TOTAL, len(self._rpdo_maps), subnode=0)
-        rpdo_assigns = b""
-        for rpdo_map in self._rpdo_maps.values():
-            if rpdo_map.is_editable and rpdo_map.is_dirty:
-                rpdo_map.write_to_slave()
-            rpdo_assigns += rpdo_map.map_register_index_bytes
-        self.write_complete_access(self.ETG_COMMS_RPDO_ASSIGN_1, rpdo_assigns, subnode=0)
+        self.check_pdo_mapping_can_be_modified()
+        self._write_pdo_assignment(
+            list(self._rpdo_maps.values()), self.rpdo_assign_total_uid, self.rpdo_assign_first_uid
+        )
 
     def map_tpdos(self) -> None:
         """Map the TPDO registers into the servo slave.
@@ -963,14 +1080,10 @@ class PDOServo(Servo):
 
         WARNING: This operation can not be done if the servo is not in pre-operational state.
         """
-        self.check_servo_is_in_preoperational_state()
-        self.write(self.ETG_COMMS_TPDO_ASSIGN_TOTAL, len(self._tpdo_maps), subnode=0)
-        tpdo_assigns = b""
-        for tpdo_map in self._tpdo_maps.values():
-            if tpdo_map.is_editable and tpdo_map.is_dirty:
-                tpdo_map.write_to_slave()
-            tpdo_assigns += tpdo_map.map_register_index_bytes
-        self.write_complete_access(self.ETG_COMMS_TPDO_ASSIGN_1, tpdo_assigns, subnode=0)
+        self.check_pdo_mapping_can_be_modified()
+        self._write_pdo_assignment(
+            list(self._tpdo_maps.values()), self.tpdo_assign_total_uid, self.tpdo_assign_first_uid
+        )
 
     def map_pdos(self, slave_index: int) -> None:  # ruff: ignore[unused-method-argument]
         """Map RPDO and TPDO register into the slave.
@@ -980,7 +1093,7 @@ class PDOServo(Servo):
         Args:
             slave_index: salve index.
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         self.map_tpdos()
         self.map_rpdos()
 
@@ -1006,7 +1119,7 @@ class PDOServo(Servo):
         Raises:
             ValueError: If the RPDOMap instance is not in the RPDOMap list.
         """
-        self.check_servo_is_in_preoperational_state()
+        self.check_pdo_mapping_can_be_modified()
         if rpdo_map_index is None and rpdo_map is None:
             raise ValueError("The RPDOMap instance or the map index should be provided.")
         if rpdo_map is not None:
@@ -1050,6 +1163,79 @@ class PDOServo(Servo):
         Args:
             rpdo_maps: List of RPDO maps.
             tpdo_maps: List of TPDO maps.
+        """
+        for rpdo_map in rpdo_maps:
+            if rpdo_map not in self._rpdo_maps.values():
+                rpdo_map.slave = self
+                map_obj = self.__resolve_missing_pdo_map_info(rpdo_map)
+                self._rpdo_maps[map_obj.idx] = rpdo_map
+        for tpdo_map in tpdo_maps:
+            if tpdo_map not in self._tpdo_maps.values():
+                tpdo_map.slave = self
+                map_obj = self.__resolve_missing_pdo_map_info(tpdo_map)
+                self._tpdo_maps[map_obj.idx] = tpdo_map
+
+    def __resolve_missing_pdo_map_info(self, pdo_map: PDOMap) -> "CanOpenObject":
+        """Resolve missing PDO map information.
+
+        Sets the map_object of the PDOMap if it is not already set.
+        It is extracted from map_register_index if indicated.
+        Alternatively, it uses the default map if no map or index is provided.
+
+        Args:
+            pdo_map: PDOMap instance (RPDOMap or TPDOMap).
+
+        Returns:
+            The map_object of the PDOMap instance.
+        """
+        if pdo_map.map_object:
+            return pdo_map.map_object
+
+        if pdo_map.map_register_index is not None:
+            # Extract the map object from the dictionary using the index
+            map_object = self.dictionary.get_object_by_index(pdo_map.map_register_index)
+        else:
+            # If map or index is not provided, use the default map
+            if isinstance(pdo_map, RPDOMap):
+                map_object = self.dictionary.get_object(self.default_rpdo_map)
+            elif isinstance(pdo_map, TPDOMap):
+                map_object = self.dictionary.get_object(self.default_tpdo_map)
+            else:
+                raise NotImplementedError
+
+        pdo_map.map_object = map_object
+        return map_object
+
+    def set_pdo_watchdog_time(self, timeout: float) -> None:
+        """Set the process data watchdog time.
+
+        Args:
+            timeout: Time in seconds.
+
+        Raises:
+            NotImplementedError: If the protocol does not support a PDO watchdog.
+        """
+        raise NotImplementedError
+
+    def get_pdo_watchdog_time(self) -> float:
+        """Get the process data watchdog time.
+
+        Returns:
+            The watchdog time in seconds.
+
+        Raises:
+            NotImplementedError: If the protocol does not support a PDO watchdog.
+        """
+        raise NotImplementedError
+
+    def get_max_pdo_watchdog_time(self) -> float:
+        """Get the maximum process data watchdog time.
+
+        Returns:
+            The maximum watchdog time in seconds.
+
+        Raises:
+            NotImplementedError: If the protocol does not support a PDO watchdog.
         """
         raise NotImplementedError
 

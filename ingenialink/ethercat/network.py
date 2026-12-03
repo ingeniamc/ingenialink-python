@@ -7,14 +7,14 @@ from collections import OrderedDict
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from threading import Thread
 from typing import TYPE_CHECKING, Callable, Generic, Optional, Union, cast
 
 import ingenialogger
 from typing_extensions import TypeVar, override
 
-from ingenialink.pdo_network_manager import PDONetworkManager
+from ingenialink.pdo_network_manager import PDONetwork
 from ingenialink.servo import Servo
 from ingenialink.utils.timeout import Timeout
 
@@ -226,7 +226,7 @@ class EthercatNetworkBase(Generic[EthercatServoT], Network[EthercatServoT]):
         return NetProt.ECAT
 
 
-class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
+class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
     """Network for all EtherCAT communications.
 
     Args:
@@ -289,14 +289,6 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         self._lock = threading.Lock()
         set_network_reference(network=self)
 
-        # Create the PDO manager
-        self._pdo_manager = PDONetworkManager(self)
-        # Subscribe to PDO exceptions in the network
-        self.__exceptions_in_thread: int = 0
-        self._pdo_manager.subscribe_to_exceptions(self._pdo_thread_exception_handler)
-        # List of subscribers to PDO thread status
-        self._pdo_thread_status_observers: list[Callable[[bool], None]] = []
-
     @staticmethod
     def pysoem_available() -> bool:
         """Check if pysoem is available.
@@ -332,29 +324,14 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         return adapters
 
     @property
-    def pdo_manager(self) -> PDONetworkManager:
-        """The PDO manager."""
-        return self._pdo_manager
+    @override
+    def pdo_servos(self) -> list[EthercatServo]:
+        """Servos of the active EtherCAT group, or all connected servos when the group is empty."""
+        if self._active_slave_group.servos:
+            return list(self._active_slave_group.servos)
+        return list(self.servos)
 
-    def subscribe_to_pdo_thread_status(self, callback: Callable[[bool], None]) -> None:
-        """Subscribe be notified when the PDO process data thread status changes.
-
-        Args:
-            callback: Callback function.
-        """
-        if callback in self._pdo_thread_status_observers:
-            return
-        self._pdo_thread_status_observers.append(callback)
-
-    def unsubscribe_from_pdo_thread_status(self, callback: Callable[[bool], None]) -> None:
-        """Unsubscribe from PDO thread status changes.
-
-        Args:
-            callback: Callback function.
-        """
-        if callback in self._pdo_thread_status_observers:
-            self._pdo_thread_status_observers.remove(callback)
-
+    @override
     def activate_pdos(
         self,
         refresh_rate: Optional[float] = None,
@@ -362,59 +339,28 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         *,
         group: Optional[EthercatSlaveGroup] = None,
     ) -> None:
-        """Start PDOs and notify the status to the observers.
+        """Start PDOs for an EtherCAT group and notify the status to the observers.
 
         Args:
             refresh_rate: Determines how often (seconds) the PDO values will be updated.
             watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
                 to the refresh rate.
-            group: Connected EtherCAT servos included in the process-data exchange.
+            group: Connected EtherCAT servos included in the process-data exchange. If omitted,
+                all the connected servos with PDOs are used.
+
+        Raises:
+            ValueError: If a group member is not connected to this network or has no
+                configured PDO maps.
         """
-        n_exceptions = self.__exceptions_in_thread
-        self.pdo_manager.start_pdos(
-            refresh_rate=refresh_rate, watchdog_timeout=watchdog_timeout, group=group
+        if group is not None:
+            self.validate_slave_group(group)
+            self._validate_group_pdo_maps(group)
+        self._activate_pdos_with(
+            refresh_rate,
+            watchdog_timeout,
+            servos=self.servos if group is None else group.servos,
+            pdo_starter=partial(self.start_pdos, group=group),
         )
-        # Make sure that there were no exceptions while starting the PDOs to notify activation
-        if self.__exceptions_in_thread == n_exceptions:
-            self._notify_pdo_thread_status(True)
-        else:
-            logger.error("There was an exception starting the PDOs, they have not been activated.")
-
-    def deactivate_pdos(self) -> None:
-        """Stop PDOs and notify the status to the observers."""
-        n_exceptions = self.__exceptions_in_thread
-        self.pdo_manager.stop_pdos()
-        # Make sure that there were no exceptions while stopping the PDOs to notify deactivation
-        if self.__exceptions_in_thread == n_exceptions:
-            self._notify_pdo_thread_status(False)
-        else:
-            logger.error(
-                "There was an exception stopping the PDOs, they have not been deactivated."
-            )
-
-    def _pdo_thread_exception_handler(self, exc: Exception) -> None:
-        """Callback method for the PDO thread exceptions.
-
-        If an exception occurs during the PDO exchange, the servos are set to PreOp state.
-
-        Args:
-            exc: The exception that occurred.
-        """
-        self.__exceptions_in_thread += 1
-        logger.error(f"An exception occurred during the PDO exchange: {exc}")
-        # Deactivate the PDOs - PDOs will be deactivated for all servos in the network
-        if self.pdo_manager.is_active:
-            self.deactivate_pdos()
-        self._notify_pdo_thread_status(False)
-
-    def _notify_pdo_thread_status(self, status: bool) -> None:
-        """Notify changes in PDO thread status.
-
-        Args:
-            status: New status of the PDO thread. True if the PDO thread is active, False otherwise.
-        """
-        for callback in self._pdo_thread_status_observers:
-            callback(status)
 
     def update_sdo_timeout(self, sdo_read_timeout: int, sdo_write_timeout: int) -> None:
         """Update SDO timeouts for all the drives.
@@ -790,6 +736,25 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
                 f"Selected slave IDs were not discovered: {sorted(undiscovered_slave_ids)}"
             )
 
+    @staticmethod
+    def _validate_group_pdo_maps(group: EthercatSlaveGroup) -> None:
+        """Ensure every group member has configured PDO maps.
+
+        Args:
+            group: The EthercatSlaveGroup to validate.
+
+        Raises:
+            ValueError: If a group member has no configured PDO maps.
+        """
+        servos_without_pdos = [
+            servo for servo in group.servos if not (servo._rpdo_maps or servo._tpdo_maps)
+        ]
+        if servos_without_pdos:
+            raise ValueError(
+                "Selected slave IDs have no configured PDO maps: "
+                f"{sorted(servo.slave_id for servo in servos_without_pdos)}"
+            )
+
     def _set_pdo_servos_to_op(self, servos: list[EthercatServo], timeout: float) -> None:
         """Transition the selected PDO servos through SafeOP to OP.
 
@@ -808,6 +773,7 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
                 if timer.has_expired:
                     raise ILStateError("Drives can not reach Op state")
 
+    @override
     def start_pdos(
         self,
         timeout: float = 2.0,
@@ -830,21 +796,21 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         pdo_servo_list = [servo for servo in self.servos if servo._rpdo_maps or servo._tpdo_maps]
         if group is None:
             if not pdo_servo_list:
+                self._active_slave_group = EthercatSlaveGroup((), group_id=0)
+                self._pdo_exchange_active = False
+                if not self.pdo_manager.validate_pdo_config():
+                    raise ILStateError("Safe PDO configuration is incomplete.")
                 logger.warning("There are no PDOs assigned to any connected slave.")
                 return
             group = EthercatSlaveGroup(pdo_servo_list)
 
         group = self._resolve_pdo_map_configuration(group=group)
-        pdo_servo_ids = {servo.slave_id for servo in pdo_servo_list}
-        servos_without_pdos = [
-            servo for servo in group.servos if servo.slave_id not in pdo_servo_ids
-        ]
-        if servos_without_pdos:
-            raise ValueError(
-                "Selected slave IDs have no configured PDO maps: "
-                f"{sorted(servo.slave_id for servo in servos_without_pdos)}"
-            )
+        self._validate_group_pdo_maps(group)
         if not group.servos:
+            self._active_slave_group = EthercatSlaveGroup((), group_id=0)
+            self._pdo_exchange_active = False
+            if not self.pdo_manager.validate_pdo_config():
+                raise ILStateError("Safe PDO configuration is incomplete.")
             logger.warning("There are no PDOs assigned to any selected connected slave.")
             return
 
@@ -872,6 +838,7 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
                 logger.exception("Could not recover selected slaves after PDO startup failed.")
             raise
 
+    @override
     def stop_pdos(self) -> None:
         """Set the selected PDO group to PreOp, preserving excluded servos' states.
 
@@ -902,6 +869,7 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         finally:
             self._pdo_exchange_active = False
 
+    @override
     def send_receive_processdata(
         self, timeout: float = ECAT_PROCESSDATA_TIMEOUT_S, *, release_gil: Optional[bool] = None
     ) -> None:
@@ -923,6 +891,8 @@ class EthercatNetwork(EthercatNetworkBase[EthercatServo]):
         if release_gil is None:
             release_gil = self.__gil_release_config.send_receive_processdata
         active_servos = list(self._active_slave_group.servos)
+        if not active_servos:
+            return
         group_id = self._active_slave_group.group_id
         assert group_id is not None
         for servo in active_servos:

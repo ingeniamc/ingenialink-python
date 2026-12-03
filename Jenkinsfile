@@ -1,4 +1,4 @@
-@Library('cicd-lib@5a17b66') _
+@Library('cicd-lib@4dbf825') _
 
 import python.VEnvManager
 import python.VirtualEnvironment
@@ -401,48 +401,51 @@ pipeline {
                                 archiveArtifacts artifacts: "dist/*"
                             }
                         }
-                        stage('Make a static type analysis') {
-                            steps {
-                                script {
-                                    venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
-                                        venv.run("poetry run poe type")
-                                    }
-                                }
-                            }
-                        }
-                        stage('Check formatting') {
-                            steps {
-                                script {
-                                    venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
-                                        venv.run("poetry run poe format")
-                                    }
-                                }
-                            }
-                        }
-                        stage('Run Linux Docker tests') {
-                            when {
-                                expression { LINUX_DOCKER_TESTS.anyShouldRun() }
-                            }
-                            steps {
-                                script {
-                                    LINUX_DOCKER_TESTS.runTestStages()
-                                }
-                            }
-                        }
-                        stage('Generate documentation') {
-                            steps {
-                                script {
-                                    venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
-                                        venv.run("poetry run poe docs")
-                                    }
-                                    venvManager.copyFromWorkingFolder("_docs/")
-                                    archiveArtifacts artifacts: '_docs/**'
-                                }
-                            }
-                        }
                         stage('Publish Novanta PyPi') {
                             steps {
                                 publishNovantaPyPi('dist/*')
+                            }
+                        }
+                        stage('Verification and Documentation') {
+                            steps {
+                                script {
+                                    def checks = [:]
+                                    checks['Type analysis'] = {
+                                        stage('Make a static type analysis') {
+                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                                venv.run("poetry run poe type")
+                                            }
+                                        }
+                                    }
+                                    checks['Formatting'] = {
+                                        stage('Check formatting') {
+                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                                venv.run("poetry run poe format")
+                                            }
+                                        }
+                                    }
+                                    checks['Linux tests'] = {
+                                        stage('Run Linux Docker tests') {
+                                            if (LINUX_DOCKER_TESTS.anyShouldRun()) {
+                                                LINUX_DOCKER_TESTS.runTestStages()
+                                            } else {
+                                                org.jenkinsci.plugins.pipeline.modeldefinition.Utils
+                                                    .markStageSkippedForConditional('Run Linux Docker tests')
+                                            }
+                                        }
+                                    }
+                                    checks['Documentation'] = {
+                                        stage('Generate documentation') {
+                                            venvManager.withPython(DEFAULT_PYTHON_VERSION) { venv ->
+                                                venv.run("poetry run poe docs")
+                                            }
+                                            venvManager.copyFromWorkingFolder("_docs/")
+                                            archiveArtifacts artifacts: '_docs/**'
+                                        }
+                                    }
+                                    checks['failFast'] = false
+                                    parallel checks
+                                }
                             }
                         }
                         stage('Publish PyPi') {

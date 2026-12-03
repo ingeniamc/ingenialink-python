@@ -69,5 +69,5 @@ class VirtualEthercatServo(EthercatServoBase):
         self._virtual_base.deserialize_write_response(response)
 
     @override
-    def check_servo_is_in_preoperational_state(self) -> None:
+    def check_pdo_mapping_can_be_modified(self) -> None:
         pass
