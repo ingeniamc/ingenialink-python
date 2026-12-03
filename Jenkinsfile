@@ -124,7 +124,7 @@ def pipelineParams = PyTestParams.pytestParams(this, currentBuild, [
         choices: [
             '.*',
             'virtual_drive_tests',
-            'no_pcap',
+            'no_pcap.*',
             'pcap',
             'ethercat.*',
             'ethercat_everest.*',
@@ -290,7 +290,7 @@ pipeline {
 
                     // ARM64 unit tests: everything that does not have a marker.
                     ARM64_TESTS.addSession(
-                        uid: "no_pcap",
+                        uid: "no_pcap_arm64",
                         markers: PyTestManager.markersExcludeString(HARDWARE_MARKERS + ["virtual", "pcap", "no_pcap"]),
                         stageName: "Unit Tests (ARM64)")
 
