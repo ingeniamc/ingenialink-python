@@ -90,6 +90,10 @@ class ILConfigurationFileParseError(ILError):
     """IngeniaLink configuration file parse error."""
 
 
+class ILPDOExchangeError(ILError):
+    """Error during the cyclic PDO process data exchange."""
+
+
 class ILWrongWorkingCountError(ILError):
     """PDOs process data working count expected and received differ."""
 

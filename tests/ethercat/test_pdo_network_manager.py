@@ -10,7 +10,6 @@ import pytest
 from summit_testing_framework.setups.descriptors import EthercatMultiSlaveSetup
 
 from ingenialink.ethercat.network import EthercatNetwork
-from ingenialink.ethercat.slave_group import EthercatSlaveGroup
 from ingenialink.exceptions import ILError, ILWrongWorkingCountError
 from ingenialink.pdo import PDOMap, RPDOMap, RPDOMapItem, TPDOMap, TPDOMapItem
 from ingenialink.pdo_network_manager import PDONetworkManager
@@ -21,44 +20,43 @@ if TYPE_CHECKING:
     from ingenialink.ethercat.servo import EthercatServo
 
 
-def test_start_network_pdos_forwards_slave_group(mocker) -> None:
-    """Forward the selected group to initial network setup and the worker thread."""
+def test_start_network_pdos_forwards_start_callable_and_servos(mocker) -> None:
+    """Forward the start callable and servos to initial network setup and the worker thread."""
     network = mocker.Mock()
     manager = PDONetworkManager(network)
-    group = EthercatSlaveGroup([])
+    pdo_starter = mocker.Mock()
+    servos = [mocker.Mock()]
 
-    manager._start_network_pdos(group)
+    manager._start_network_pdos(pdo_starter)
 
-    network.start_pdos.assert_called_once_with(group=group)
+    pdo_starter.assert_called_once_with()
     assert not manager.is_starting_pdos
 
     process_thread = mocker.patch.object(manager, "ProcessDataThread")
-    manager.start_pdos(group=group)
+    manager.start_pdos(servos=servos, pdo_starter=pdo_starter)
 
-    assert process_thread.call_args.kwargs["group"] is group
+    assert process_thread.call_args.kwargs["servos"] is servos
+    assert process_thread.call_args.kwargs["pdo_starter"] is pdo_starter
     process_thread.return_value.start.assert_called_once_with()
 
 
-def test_pdo_thread_sets_watchdog_only_for_group_members(mocker) -> None:
-    """Configure PDO watchdogs only on servos selected for the exchange."""
+def test_pdo_thread_sets_watchdog_only_for_given_servos(mocker) -> None:
+    """Configure PDO watchdogs only on the servos passed to the thread."""
     selected_servo = mocker.Mock()
-    unselected_servo = mocker.Mock()
-    network = mocker.Mock(servos=[selected_servo, unselected_servo])
-    group = EthercatSlaveGroup([selected_servo])
     thread = PDONetworkManager.ProcessDataThread(
-        net=network,
+        net=mocker.Mock(),
         refresh_rate=None,
         watchdog_timeout=None,
         notify_send_process_data=mocker.Mock(),
         notify_receive_process_data=mocker.Mock(),
         notify_exceptions=mocker.Mock(),
-        group=group,
+        servos=[selected_servo],
+        pdo_starter=mocker.Mock(),
     )
 
     thread._ProcessDataThread__set_watchdog_timeout()
 
     selected_servo.set_pdo_watchdog_time.assert_called_once()
-    unselected_servo.set_pdo_watchdog_time.assert_not_called()
 
 
 @pytest.mark.ethercat
@@ -371,22 +369,18 @@ def test_pdo_mapping_can_change_after_stop(net: "EthercatNetwork", servo: "Ether
 
 
 @pytest.mark.ethercat
-def test_check_safe_pdo_configuration_not_safe_drive(
-    net: "EthercatNetwork", servo: "EthercatServo"
-) -> None:
+def test_validate_pdo_config_not_safe_drive(net: "EthercatNetwork", servo: "EthercatServo") -> None:
     """If drive is not safe, it is considered that the configuration is valid."""
     assert servo.dictionary.is_safe is False
-    valid_safe_pdo_config: bool = net.pdo_manager.check_safe_pdo_configuration()
+    valid_safe_pdo_config: bool = net.pdo_manager.validate_pdo_config()
     assert valid_safe_pdo_config is True
 
 
 @pytest.mark.fsoe
-def test_check_safe_pdo_configuration_safe_drive(
-    net: "EthercatNetwork", servo: "EthercatServo"
-) -> None:
+def test_validate_pdo_config_safe_drive(net: "EthercatNetwork", servo: "EthercatServo") -> None:
     # Nothing mapped yet
     assert servo.dictionary.is_safe is True
-    valid_safe_pdo_config = net.pdo_manager.check_safe_pdo_configuration()
+    valid_safe_pdo_config = net.pdo_manager.validate_pdo_config()
     assert valid_safe_pdo_config is False
 
     # Add a padding item to both RPDO and TPDO maps
@@ -403,7 +397,7 @@ def test_check_safe_pdo_configuration_safe_drive(
 
     # Map safe PDOs
     servo.set_pdo_map_to_slave(rpdo_maps=[rpdo_map], tpdo_maps=[tpdo_map])
-    valid_safe_pdo_config = net.pdo_manager.check_safe_pdo_configuration()
+    valid_safe_pdo_config = net.pdo_manager.validate_pdo_config()
     assert valid_safe_pdo_config is True
 
 
@@ -413,7 +407,7 @@ def test_start_pdos_in_safe_drive_without_safe_pdos_mapped_triggers_error(
 ) -> None:
     """If drive is safe, but safe PDOs are not mapped, an error is raised when starting PDOs."""
     assert servo.dictionary.is_safe is True
-    valid_safe_pdo_config = net.pdo_manager.check_safe_pdo_configuration()
+    valid_safe_pdo_config = net.pdo_manager.validate_pdo_config()
     assert valid_safe_pdo_config is False
 
     exceptions = []
@@ -430,8 +424,8 @@ def test_start_pdos_in_safe_drive_without_safe_pdos_mapped_triggers_error(
     assert len(exceptions) == 1
 
     assert (
-        "The PDO exchange has been stopped due to a wrong PDO configuration in a safe drive. "
-        "Please, check that the safe PDOs are correctly mapped."
+        "The PDO exchange has been stopped due to an invalid PDO configuration. "
+        "Please, check that the PDO maps are correctly configured."
     ) in str(exceptions[0])
 
 

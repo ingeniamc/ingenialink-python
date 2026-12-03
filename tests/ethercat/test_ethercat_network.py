@@ -546,12 +546,68 @@ def test_activate_pdos_forwards_slave_group(mocker: "MockerFixture") -> None:
     """Test that activate_pdos forwards the selected servo group to the PDO manager."""
     net = EthercatNetwork("dummy_ifname")
     start_mock = mocker.patch.object(net.pdo_manager, "start_pdos")
+    mocker.patch.object(net, "validate_slave_group")
     mocker.patch.object(net, "_notify_pdo_thread_status")
     group = EthercatSlaveGroup([mocker.Mock(slave_id=2)])
 
     net.activate_pdos(refresh_rate=0.5, watchdog_timeout=1.0, group=group)
 
-    start_mock.assert_called_once_with(refresh_rate=0.5, watchdog_timeout=1.0, group=group)
+    start_mock.assert_called_once()
+    assert start_mock.call_args.kwargs["refresh_rate"] == 0.5
+    assert start_mock.call_args.kwargs["watchdog_timeout"] == 1.0
+    assert start_mock.call_args.kwargs["servos"] is group.servos
+    assert start_mock.call_args.kwargs["pdo_starter"].keywords == {"group": group}
+    net.close_ecat_master()
+
+
+@pytest.mark.pcap
+@pytest.mark.usefixtures(pysoem_mock_network.__name__)
+def test_activate_pdos_rejects_group_without_pdo_maps(mocker: "MockerFixture") -> None:
+    """Test that activate_pdos raises before starting the PDO thread for unmapped servos."""
+    net = EthercatNetwork("dummy_ifname")
+    start_mock = mocker.patch.object(net.pdo_manager, "start_pdos")
+    mocker.patch.object(net, "validate_slave_group")
+    group = EthercatSlaveGroup([mocker.Mock(slave_id=2, _rpdo_maps={}, _tpdo_maps={})])
+
+    with pytest.raises(ValueError, match="Selected slave IDs have no configured PDO maps: \\[2\\]"):
+        net.activate_pdos(group=group)
+
+    start_mock.assert_not_called()
+    net.close_ecat_master()
+
+
+@pytest.mark.pcap
+@pytest.mark.usefixtures(pysoem_mock_network.__name__)
+def test_pdo_servos_follow_active_group(mocker: "MockerFixture") -> None:
+    """Test that pdo_servos exposes the active group servos, or all connected servos without one."""
+    net = EthercatNetwork("dummy_ifname")
+    selected_servo = mocker.Mock(slave_id=2)
+    other_servo = mocker.Mock(slave_id=1)
+    net.servos = [other_servo, selected_servo]
+    assert net.pdo_servos == [other_servo, selected_servo]
+
+    net._active_slave_group = EthercatSlaveGroup([selected_servo], group_id=1)
+
+    assert net.pdo_servos == [selected_servo]
+    net.close_ecat_master()
+
+
+@pytest.mark.pcap
+@pytest.mark.usefixtures(pysoem_mock_network.__name__)
+def test_activate_pdos_without_group_uses_all_connected_servos(mocker: "MockerFixture") -> None:
+    """Test that activate_pdos without a group watches every connected servo."""
+    net = EthercatNetwork("dummy_ifname")
+    start_mock = mocker.patch.object(net.pdo_manager, "start_pdos")
+    mocker.patch.object(net, "_notify_pdo_thread_status")
+    servos = [mocker.Mock(slave_id=1), mocker.Mock(slave_id=2)]
+    net.servos = servos
+
+    net.activate_pdos(refresh_rate=0.5)
+
+    assert start_mock.call_args.kwargs["servos"] == servos
+    pdo_starter = start_mock.call_args.kwargs["pdo_starter"]
+    assert pdo_starter.func == net.start_pdos
+    assert pdo_starter.keywords == {"group": None}
     net.close_ecat_master()
 
 
@@ -839,6 +895,7 @@ def test_start_pdos_validates_rpdo_data_before_state_transition(
 def test_ethercat_servo_validates_each_rpdo_map(
     mocker: "MockerFixture", den_net_e_2_9_1_xdf_v3: str
 ) -> None:
+    """Validate the output data of every configured RPDO map."""
     net = EthercatNetwork("dummy_ifname")
     servo = net.connect_to_slave(slave_id=1, dictionary=den_net_e_2_9_1_xdf_v3)
     first_map = mocker.Mock()
@@ -907,7 +964,7 @@ def test_start_pdos_defaults_to_mapped_servos_and_reuses_active_mapping(
     mocker.patch.object(net, "_change_nodes_state", return_value=True)
     mocker.patch.object(net, "_check_node_state", return_value=True)
 
-    net._pdo_manager._start_network_pdos()
+    net._pdo_manager._start_network_pdos(net.start_pdos)
 
     map_mock.assert_called_once_with(group=1)
     assert [slave.group for slave in net._ecat_master.slaves] == [1, 0]
@@ -1784,7 +1841,7 @@ def test_slave_is_in_preop_state_if_exception_in_pdo_thread(
         refresh_rate: float = 0.5
         net.activate_pdos(refresh_rate=refresh_rate)
         time.sleep(2 * refresh_rate)
-        assert net._EthercatNetwork__exceptions_in_thread == 0
+        assert net._exceptions_in_thread == 0
 
         # Mock to raise an exception
         mocker.patch.object(
@@ -1793,7 +1850,7 @@ def test_slave_is_in_preop_state_if_exception_in_pdo_thread(
             side_effect=mock_send_receive_processdata,
         )
         time.sleep(4 * refresh_rate)
-        assert net._EthercatNetwork__exceptions_in_thread > 0
+        assert net._exceptions_in_thread > 0
 
         # Net should restore servos to PREOP state
         assert servo.slave is not None
