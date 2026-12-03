@@ -14,6 +14,7 @@ from ingenialink.exceptions import ILError, ILWrongWorkingCountError
 from ingenialink.pdo import PDOMap, RPDOMap, RPDOMapItem, TPDOMap, TPDOMapItem
 from ingenialink.pdo_network_manager import PDONetworkManager
 from ingenialink.utils.timeout import Timeout
+from tests.ethercat.mock import pysoem_mock_network
 
 if TYPE_CHECKING:
     from ingenialink.ethercat.servo import EthercatServo
@@ -426,6 +427,32 @@ def test_start_pdos_in_safe_drive_without_safe_pdos_mapped_triggers_error(
         "The PDO exchange has been stopped due to an invalid PDO configuration. "
         "Please, check that the PDO maps are correctly configured."
     ) in str(exceptions[0])
+
+
+@pytest.mark.pcap
+@pytest.mark.usefixtures(pysoem_mock_network.__name__)
+def test_invalid_safe_pdo_configuration_notifies_worker_subscribers(mocker) -> None:
+    """Notify PDO subscribers when safe-PDO validation prevents exchange startup."""
+    net = EthercatNetwork("dummy_ifname")
+    net._EthercatNetwork__is_master_running = True
+    mocker.patch.object(net.pdo_manager, "validate_pdo_config", return_value=False)
+    exceptions: list[ILError] = []
+    net.pdo_manager.subscribe_to_exceptions(exceptions.append)
+
+    net.activate_pdos(refresh_rate=0.01)
+
+    with Timeout(1) as timeout:
+        while not exceptions and not timeout.has_expired:
+            time.sleep(0.01)
+
+    assert len(exceptions) == 1
+    assert "Safe PDO configuration is incomplete." in str(exceptions[0])
+    assert (
+        "The PDO exchange has been stopped due to an invalid PDO configuration. "
+        "Please, check that the PDO maps are correctly configured."
+    ) in str(exceptions[0])
+    assert not net.pdo_manager.is_active
+    net.close_ecat_master()
 
 
 @pytest.mark.pcap
