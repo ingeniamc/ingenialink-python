@@ -69,11 +69,10 @@ class RecordingSDCPConnection:
 
 
 class ProvisionalSDCPServo(SDCPServo):
-    """SDCP servo with provisional cyclic mode, PDO watchdog and process data port."""
+    """SDCP servo with provisional cyclic mode and PDO watchdog registers."""
 
     _CYCLIC_MODE_UID = "TEST_CYCLIC_MODE"
     _PDO_WATCHDOG_UID = "TEST_PDO_WATCHDOG"
-    _PROCESS_DATA_REMOTE_PORT = 5000
 
 
 class SubByteItemsSDCPServo(SDCPServo):
@@ -588,20 +587,11 @@ def test_process_pdo_inputs_rejects_wrong_feedback_size(
 
 
 @pytest.mark.usefixtures("connection")
-def test_process_data_ports_default_to_the_class_values() -> None:
-    """Without a value set, the ports are the ones defined by the class."""
-    servo = _create_servo(ProvisionalSDCPServo)
-
-    assert servo.process_data_ports == SDCPProcessDataPorts(remote=5000, local=0)
-
-
-@pytest.mark.usefixtures("connection")
-def test_process_data_ports_are_undefined_without_remote_port() -> None:
-    """A servo whose class does not define the remote port has no process data ports."""
+def test_process_data_ports_default_to_the_sdcp_realtime_port() -> None:
+    """Without a value set, the remote port is UDP 22335 and the local port is ephemeral."""
     servo = _create_servo(SDCPServo)
 
-    with pytest.raises(NotImplementedError, match="process data port is not defined"):
-        _ = servo.process_data_ports
+    assert servo.process_data_ports == SDCPProcessDataPorts(remote=22335, local=0)
 
 
 @pytest.mark.usefixtures("connection")
@@ -647,7 +637,7 @@ def test_process_data_ports_setter_rejects_out_of_range_ports(
     with pytest.raises(ValueError, match=match):
         servo.process_data_ports = ports
 
-    assert servo.process_data_ports == SDCPProcessDataPorts(remote=5000, local=0)
+    assert servo.process_data_ports == SDCPProcessDataPorts(remote=22335, local=0)
 
 
 def test_build_process_data_config_uses_target_scope_and_map_sizes(
@@ -665,7 +655,7 @@ def test_build_process_data_config_uses_target_scope_and_map_sizes(
     resolve.assert_called_once_with(TARGET, INTERFACE)
     assert config == ProcessDataChannelConfig(
         remote_address=TARGET,
-        remote_port=5000,
+        remote_port=22335,
         interface_index=7,
         command_size=6,
         feedback_size=6,

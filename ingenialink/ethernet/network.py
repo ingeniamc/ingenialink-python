@@ -487,7 +487,6 @@ class EthernetNetwork(PDONetwork, EthernetNetworkBase[EthernetServo]):
             ILPDOExchangeError: If the servos do not return valid feedback during startup.
             ILStateError: If a servo keeps a cyclic mode enabled from a previous session.
             ValueError: If the servo selection or the options are invalid.
-            NotImplementedError: If a servo does not define its process data port.
         """
         if self._pdo_exchange_active:
             raise ILError("SDCP PDOs are already active.")

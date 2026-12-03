@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Final, Optional, Union, cast
 
 from typing_extensions import override
 
@@ -175,8 +175,8 @@ class SDCPServo(SDCPServoBase, PDOServo):
     _PDO_WATCHDOG_UID: ClassVar[Optional[str]] = None
     _SUB_BYTE_PDO_ITEMS_SUPPORTED: ClassVar[bool] = False
 
-    # Provisional process data port: None until the firmware defines it
-    _PROCESS_DATA_REMOTE_PORT: ClassVar[Optional[int]] = None
+    # UDP port defined by the SDCP Realtime Profile for the device endpoint.
+    _PROCESS_DATA_REMOTE_PORT: Final[int] = 22335
     _PROCESS_DATA_LOCAL_PORT: ClassVar[int] = 0
 
     def __init__(
@@ -204,19 +204,14 @@ class SDCPServo(SDCPServoBase, PDOServo):
     def process_data_ports(self) -> SDCPProcessDataPorts:
         """UDP ports of the cyclic process data channel.
 
-        Returns the ports set with the setter or, if none were set, the defaults defined by the
-        class.
+        Returns the ports set with the setter or, if none were set, the defaults of the SDCP
+        Realtime Profile. The setter overrides them for this instance only.
 
         Returns:
             The process data ports.
-
-        Raises:
-            NotImplementedError: If no ports were set and the remote port is not defined.
         """
         if self._process_data_ports_override is not None:
             return self._process_data_ports_override
-        if self._PROCESS_DATA_REMOTE_PORT is None:
-            raise NotImplementedError("The SDCP process data port is not defined yet.")
         return SDCPProcessDataPorts(self._PROCESS_DATA_REMOTE_PORT, self._PROCESS_DATA_LOCAL_PORT)
 
     @process_data_ports.setter
