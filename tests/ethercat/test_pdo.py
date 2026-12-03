@@ -778,6 +778,30 @@ def test_pdo_item_bool():
     assert rpdo_item.raw_data_bytes == b"\x00"
 
 
+@pytest.mark.parametrize(
+    ("map_class", "item_class", "pdo_access", "direction"),
+    [
+        (RPDOMap, RPDOMapItem, RegCyclicType.RX, "RPDO"),
+        (TPDOMap, TPDOMapItem, RegCyclicType.TX, "TPDO"),
+    ],
+)
+def test_pdo_map_missing_data_error_names_direction_and_register(
+    map_class, item_class, pdo_access: RegCyclicType, direction: str
+):
+    """Identify the PDO direction and register when mapped item data is missing."""
+    register_id = "MOCK_REGISTER"
+    register = EthercatRegister(
+        0, 1, RegDtype.BOOL, RegAccess.RW, pdo_access=pdo_access, identifier=register_id
+    )
+    pdo_map = map_class()
+    pdo_map.add_item(item_class(register))
+
+    with pytest.raises(ILError) as exc_info:
+        pdo_map.get_item_bytes()
+
+    assert str(exc_info.value) == f"{direction} item {register_id} does not have data stored."
+
+
 def test_pdo_item_custom_size(open_dictionary):
     ethercat_dictionary = open_dictionary
     register = ethercat_dictionary.registers(SUBNODE)[TPDO_REGISTERS[0]]
