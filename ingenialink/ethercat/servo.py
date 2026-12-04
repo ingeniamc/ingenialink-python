@@ -1,7 +1,7 @@
 import os
 from collections.abc import Sequence
 from enum import Enum
-from typing import TYPE_CHECKING, Callable, Optional, Union, cast
+from typing import TYPE_CHECKING, Callable, Optional, cast
 
 import ingenialogger
 from typing_extensions import override
@@ -106,17 +106,15 @@ class EthercatServoBase(PDOServo):
         return self._tpdo_maps.get(safe_tpdo_idx, None) is not None
 
     @override
-    def _read_pdo_map_from_slave(
+    def _read_pdo_register_mappings(
         self,
         pdo_map_class: type[PDO_MAP_TYPE],
-        map_obj: Union[str, "CanOpenObject"],
+        map_obj: "CanOpenObject",
         subnode: int,
         buffer_size: Optional[int],
-    ) -> PDO_MAP_TYPE:
-        if isinstance(map_obj, str):
-            map_obj = self.dictionary.get_object(map_obj, subnode)
+    ) -> list[int]:
         value = self.read_complete_access(map_obj, subnode, buffer_size)
-        return pdo_map_class.from_pdo_value(value, map_obj, self.dictionary, is_dirty=False)
+        return pdo_map_class.parse_pdo_value(value)
 
     @override
     def _write_pdo_assignment(

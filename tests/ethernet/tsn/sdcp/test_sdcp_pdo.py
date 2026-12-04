@@ -1,5 +1,6 @@
 """Tests for the PDO mapping of SDCP servos."""
 
+import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Union, cast
 from unittest.mock import call, patch
@@ -337,7 +338,13 @@ def test_sub_byte_items_are_rejected_before_any_access(
     rpdo.add_item(rpdo.create_item(register, 4))
     servo.set_pdo_map_to_slave([rpdo], [])
 
-    with pytest.raises(ILError, match="is 4 bits long"):
+    with pytest.raises(
+        ILError,
+        match=re.escape(
+            "PDO item DRV_STATE_CONTROL is 4 bits long. "
+            "The bit order of sub-byte PDO items is not defined for SDCP yet."
+        ),
+    ):
         servo.map_rpdos()
 
     assert connection.accesses == []

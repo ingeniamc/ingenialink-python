@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, cast
 
 from typing_extensions import override
 
@@ -159,6 +159,9 @@ class SDCPServo(SDCPServoBase, PDOServo):
     _CYCLIC_MODE_DISABLED_VALUE: ClassVar[int] = 0
     _PDO_WATCHDOG_UID: ClassVar[str] = "SDCP_PDO_WATCHDOG"
     _SUB_BYTE_PDO_ITEMS_SUPPORTED: ClassVar[bool] = False
+    _SUB_BYTE_PDO_ITEMS_ERROR: ClassVar[str] = (
+        "The bit order of sub-byte PDO items is not defined for SDCP yet."
+    )
 
     @property
     def is_cyclic_mode_enabled(self) -> bool:
@@ -262,16 +265,15 @@ class SDCPServo(SDCPServoBase, PDOServo):
             self.write(count_register, len(mappings))
 
     @override
-    def _read_pdo_map_from_slave(
+    def _read_pdo_register_mappings(
         self,
         pdo_map_class: type[PDO_MAP_TYPE],
-        map_obj: Union[str, "CanOpenObject"],
+        map_obj: "CanOpenObject",
         subnode: int,
         buffer_size: Optional[int],
-    ) -> PDO_MAP_TYPE:
-        # SDCP reads each entry on its own, so buffer_size does not apply.
-        if isinstance(map_obj, str):
-            map_obj = self.dictionary.get_object(map_obj, subnode)
+    ) -> list[int]:
+        # SDCP reads each entry on its own, so subnode and buffer_size do not apply.
+        del pdo_map_class, subnode, buffer_size
         count_register, entry_registers = self._split_map_object(map_obj)
         n_items = self.read(count_register)
         if not isinstance(n_items, int) or not 0 <= n_items <= len(entry_registers):
@@ -282,9 +284,7 @@ class SDCPServo(SDCPServoBase, PDOServo):
             if not isinstance(mapping, int):
                 raise ILError(f"Invalid entry in PDO map 0x{map_obj.idx:04X}: {mapping!r}")
             mappings.append(mapping)
-        return pdo_map_class.from_register_mappings(
-            mappings, map_obj, self.dictionary, is_dirty=False
-        )
+        return mappings
 
     def _split_map_object(
         self, map_object: "CanOpenObject"
@@ -358,22 +358,3 @@ class SDCPServo(SDCPServoBase, PDOServo):
                 f"PDO map 0x{pdo_map.map_register_index:04X} has {len(entry_registers)} entries, "
                 f"but {len(pdo_map.items)} items were given."
             )
-
-    def _check_pdo_items_size(self, pdo_maps: Sequence[PDOMap]) -> None:
-        """Check that the items of the PDO maps are byte-sized, unless sub-byte items are supported.
-
-        Args:
-            pdo_maps: PDO maps to check.
-
-        Raises:
-            ILError: If an item is not byte-sized and sub-byte items are not supported.
-        """
-        if self._SUB_BYTE_PDO_ITEMS_SUPPORTED:
-            return
-        for pdo_map in pdo_maps:
-            for item in pdo_map.items:
-                if item.size_bits % 8:
-                    raise ILError(
-                        f"PDO item {item.register.identifier} is {item.size_bits} bits long. "
-                        "The bit order of sub-byte PDO items is not defined for SDCP yet."
-                    )
