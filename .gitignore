@@ -16,6 +16,12 @@ _deps
 _install
 _build
 *.c
+!ingenialink/tsn/tsn_backend.c
+!ingenialink/tsn/tsn_timespec.c
+!ingenialink/tsn/tsn_clock_sync.c
+!ingenialink/tsn/tsn_hw_timestamp.c
+!ingenialink/tsn/tsn_tx_correlation.c
+!ingenialink/tsn/tsn_tx_collector.c
 *.o
 *.pyd
 *.so
