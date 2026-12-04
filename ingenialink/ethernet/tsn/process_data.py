@@ -6,13 +6,24 @@ import socket
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Hashable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Generic, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
 
 import ingenialogger
 
 from ingenialink.exceptions import ILError, ILPDOExchangeError
+
+if TYPE_CHECKING:
+    from ingenialink.tsn.diagnostics import BackendDiagnostics
+
+try:
+    from ingenialink.tsn import _native
+
+    _NATIVE_IMPORT_ERROR: "ImportError | None" = None
+except ImportError as error:
+    _NATIVE_IMPORT_ERROR = error
 
 logger = ingenialogger.get_logger(__name__)
 
@@ -423,13 +434,188 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
         return first_error
 
 
+# Guard time that the native worker reserves before each transmission, see TX_GUARD_NS in
+# ingenialink/tsn/tsn_backend.c. The transmission offset must leave room for it in the cycle.
+_TX_GUARD_NS = 300_000
+_NATIVE_ERRORS = (ValueError, RuntimeError, MemoryError)
+
+
+@dataclass
+class _NativeChannel:
+    backend: "_native._Backend"
+    context: "_native._BackendRunningContext"
+    last_diagnostics: "BackendDiagnostics"
+
+
+class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
+    """Exchange process data with one native TSN worker per drive.
+
+    Each worker runs its own real-time cycle. ``exchange`` only publishes the current RPDO
+    and collects the feedback that is already available, so it never blocks.
+    """
+
+    def __init__(
+        self,
+        cycle_period_s: float,
+        receive_timeout_s: float,
+        tx_offset_s: float,
+        hw_tx_timestamping: bool,
+    ) -> None:
+        self._cycle_period_ns = round(cycle_period_s * 1e9)
+        self._receive_timeout_ns = round(receive_timeout_s * 1e9)
+        self._tx_offset_ns = round(tx_offset_s * 1e9)
+        self._hw_tx_timestamping = hw_tx_timestamping
+        self._channels: dict[K, _NativeChannel] = {}
+
+    def open(
+        self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
+    ) -> None:
+        """Start one native worker per drive, all or nothing.
+
+        Args:
+            configs: Endpoint configuration of every drive.
+            initial_commands: RPDO data that each worker sends from the moment it starts.
+
+        Raises:
+            ILPDOExchangeError: If the backend is already open or a worker cannot start.
+                Workers already started are stopped.
+        """
+        if self._channels:
+            raise ILPDOExchangeError("The native TSN process data backend is already open")
+        stack = ExitStack()
+        channels: dict[K, _NativeChannel] = {}
+        try:
+            for key, config in configs.items():
+                backend = self._create_backend(config)
+                context = backend.running(initial_commands[key])
+                stack.enter_context(context)
+                channels[key] = _NativeChannel(
+                    backend=backend, context=context, last_diagnostics=backend.diagnostics
+                )
+        except _NATIVE_ERRORS as error:
+            try:
+                stack.close()
+            except _NATIVE_ERRORS:
+                logger.exception("Could not stop the native TSN workers after a failed start.")
+            raise ILPDOExchangeError(
+                f"Could not open the native TSN process data backend: {error}"
+            ) from error
+        self._channels = channels
+
+    def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
+        """Publish the commands and collect the feedback that is already available.
+
+        Args:
+            commands: RPDO data of every drive that was opened.
+            timeout: Not used. The native workers run on their own cycle and this call never
+                blocks.
+
+        Returns:
+            The new feedback snapshots, and the keys whose feedback timed out in the workers.
+
+        Raises:
+            ILPDOExchangeError: If the backend is not open, a worker stopped or the transport
+                fails.
+        """
+        del timeout
+        if not self._channels:
+            raise ILPDOExchangeError("The native TSN process data backend is not open")
+        feedback: dict[K, bytes] = {}
+        failed: list[K] = []
+        for key, channel in self._channels.items():
+            try:
+                diagnostics = channel.backend.diagnostics
+                previous = channel.last_diagnostics
+                channel.last_diagnostics = diagnostics
+                if diagnostics["state"] != _native.STATE_RUNNING:
+                    raise ILPDOExchangeError(
+                        f"The native TSN worker for {key} is not running "
+                        f"(last_error={diagnostics['last_error']}, "
+                        f"socket_error_count={diagnostics['socket_error_count']})."
+                    )
+                channel.backend.write_command(commands[key])
+                payload = channel.backend.read_feedback()
+            except _NATIVE_ERRORS as error:
+                raise ILPDOExchangeError(
+                    f"The native TSN process data exchange with {key} failed: {error}"
+                ) from error
+            if payload is not None:
+                feedback[key] = payload
+            if diagnostics["feedback_timeout_count"] > previous["feedback_timeout_count"]:
+                failed.append(key)
+            if diagnostics["missed_cycle_count"] > previous["missed_cycle_count"]:
+                logger.warning(
+                    "The native TSN worker for %s missed %d cycle(s).",
+                    key,
+                    diagnostics["missed_cycle_count"] - previous["missed_cycle_count"],
+                )
+        return ProcessDataExchangeResult(feedback=feedback, failed=tuple(failed))
+
+    def close(self) -> None:
+        """Stop every worker in reverse order. It is idempotent.
+
+        Every worker is stopped even if another one fails. The first failure is reported.
+
+        Raises:
+            ILPDOExchangeError: If a worker cannot be stopped.
+        """
+        channels, self._channels = self._channels, {}
+        first_error: Optional[ILPDOExchangeError] = None
+        for key in reversed(list(channels)):
+            channel = channels[key]
+            try:
+                channel.context.__exit__(None, None, None)
+                final = channel.backend.diagnostics
+            except _NATIVE_ERRORS as error:
+                last = channel.last_diagnostics
+                logger.error(
+                    "The native TSN worker for %s could not be stopped "
+                    "(last_error=%s, socket_error_count=%s).",
+                    key,
+                    last["last_error"],
+                    last["socket_error_count"],
+                )
+                if first_error is None:
+                    first_error = ILPDOExchangeError(
+                        f"Could not stop the native TSN worker for {key}: {error}"
+                    )
+                    first_error.__cause__ = error
+                continue
+            logger.debug(
+                "Native TSN worker for %s stopped with %d TX timestamps missing out of %d.",
+                key,
+                final["tx_timestamp_missing_count"],
+                final["tx_timestamp_count"],
+            )
+        if first_error is not None:
+            raise first_error
+
+    def _create_backend(self, config: ProcessDataChannelConfig) -> "_native._Backend":
+        return _native._Backend(
+            command_size=config.command_size,
+            feedback_size=config.feedback_size,
+            cycle_period_ns=self._cycle_period_ns,
+            local_address=config.local_address,
+            local_port=config.local_port,
+            remote_address=config.remote_address,
+            remote_port=config.remote_port,
+            interface_index=config.interface_index,
+            receive_timeout_ns=self._receive_timeout_ns,
+            tx_offset_ns=self._tx_offset_ns,
+            hw_tx_timestamping=self._hw_tx_timestamping,
+        )
+
+
 def is_native_tsn_backend_available() -> bool:
     """Return whether the native TSN PDO backend can be used on this platform.
 
+    This only checks that the native extension can be imported. The interface, the
+    privileges and the PTP setup are verified when the backend starts.
+
     Returns:
-        ``False`` until the native adapter is available.
+        ``True`` if the native extension is available.
     """
-    return False
+    return _NATIVE_IMPORT_ERROR is None
 
 
 def create_process_data_backend(
@@ -457,11 +643,29 @@ def create_process_data_backend(
             raise ValueError("NativeTSNOptions can only be used with PDOBackend.NATIVE_TSN")
         return BestEffortProcessDataBackend()
 
-    if options is not None:
-        cycle = options.cycle_period_s if options.cycle_period_s is not None else cycle_period_s
-        receive_timeout = (
-            options.receive_timeout_s if options.receive_timeout_s is not None else cycle
+    native_options = options if options is not None else NativeTSNOptions()
+    cycle = (
+        native_options.cycle_period_s
+        if native_options.cycle_period_s is not None
+        else cycle_period_s
+    )
+    receive_timeout = (
+        native_options.receive_timeout_s if native_options.receive_timeout_s is not None else cycle
+    )
+    if receive_timeout > cycle:
+        raise ValueError("receive_timeout_s must not be greater than cycle_period_s")
+    if round(native_options.tx_offset_s * 1e9) + _TX_GUARD_NS >= round(cycle * 1e9):
+        raise ValueError(
+            f"tx_offset_s ({native_options.tx_offset_s}) plus the guard time of "
+            f"{_TX_GUARD_NS * 1e-9} s must be shorter than the cycle period ({cycle} s)"
         )
-        if receive_timeout > cycle:
-            raise ValueError("receive_timeout_s must not be greater than cycle_period_s")
-    raise ILError("The native TSN PDO backend is not available on this platform.")
+    if not is_native_tsn_backend_available():
+        raise ILError(
+            "The native TSN PDO backend is not available on this platform."
+        ) from _NATIVE_IMPORT_ERROR
+    return NativeTSNProcessDataBackend(
+        cycle_period_s=cycle,
+        receive_timeout_s=receive_timeout,
+        tx_offset_s=native_options.tx_offset_s,
+        hw_tx_timestamping=native_options.hw_tx_timestamping,
+    )

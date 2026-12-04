@@ -6,7 +6,7 @@ import socket
 import time
 from abc import abstractmethod
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from ftplib import FTP
 from functools import partial
 from threading import Lock, Thread
@@ -28,6 +28,7 @@ from ingenialink.ethernet.tsn.process_data import (
     NativeTSNOptions,
     PDOBackend,
     ProcessDataBackend,
+    ProcessDataExchangeResult,
     create_process_data_backend,
 )
 from ingenialink.ethernet.tsn.sdcp.connection import (
@@ -547,26 +548,28 @@ class EthernetNetwork(PDONetwork, EthernetNetworkBase[EthernetServo]):
         Raises:
             ILPDOExchangeError: If a servo does not return valid feedback.
         """
-        failed = self._exchange_once(timeout)
-        if failed:
+        result = self._exchange_once(timeout)
+        if result.failed:
             backend_name = (
                 self._active_pdo_backend_type.value
                 if self._active_pdo_backend_type is not None
                 else "unknown"
             )
             raise ILPDOExchangeError(
-                f"No valid TPDO received from: {', '.join(str(s.target) for s in failed)} "
+                "No valid TPDO received from: "
+                f"{', '.join(str(s.target) for s in result.failed)} "
                 f"(backend: {backend_name})."
             )
+        self._apply_feedback(result.feedback)
 
-    def _exchange_once(self, timeout: float) -> list[SDCPServo]:
-        """Run one exchange cycle.
+    def _exchange_once(self, timeout: float) -> ProcessDataExchangeResult[SDCPServo]:
+        """Run one exchange cycle without applying the feedback.
 
         Args:
             timeout: Maximum time in seconds to wait for the feedback.
 
         Returns:
-            The servos whose feedback failed. Nothing is applied to the servos in that case.
+            The result of the backend. The caller decides when to apply the feedback.
 
         Raises:
             ILPDOExchangeError: If the exchange is not active or the backend fails.
@@ -576,16 +579,20 @@ class EthernetNetwork(PDONetwork, EthernetNetworkBase[EthernetServo]):
         servos = self._active_pdo_servos
         for servo in servos:
             servo.generate_pdo_outputs()
-        result = self._pdo_backend.exchange(
+        return self._pdo_backend.exchange(
             {servo: servo._get_pdo_output() for servo in servos}, timeout
         )
-        if result.failed:
-            return list(result.failed)
-        for servo in servos:
-            if servo in result.feedback:
-                servo._set_pdo_input(result.feedback[servo])
+
+    def _apply_feedback(self, feedback: Mapping[SDCPServo, bytes]) -> None:
+        """Apply the TPDO feedback to the servos that have a new snapshot.
+
+        Args:
+            feedback: Feedback of the servos, keyed by servo.
+        """
+        for servo in self._active_pdo_servos:
+            if servo in feedback:
+                servo._set_pdo_input(feedback[servo])
                 servo.process_pdo_inputs()
-        return []
 
     def _wait_for_first_feedback(self, timeout: float, cycle_period_s: float) -> None:
         """Exchange until every selected servo returns valid feedback or the time is over.
@@ -598,14 +605,56 @@ class EthernetNetwork(PDONetwork, EthernetNetworkBase[EthernetServo]):
             ILPDOExchangeError: If the feedback of a servo is still missing at the deadline.
         """
         startup_timeout = Timeout(timeout)
+        if self._active_pdo_backend_type is PDOBackend.NATIVE_TSN:
+            self._wait_for_native_first_feedback(startup_timeout, cycle_period_s)
+            return
         failed: list[SDCPServo] = list(self._active_pdo_servos)
         while not startup_timeout.has_expired:
-            failed = self._exchange_once(min(startup_timeout.remaining_time_s, cycle_period_s))
+            result = self._exchange_once(min(startup_timeout.remaining_time_s, cycle_period_s))
+            failed = list(result.failed)
             if not failed:
+                self._apply_feedback(result.feedback)
                 return
         raise ILPDOExchangeError(
             "No valid TPDO received before the startup timeout from: "
             f"{', '.join(str(servo.target) for servo in failed)}."
+        )
+
+    def _wait_for_native_first_feedback(
+        self, startup_timeout: Timeout, cycle_period_s: float
+    ) -> None:
+        """Poll the native workers until every selected servo has delivered feedback.
+
+        The native workers never block, so the feedback of each servo is accumulated across
+        polls. The feedback is applied and the startup ends only on a poll without failed servos.
+
+        Args:
+            startup_timeout: Deadline of the startup.
+            cycle_period_s: Cycle period in seconds, used as the pause between polls.
+
+        Raises:
+            ILPDOExchangeError: If the feedback of a servo is still missing at the deadline, or
+                the backend fails.
+        """
+        received: set[SDCPServo] = set()
+        latest: dict[SDCPServo, bytes] = {}
+        last_failed: tuple[SDCPServo, ...] = ()
+        while not startup_timeout.has_expired:
+            result = self._exchange_once(0)
+            latest.update(result.feedback)
+            received.update(result.feedback.keys())
+            last_failed = result.failed
+            if not result.failed:
+                self._apply_feedback(latest)
+                if received.issuperset(self._active_pdo_servos):
+                    return
+            sleep(min(cycle_period_s, startup_timeout.remaining_time_s))
+        missing = [servo for servo in self._active_pdo_servos if servo not in received]
+        if not missing:
+            missing = list(last_failed)
+        raise ILPDOExchangeError(
+            "No valid TPDO received before the startup timeout from: "
+            f"{', '.join(str(servo.target) for servo in missing)}."
         )
 
     def _release_pdo_resources(self) -> None:
