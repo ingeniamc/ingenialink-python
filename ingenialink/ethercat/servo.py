@@ -13,6 +13,7 @@ from ingenialink.emcy import EmergencyMessage
 from ingenialink.ethercat.dictionary import EthercatDictionary
 from ingenialink.ethercat.state import SlaveState
 from ingenialink.table import Table
+from ingenialink.utils._utils import deprecated
 from ingenialink.utils.event import create_event
 
 try:
@@ -82,6 +83,17 @@ class EthercatServoBase(PDOServo):
     _SAFE_RPDO_MAP = "ETG_COMMS_RPDO_MAP256"
     _SAFE_TPDO_MAP = "ETG_COMMS_TPDO_MAP256"
     _SAFE_PDO_MAP_SUBNODE = 1
+
+    @deprecated(new_func_name="check_pdo_mapping_can_be_modified")
+    def check_servo_is_in_preoperational_state(self) -> None:
+        """Checks if the servo is in preoperational state.
+
+        Deprecated alias of :meth:`check_pdo_mapping_can_be_modified`.
+
+        Raises:
+            ILEcatStateError: if servo is not in preoperational state.
+        """
+        self.check_pdo_mapping_can_be_modified()
 
     @override
     def validate_pdo_config(self) -> bool:
