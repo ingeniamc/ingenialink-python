@@ -152,11 +152,12 @@ class SDCPServo(SDCPServoBase, PDOServo):
     default_rpdo_map = "ETG_COMMS_RPDO_MAP1"
     default_tpdo_map = "ETG_COMMS_TPDO_MAP1"
 
-    # Provisional registers: None until the firmware defines them
-    _CYCLIC_MODE_UID: ClassVar[Optional[str]] = None
+    # Placeholder UIDs until the firmware defines the SDCP PDO registers. They are not
+    # firmware UIDs, so the feature must not be enabled on real drives.
+    _CYCLIC_MODE_UID: ClassVar[str] = "SDCP_PDO_CYCLIC_MODE"
     _CYCLIC_MODE_ENABLED_VALUE: ClassVar[int] = 1
     _CYCLIC_MODE_DISABLED_VALUE: ClassVar[int] = 0
-    _PDO_WATCHDOG_UID: ClassVar[Optional[str]] = None
+    _PDO_WATCHDOG_UID: ClassVar[str] = "SDCP_PDO_WATCHDOG"
     _SUB_BYTE_PDO_ITEMS_SUPPORTED: ClassVar[bool] = False
 
     @property
@@ -165,60 +166,20 @@ class SDCPServo(SDCPServoBase, PDOServo):
 
         Returns:
             True if the cyclic mode is enabled, False otherwise.
-
-        Raises:
-            NotImplementedError: If the cyclic mode register is not defined.
         """
-        value = self.read(self._get_cyclic_mode_uid(), subnode=0)
+        value = self.read(self._CYCLIC_MODE_UID, subnode=0)
         return value == self._CYCLIC_MODE_ENABLED_VALUE
 
     def enable_cyclic_mode(self) -> None:
-        """Enable the cyclic mode, which blocks PDO mapping changes until it is disabled.
-
-        Raises:
-            NotImplementedError: If the cyclic mode register is not defined.
-        """
-        self.write(self._get_cyclic_mode_uid(), self._CYCLIC_MODE_ENABLED_VALUE, subnode=0)
+        """Enable the cyclic mode, which blocks PDO mapping changes until it is disabled."""
+        self.write(self._CYCLIC_MODE_UID, self._CYCLIC_MODE_ENABLED_VALUE, subnode=0)
 
     def disable_cyclic_mode(self) -> None:
-        """Disable the cyclic mode, which allows PDO mapping changes again.
-
-        Raises:
-            NotImplementedError: If the cyclic mode register is not defined.
-        """
-        self.write(self._get_cyclic_mode_uid(), self._CYCLIC_MODE_DISABLED_VALUE, subnode=0)
-
-    def _get_cyclic_mode_uid(self) -> str:
-        """Return the UID of the cyclic mode register.
-
-        Returns:
-            UID of the cyclic mode register.
-
-        Raises:
-            NotImplementedError: If the cyclic mode register is not defined.
-        """
-        if self._CYCLIC_MODE_UID is None:
-            raise NotImplementedError("The SDCP register of the cyclic mode is not defined yet.")
-        return self._CYCLIC_MODE_UID
-
-    def _get_pdo_watchdog_uid(self) -> str:
-        """Return the UID of the PDO watchdog register.
-
-        Returns:
-            UID of the PDO watchdog register.
-
-        Raises:
-            NotImplementedError: If the PDO watchdog register is not defined.
-        """
-        if self._PDO_WATCHDOG_UID is None:
-            raise NotImplementedError("The SDCP register of the PDO watchdog is not defined yet.")
-        return self._PDO_WATCHDOG_UID
+        """Disable the cyclic mode, which allows PDO mapping changes again."""
+        self.write(self._CYCLIC_MODE_UID, self._CYCLIC_MODE_DISABLED_VALUE, subnode=0)
 
     @override
     def check_pdo_mapping_can_be_modified(self) -> None:
-        # Without a cyclic mode register, the drive cannot block PDO mapping changes.
-        if self._CYCLIC_MODE_UID is None:
-            return
         if self.is_cyclic_mode_enabled:
             raise ILStateError(
                 "The PDO mapping can not be modified while the cyclic mode is enabled."
@@ -233,14 +194,14 @@ class SDCPServo(SDCPServoBase, PDOServo):
     @override
     def set_pdo_watchdog_time(self, timeout: float) -> None:
         self.write(
-            self._get_pdo_watchdog_uid(),
+            self._PDO_WATCHDOG_UID,
             round(timeout * self.SECONDS_TO_MS_CONVERSION_FACTOR),
             subnode=0,
         )
 
     @override
     def get_pdo_watchdog_time(self) -> float:
-        value = self.read(self._get_pdo_watchdog_uid(), subnode=0)
+        value = self.read(self._PDO_WATCHDOG_UID, subnode=0)
         if not isinstance(value, (int, float)):
             raise ILError(f"Unexpected PDO watchdog value: {value!r}")
         return value / self.SECONDS_TO_MS_CONVERSION_FACTOR
