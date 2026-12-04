@@ -58,6 +58,7 @@ requires = [
   "setuptools==75.6.0",
   "setuptools_scm[toml]>=8",
   "wheel==0.42.0",
+  "Cython==3.1.2 ; sys_platform == 'linux' and platform_machine == 'aarch64'",
   "setuptools_scm_policies @ http://pypi.novanta.com/packages/setuptools_scm_policies-0.2.0-py3-none-any.whl"
 ]
 build-backend = "setuptools.build_meta"
@@ -71,17 +72,26 @@ write_to = "ingenialink/_version.py"
 include-package-data = true
 
 [tool.setuptools.packages.find]
-include = ["ingenialink"]
+include = ["ingenialink*"]
 
 [tool.setuptools.package-data]
 ingenialink = ["py.typed"]
+
+[tool.setuptools.exclude-package-data]
+"ingenialink.tsn" = [
+  "*.c",
+  "*.h",
+  "*.pyx",
+]
 
 # Dependencies to run poe tasks
 [tool.poetry.group.dev]
 optional = true
 [tool.poetry.group.dev.dependencies]
-poethepoet = "^0.35.0"
+poethepoet = "==0.35.0"
 setuptools = "==75.9.1"
+auditwheel = { version = "==6.8.2", markers = "sys_platform == 'linux'" }
+patchelf = { version = "==0.19.1.0", markers = "sys_platform == 'linux'" }
 
 # Dependencies for build wheel tasks
 [tool.poetry.group.build]
@@ -140,6 +150,11 @@ sequence = [
   { cmd = "poetry build" },
   { cmd = "twine check dist/*" }
 ]
+
+# ----------------------------- Repair wheel -----------------------------
+[tool.poe.tasks.repair-wheel]
+help = "Bundle shared libraries and retag the AArch64 wheel as manylinux_2_28"
+cmd = "auditwheel repair --plat manylinux_2_28_aarch64 dist/*linux_aarch64.whl -w dist/"
 
 # ----------------------------- Ruff format -----------------------------
 [tool.poe.tasks.ruff-format-check]
