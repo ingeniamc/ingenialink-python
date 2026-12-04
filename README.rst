@@ -88,6 +88,11 @@ Activate poetry environment and run the following::
 
     poetry run poe build
 
+On Linux AArch64, the build automatically includes the native TSN extension
+and produces a native wheel.
+
+Windows and other platforms produce a pure-Python wheel.
+
 Run tests
 =========
 
