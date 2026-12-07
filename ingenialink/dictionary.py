@@ -26,7 +26,7 @@ from ingenialink.ethercat.register import EthercatRegister
 from ingenialink.ethernet.register import EthernetRegister, SDCPRegister
 from ingenialink.exceptions import ILDictionaryParseError
 from ingenialink.register import MonDistV3, Register
-from ingenialink.utils._utils import weak_lru
+from ingenialink.utils._weak_lru import weak_lru
 
 logger = ingenialogger.get_logger(__name__)
 
