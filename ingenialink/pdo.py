@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Callable, Final, Literal, Optional, TypeVar, Union
+from typing import TYPE_CHECKING, Callable, ClassVar, Final, Literal, Optional, TypeVar, Union
 
 import bitarray
 from typing_extensions import override
@@ -643,6 +643,27 @@ class PDOMap:
         )
 
     @classmethod
+    def parse_pdo_value(cls, value: bytes) -> list[int]:
+        """Parse the register mappings from the full pdo value (accessed via complete access).
+
+        Args:
+            value: Value of the pdo mapping in bytes.
+
+        Returns:
+            Register mappings of the items, in order.
+        """
+        # First element of 8 bits, indicates the number of elements in the mapping.
+        n_elements = value[0]
+
+        # Second byte is padding. Mappings start from the third byte.
+        return [
+            int.from_bytes(
+                value[2 + i * MAP_REGISTER_BYTES : 2 + (i + 1) * MAP_REGISTER_BYTES], BIT_ENDIAN
+            )
+            for i in range(n_elements)
+        ]
+
+    @classmethod
     def from_pdo_value(
         cls: type[PDO_MAP_TYPE],
         value: bytes,
@@ -661,24 +682,33 @@ class PDOMap:
         Returns:
             PDOMap instance.
         """
+        mappings = cls.parse_pdo_value(value)
+        return cls.from_register_mappings(mappings, map_obj, dictionary, is_dirty)
+
+    @classmethod
+    def from_register_mappings(
+        cls: type[PDO_MAP_TYPE],
+        mappings: Sequence[int],
+        map_obj: "CanOpenObject",
+        dictionary: "CanopenDictionary",
+        is_dirty: bool,
+    ) -> PDO_MAP_TYPE:
+        """Create a PDOMap from its register mappings.
+
+        Args:
+            mappings: Register mappings of the items, in order.
+            map_obj: Mapping Canopen object.
+            dictionary: Canopen dictionary to retrieve the registers.
+            is_dirty: If the map has been modified since last read and not written to the slave.
+
+        Returns:
+            PDOMap instance.
+        """
         pdo_map = cls()
         pdo_map.map_object = map_obj
-
-        # First element of 8 bits, indicates the number of elements in the mapping.
-        n_elements = value[0]
-
-        # Second byte is padding
-
-        for i in range(n_elements):
-            # Start reading from the third byte
-            item_map = int.from_bytes(
-                value[2 + i * MAP_REGISTER_BYTES : 2 + (i + 1) * MAP_REGISTER_BYTES], BIT_ENDIAN
-            )
-            item = cls._PDO_MAP_ITEM_CLASS.from_register_mapping(item_map, dictionary)
-            pdo_map.add_item(item)
-
+        for item_map in mappings:
+            pdo_map.add_item(cls._PDO_MAP_ITEM_CLASS.from_register_mapping(item_map, dictionary))
         pdo_map.__is_dirty = is_dirty
-
         return pdo_map
 
     @classmethod
@@ -858,6 +888,10 @@ class PDOServo(Servo, ABC):
     instantiated because the UIDs are abstract properties.
     """
 
+    SECONDS_TO_MS_CONVERSION_FACTOR = 1000
+    _SUB_BYTE_PDO_ITEMS_SUPPORTED: ClassVar[bool] = True
+    _SUB_BYTE_PDO_ITEMS_ERROR: ClassVar[str] = "Sub-byte PDO items are not supported."
+
     @property
     @abstractmethod
     def rpdo_assign_total_uid(self) -> str:
@@ -983,6 +1017,26 @@ class PDOServo(Servo, ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def _read_pdo_register_mappings(
+        self,
+        pdo_map_class: type[PDO_MAP_TYPE],
+        map_obj: "CanOpenObject",
+        subnode: int,
+        buffer_size: Optional[int],
+    ) -> list[int]:
+        """Read and decode the register mappings of a PDO map from the slave.
+
+        Args:
+            pdo_map_class: Class of the PDO map to create (RPDOMap or TPDOMap).
+            map_obj: Object of the PDO map, already resolved.
+            subnode: Subnode of the PDO map.
+            buffer_size: Size of the buffer to read the PDO map.
+
+        Returns:
+            Register mappings of the items, in order.
+        """
+        raise NotImplementedError
+
     def _read_pdo_map_from_slave(
         self,
         pdo_map_class: type[PDO_MAP_TYPE],
@@ -1001,7 +1055,31 @@ class PDOServo(Servo, ABC):
         Returns:
             The PDO map read from the slave.
         """
-        raise NotImplementedError
+        if isinstance(map_obj, str):
+            map_obj = self.dictionary.get_object(map_obj, subnode)
+        mappings = self._read_pdo_register_mappings(pdo_map_class, map_obj, subnode, buffer_size)
+        return pdo_map_class.from_register_mappings(
+            mappings, map_obj, self.dictionary, is_dirty=False
+        )
+
+    def _check_pdo_items_size(self, pdo_maps: Sequence[PDOMap]) -> None:
+        """Check that the items of the PDO maps are byte-sized, unless sub-byte items are supported.
+
+        Args:
+            pdo_maps: PDO maps to check.
+
+        Raises:
+            ILError: If an item is not byte-sized and sub-byte items are not supported.
+        """
+        if self._SUB_BYTE_PDO_ITEMS_SUPPORTED:
+            return
+        for pdo_map in pdo_maps:
+            for item in pdo_map.items:
+                if item.size_bits % 8:
+                    raise ILError(
+                        f"PDO item {item.register.identifier} is {item.size_bits} bits long. "
+                        f"{self._SUB_BYTE_PDO_ITEMS_ERROR}"
+                    )
 
     def read_rpdo_map_from_slave(
         self,
@@ -1137,6 +1215,8 @@ class PDOServo(Servo, ABC):
     ) -> None:
         """Remove a TPDOMap from the TPDOMap list.
 
+        WARNING: This operation can not be done if the servo is not in pre-operational state.
+
         Args:
             tpdo_map: The TPDOMap instance to be removed.
             tpdo_map_index: The map index of the TPDOMap list to be removed.
@@ -1145,6 +1225,7 @@ class PDOServo(Servo, ABC):
             ValueError: If the TPDOMap instance is not in the TPDOMap list.
 
         """
+        self.check_pdo_mapping_can_be_modified()
         if tpdo_map_index is None and tpdo_map is None:
             raise ValueError("The TPDOMap instance or the map index should be provided.")
         if tpdo_map is not None:

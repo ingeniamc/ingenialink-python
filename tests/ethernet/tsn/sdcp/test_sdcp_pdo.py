@@ -1,0 +1,475 @@
+"""Tests for the PDO mapping of SDCP servos."""
+
+import re
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Union, cast
+from unittest.mock import call, patch
+
+import pytest
+
+from ingenialink.ethernet.tsn.sdcp import servo as sdcp_servo_module
+from ingenialink.ethernet.tsn.sdcp.messages import (
+    SDCPReadRequest,
+    SDCPReadResponse,
+    SDCPWriteRequest,
+    SDCPWriteResponse,
+)
+from ingenialink.ethernet.tsn.sdcp.servo import SDCPServo
+from ingenialink.exceptions import ILError, ILRegisterNotFoundError, ILStateError
+from ingenialink.pdo import RPDOMap, TPDOMap
+from tests.resources.ethernet import TEST_DICT_SDCP_PDO, TEST_DICT_SDCP_v3
+
+if TYPE_CHECKING:
+    from ingenialink.canopen.register import CanopenRegister
+
+TARGET = "fe80::1"
+INTERFACE = "test-interface"
+
+RPDO_MAP_1 = 0x1600
+RPDO_MAP_2 = 0x1601
+TPDO_MAP_1 = 0x1A00
+RPDO_ASSIGN = 0x1C12
+TPDO_ASSIGN = 0x1C13
+
+
+class RecordingSDCPConnection:
+    """SDCP connection double that stores the register values and records every access."""
+
+    def __init__(self) -> None:
+        """Start with no register values and no accesses."""
+        self.values: dict[tuple[int, int], bytes] = {}
+        self.accesses: list[tuple[int, int, Union[bytes, None]]] = []
+
+    def request(
+        self, request: Union[SDCPReadRequest, SDCPWriteRequest]
+    ) -> Union[SDCPReadResponse, SDCPWriteResponse]:
+        """Answer an SDCP request and record it.
+
+        Args:
+            request: Read or write request.
+
+        Returns:
+            The response to the request.
+        """
+        key = (request.index, request.subindex)
+        if isinstance(request, SDCPWriteRequest):
+            self.accesses.append((request.index, request.subindex, request.value))
+            self.values[key] = request.value
+            return SDCPWriteResponse(request.transaction_id)
+        self.accesses.append((request.index, request.subindex, None))
+        return SDCPReadResponse(request.transaction_id, self.values.get(key, b"\x00\x00\x00\x00"))
+
+    def close(self) -> None:
+        """Close the connection, which has nothing to release."""
+
+
+class SubByteItemsSDCPServo(SDCPServo):
+    """SDCP servo that accepts PDO items shorter than a byte."""
+
+    _SUB_BYTE_PDO_ITEMS_SUPPORTED = True
+
+
+_REAL_IS_CYCLIC_MODE_ENABLED = SDCPServo.is_cyclic_mode_enabled
+
+
+@pytest.fixture(autouse=True)
+def cyclic_mode_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report the cyclic mode as disabled, since the test dictionary has no cyclic mode register."""
+    monkeypatch.setattr(SDCPServo, "is_cyclic_mode_enabled", property(lambda _self: False))
+
+
+@pytest.fixture
+def connection(monkeypatch: pytest.MonkeyPatch) -> RecordingSDCPConnection:
+    """Replace the SDCP connection with a recording double.
+
+    Returns:
+        The recording connection used by the servos of the test.
+    """
+    recording_connection = RecordingSDCPConnection()
+    monkeypatch.setattr(sdcp_servo_module, "SDCPConnection", lambda *_args: recording_connection)
+    return recording_connection
+
+
+def _create_servo(
+    servo_cls: type[SDCPServo], dictionary_path: str = TEST_DICT_SDCP_PDO
+) -> SDCPServo:
+    """Create a servo with the given dictionary.
+
+    Returns:
+        The servo instance.
+    """
+    return servo_cls(target=TARGET, interface=INTERFACE, dictionary_path=dictionary_path)
+
+
+def _rpdo_map(servo: SDCPServo, *uids: str) -> RPDOMap:
+    """Create an RPDO map with one item per UID.
+
+    Returns:
+        The RPDO map.
+    """
+    pdo_map = RPDOMap()
+    for uid in uids:
+        pdo_map.add_item(RPDOMap.create_item_from_register_uid(uid, servo.dictionary, 1, 0))
+    return pdo_map
+
+
+def _tpdo_map(servo: SDCPServo, *uids: str) -> TPDOMap:
+    """Create a TPDO map with one item per UID.
+
+    Returns:
+        The TPDO map.
+    """
+    pdo_map = TPDOMap()
+    for uid in uids:
+        pdo_map.add_item(TPDOMap.create_item_from_register_uid(uid, servo.dictionary, 1))
+    return pdo_map
+
+
+def _entry(index: int, subindex: int, length_bits: int) -> bytes:
+    """Encode a PDO map entry as CiA 301 does, in big endian.
+
+    Returns:
+        The 4 bytes of the entry.
+    """
+    return ((index << 16) | (subindex << 8) | length_bits).to_bytes(4, "big")
+
+
+RPDO_ENTRY_DRV_STATE_CONTROL = _entry(0x2010, 0, 16)
+RPDO_ENTRY_CL_POS_SET_POINT = _entry(0x2020, 0, 32)
+TPDO_ENTRY_DRV_STATE_STATUS = _entry(0x2011, 0, 16)
+TPDO_ENTRY_CL_POS_FBK = _entry(0x2030, 0, 32)
+
+
+def test_pdo_item_values_are_little_endian(connection: RecordingSDCPConnection) -> None:
+    """PDO item values are stored in little endian, unlike SDCP register values."""
+    servo = _create_servo(SDCPServo)
+    pdo_map = RPDOMap()
+    pdo_map.add_item(
+        RPDOMap.create_item_from_register_uid(
+            "CL_POS_SET_POINT_VALUE", servo.dictionary, 1, 0x01020304
+        )
+    )
+    assert pdo_map.get_item_bytes() == b"\x04\x03\x02\x01"
+
+    pdo_map.set_item_bytes(b"\x08\x07\x06\x05")
+    assert pdo_map.items[0].value == 0x05060708
+    assert connection.accesses == []
+
+
+def test_set_pdo_map_to_slave_resolves_default_maps(connection: RecordingSDCPConnection) -> None:
+    """Maps without an index are resolved to the default ETG maps without any access."""
+    servo = _create_servo(SDCPServo)
+    rpdo = _rpdo_map(servo, "CL_POS_SET_POINT_VALUE")
+    tpdo = _tpdo_map(servo, "CL_POS_FBK_VALUE")
+
+    servo.set_pdo_map_to_slave([rpdo], [tpdo])
+
+    assert rpdo.map_register_index == RPDO_MAP_1
+    assert tpdo.map_register_index == TPDO_MAP_1
+    assert connection.accesses == []
+
+
+def test_map_pdos_writes_tpdo_then_rpdo(connection: RecordingSDCPConnection) -> None:
+    """Mapping writes each map's entries first, then assigns it, TPDO before RPDO."""
+    servo = _create_servo(SDCPServo)
+    rpdo = _rpdo_map(servo, "DRV_STATE_CONTROL", "CL_POS_SET_POINT_VALUE")
+    tpdo = _tpdo_map(servo, "DRV_STATE_STATUS", "CL_POS_FBK_VALUE")
+    servo.set_pdo_map_to_slave([rpdo], [tpdo])
+
+    servo.map_pdos(1)
+
+    assert connection.accesses == [
+        (TPDO_MAP_1, 0, b"\x00"),
+        (TPDO_MAP_1, 1, TPDO_ENTRY_DRV_STATE_STATUS),
+        (TPDO_MAP_1, 2, TPDO_ENTRY_CL_POS_FBK),
+        (TPDO_MAP_1, 0, b"\x02"),
+        (TPDO_ASSIGN, 0, b"\x00"),
+        (TPDO_ASSIGN, 1, TPDO_MAP_1.to_bytes(2, "big")),
+        (TPDO_ASSIGN, 0, b"\x01"),
+        (RPDO_MAP_1, 0, b"\x00"),
+        (RPDO_MAP_1, 1, RPDO_ENTRY_DRV_STATE_CONTROL),
+        (RPDO_MAP_1, 2, RPDO_ENTRY_CL_POS_SET_POINT),
+        (RPDO_MAP_1, 0, b"\x02"),
+        (RPDO_ASSIGN, 0, b"\x00"),
+        (RPDO_ASSIGN, 1, RPDO_MAP_1.to_bytes(2, "big")),
+        (RPDO_ASSIGN, 0, b"\x01"),
+    ]
+    assert not rpdo.is_dirty
+    assert not tpdo.is_dirty
+
+
+def test_map_rpdos_assigns_two_maps_in_order(connection: RecordingSDCPConnection) -> None:
+    """Two RPDO maps are written and assigned in order, with the total set to two."""
+    servo = _create_servo(SDCPServo)
+    first = _rpdo_map(servo, "DRV_STATE_CONTROL")
+    second = _rpdo_map(servo, "CL_VEL_SET_POINT_VALUE")
+    first.map_register_index = RPDO_MAP_1
+    second.map_register_index = RPDO_MAP_2
+    servo.set_pdo_map_to_slave([first, second], [])
+
+    servo.map_rpdos()
+
+    assert connection.accesses[-1] == (RPDO_ASSIGN, 0, b"\x02")
+    assert (RPDO_ASSIGN, 1, RPDO_MAP_1.to_bytes(2, "big")) in connection.accesses
+    assert (RPDO_ASSIGN, 2, RPDO_MAP_2.to_bytes(2, "big")) in connection.accesses
+
+
+def test_read_tpdo_map_reads_only_used_entries(connection: RecordingSDCPConnection) -> None:
+    """Reading a map reads the count and the used entries, and the map is not dirty."""
+    servo = _create_servo(SDCPServo)
+    connection.values[(TPDO_MAP_1, 0)] = b"\x02"
+    connection.values[(TPDO_MAP_1, 1)] = TPDO_ENTRY_DRV_STATE_STATUS
+    connection.values[(TPDO_MAP_1, 2)] = TPDO_ENTRY_CL_POS_FBK
+
+    read_map = servo.read_tpdo_map_from_slave("ETG_COMMS_TPDO_MAP1")
+
+    assert connection.accesses == [
+        (TPDO_MAP_1, 0, None),
+        (TPDO_MAP_1, 1, None),
+        (TPDO_MAP_1, 2, None),
+    ]
+    assert len(read_map.items) == 2
+    assert not read_map.is_dirty
+
+    servo.set_pdo_map_to_slave([], [read_map])
+    connection.accesses.clear()
+    servo.map_tpdos()
+    assert connection.accesses == [
+        (TPDO_ASSIGN, 0, b"\x00"),
+        (TPDO_ASSIGN, 1, TPDO_MAP_1.to_bytes(2, "big")),
+        (TPDO_ASSIGN, 0, b"\x01"),
+    ]
+
+
+@pytest.mark.usefixtures("connection")
+def test_read_map_rejects_invalid_item_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A map reporting more items than entries is rejected."""
+    servo = _create_servo(SDCPServo)
+    monkeypatch.setattr(servo, "read", lambda *_args, **_kwargs: 16)
+
+    with pytest.raises(ILError, match="Invalid number of items"):
+        servo.read_tpdo_map_from_slave("ETG_COMMS_TPDO_MAP1")
+
+
+@pytest.mark.parametrize(
+    ("padding", "max_items", "written_entries"),
+    [
+        pytest.param(False, None, 2, id="no-padding"),
+        pytest.param(False, 4, 4, id="pad-to-4"),
+        pytest.param(True, None, 15, id="pad-to-all-entries"),
+    ],
+)
+def test_write_map_padding(
+    connection: RecordingSDCPConnection,
+    padding: bool,
+    max_items: Union[int, None],
+    written_entries: int,
+) -> None:
+    """Padding writes the unused entries as zeros, and the count only covers the used items."""
+    servo = _create_servo(SDCPServo)
+    tpdo = _tpdo_map(servo, "DRV_STATE_STATUS", "CL_POS_FBK_VALUE")
+    servo.set_pdo_map_to_slave([], [tpdo])
+
+    tpdo.write_to_slave(max_items, padding)
+
+    entry_writes = [access for access in connection.accesses if access[0] == TPDO_MAP_1][1:-1]
+    assert len(entry_writes) == written_entries
+    assert connection.accesses[-1] == (TPDO_MAP_1, 0, b"\x02")
+
+
+@pytest.mark.parametrize(
+    ("uids", "operation", "expected_error"),
+    [
+        pytest.param(
+            ["DRV_STATE_STATUS"] * 16,
+            lambda tpdo: tpdo.write_to_slave(),
+            "PDO map 0x1A00 has 15 entries, but 16 items were given",
+            id="too-many-items",
+        ),
+        pytest.param(
+            ["DRV_STATE_STATUS"] * 2,
+            lambda tpdo: tpdo.write_to_slave(16),
+            "Cannot pad the PDO map to 16 items: only 15 entries are available",
+            id="padding-beyond-entries",
+        ),
+    ],
+)
+def test_invalid_map_writes_no_access(
+    connection: RecordingSDCPConnection,
+    uids: list[str],
+    operation: Callable[[TPDOMap], None],
+    expected_error: str,
+) -> None:
+    """Maps that do not fit in the entries of the map object are rejected before any access."""
+    servo = _create_servo(SDCPServo)
+    tpdo = _tpdo_map(servo, *uids)
+    servo.set_pdo_map_to_slave([], [tpdo])
+
+    with pytest.raises(ILError, match=expected_error):
+        operation(tpdo)
+
+    assert connection.accesses == []
+
+
+def test_map_rpdos_rejects_invalid_map_before_any_access(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """An invalid map behind a valid one stops the assignment before any access."""
+    servo = _create_servo(SDCPServo)
+    valid = _rpdo_map(servo, "DRV_STATE_CONTROL")
+    invalid = _rpdo_map(servo, *["DRV_STATE_CONTROL"] * 16)
+    valid.map_register_index = RPDO_MAP_1
+    invalid.map_register_index = RPDO_MAP_2
+    servo.set_pdo_map_to_slave([valid, invalid], [])
+
+    with pytest.raises(ILError, match="has 15 entries, but 16 items were given"):
+        servo.map_rpdos()
+
+    assert connection.accesses == []
+
+
+def test_sub_byte_items_are_rejected_before_any_access(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """SDCP rejects PDO items shorter than a byte, since their bit order is not defined."""
+    servo = _create_servo(SDCPServo)
+    rpdo = RPDOMap()
+    register = cast("CanopenRegister", servo.dictionary.get_register("DRV_STATE_CONTROL", 1))
+    rpdo.add_item(rpdo.create_item(register, 4))
+    servo.set_pdo_map_to_slave([rpdo], [])
+
+    with pytest.raises(
+        ILError,
+        match=re.escape(
+            "PDO item DRV_STATE_CONTROL is 4 bits long. "
+            "The bit order of sub-byte PDO items is not defined for SDCP yet."
+        ),
+    ):
+        servo.map_rpdos()
+
+    assert connection.accesses == []
+
+
+def test_sub_byte_map_write_is_rejected_before_any_access(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """Writing a map with a sub-byte item is rejected before any register access."""
+    servo = _create_servo(SDCPServo)
+    rpdo = RPDOMap()
+    register = cast("CanopenRegister", servo.dictionary.get_register("DRV_STATE_CONTROL", 1))
+    rpdo.add_item(rpdo.create_item(register, 4))
+    rpdo.map_register_index = RPDO_MAP_1
+    servo.set_pdo_map_to_slave([rpdo], [])
+
+    with pytest.raises(ILError, match="is 4 bits long"):
+        rpdo.write_to_slave()
+
+    assert connection.accesses == []
+
+
+def test_sub_byte_items_are_accepted_when_the_servo_supports_them(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """Servos that define the bit order of sub-byte items can map them."""
+    servo = _create_servo(SubByteItemsSDCPServo)
+    rpdo = RPDOMap()
+    register = cast("CanopenRegister", servo.dictionary.get_register("DRV_STATE_CONTROL", 1))
+    rpdo.add_item(rpdo.create_item(register, 4))
+    servo.set_pdo_map_to_slave([rpdo], [])
+
+    servo.map_rpdos()
+
+    assert connection.accesses[-1] == (RPDO_ASSIGN, 0, b"\x01")
+
+
+def test_cyclic_mode_blocks_pdo_mapping_changes(
+    connection: RecordingSDCPConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While the drive reports the cyclic mode enabled, the PDO maps can not be changed."""
+    monkeypatch.setattr(SDCPServo, "is_cyclic_mode_enabled", _REAL_IS_CYCLIC_MODE_ENABLED)
+    servo = _create_servo(SDCPServo)
+    rpdo = _rpdo_map(servo, "DRV_STATE_CONTROL")
+    tpdo = _tpdo_map(servo, "DRV_STATE_STATUS")
+    servo.set_pdo_map_to_slave([rpdo], [tpdo])
+
+    with patch.object(servo, "read", return_value=1) as read:
+        with pytest.raises(ILStateError):
+            servo.map_pdos(1)
+        with pytest.raises(ILStateError):
+            rpdo.add_item(
+                RPDOMap.create_item_from_register_uid(
+                    "CL_POS_SET_POINT_VALUE", servo.dictionary, 1, 0
+                )
+            )
+        read.assert_called_with("SDCP_PDO_CYCLIC_MODE", subnode=0)
+    assert connection.accesses == []
+
+    with patch.object(servo, "read", return_value=0):
+        servo.map_pdos(1)
+    assert connection.accesses[-1] == (RPDO_ASSIGN, 0, b"\x01")
+
+
+@pytest.mark.usefixtures("connection")
+def test_cyclic_mode_is_enabled_and_disabled_through_its_register() -> None:
+    """Enabling and disabling the cyclic mode writes its register."""
+    servo = _create_servo(SDCPServo)
+
+    with patch.object(servo, "write") as write:
+        servo.enable_cyclic_mode()
+        servo.disable_cyclic_mode()
+
+    assert write.call_args_list == [
+        call("SDCP_PDO_CYCLIC_MODE", 1, subnode=0),
+        call("SDCP_PDO_CYCLIC_MODE", 0, subnode=0),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("operation", "error"),
+    [
+        pytest.param(
+            lambda servo: servo.read_rpdo_map_from_slave("ETG_COMMS_RPDO_MAP1"),
+            KeyError,
+            id="read-rpdo-map",
+        ),
+        pytest.param(
+            lambda servo: servo.read_tpdo_map_from_slave("ETG_COMMS_TPDO_MAP1"),
+            KeyError,
+            id="read-tpdo-map",
+        ),
+        pytest.param(lambda servo: servo.map_pdos(1), KeyError, id="map-pdos"),
+        pytest.param(
+            lambda servo: servo.reset_pdo_mapping(),
+            ILRegisterNotFoundError,
+            id="reset-pdo-mapping",
+        ),
+    ],
+)
+def test_firmware_without_pdo_objects_rejects_pdo_operations(
+    connection: RecordingSDCPConnection,
+    operation: Callable[[SDCPServo], object],
+    error: type[Exception],
+) -> None:
+    """A dictionary without the PDO objects makes the PDO operations fail before any access."""
+    servo = _create_servo(SDCPServo, TEST_DICT_SDCP_v3)
+
+    with pytest.raises(error):
+        operation(servo)
+
+    assert connection.accesses == []
+
+
+def test_pdo_watchdog_time_is_converted_to_milliseconds(
+    connection: RecordingSDCPConnection,
+) -> None:
+    """The PDO watchdog is written and read in milliseconds, and exposed in seconds."""
+    servo = _create_servo(SDCPServo)
+
+    with patch.object(servo, "write") as write:
+        servo.set_pdo_watchdog_time(0.1)
+        write.assert_called_once_with("SDCP_PDO_WATCHDOG", 100, subnode=0)
+
+    with patch.object(servo, "read", return_value=250) as read:
+        assert servo.get_pdo_watchdog_time() == pytest.approx(0.25)
+        read.assert_called_once_with("SDCP_PDO_WATCHDOG", subnode=0)
+    assert connection.accesses == []

@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Optional, Union
+from typing import Optional
 
 from ingenialink.dictionary import CanOpenObject, Interface
 from ingenialink.pdo import PDO_MAP_TYPE, PDOMap, PDOServo
@@ -24,6 +24,7 @@ class RecordingPDOServo(PDOServo):
         self.writes: list[tuple[str, bytes]] = []
         self.mapping_allowed = True
         self.safe_pdo_configuration = True
+        self.read_mappings: list[int] = []
         super().__init__(1, dictionary_path)
 
     def check_pdo_mapping_can_be_modified(self) -> None:
@@ -53,16 +54,20 @@ class RecordingPDOServo(PDOServo):
         """Record the map write with its padding arguments."""
         self.calls.append(("write_map", (pdo_map, max_pdo_items_for_padding, padding)))
 
-    def _read_pdo_map_from_slave(
+    def _read_pdo_register_mappings(
         self,
         pdo_map_class: type[PDO_MAP_TYPE],
-        map_obj: Union[str, CanOpenObject],
+        map_obj: CanOpenObject,
         subnode: int,
         buffer_size: Optional[int],
-    ) -> PDO_MAP_TYPE:
-        """Record the map read request and fail, since reads are not exercised."""
-        self.calls.append(("read_map", (pdo_map_class, map_obj, subnode, buffer_size)))
-        raise NotImplementedError("Reading PDO maps is not used by these helpers.")
+    ) -> list[int]:
+        """Record the mappings read request and return the configured register mappings.
+
+        Returns:
+            The register mappings configured on the servo.
+        """
+        self.calls.append(("read_mappings", (pdo_map_class, map_obj, subnode, buffer_size)))
+        return self.read_mappings
 
     def _write_raw(self, reg: Register, data: bytes, **kwargs: object) -> None:  # ruff: ignore[unused-method-argument]
         """Record the raw register write."""

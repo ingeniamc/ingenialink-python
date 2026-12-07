@@ -1,13 +1,17 @@
 """Servo access over the SDCP protocol."""
 
+from collections.abc import Sequence
 from threading import Lock
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, cast
+
+from typing_extensions import override
 
 from ingenialink.constants import SDCP_MAX_WRITE_SIZE
 from ingenialink.dictionary import Interface
 from ingenialink.ethernet.register import SDCPRegister
 from ingenialink.ethernet.tsn.servo import TSNServoBase
-from ingenialink.exceptions import ILIOError
+from ingenialink.exceptions import ILError, ILIOError, ILStateError
+from ingenialink.pdo import PDO_MAP_TYPE, PDOMap, PDOServo
 from ingenialink.servo import Servo
 
 from .connection import DEFAULT_SDCP_PORT, SDCPConnection
@@ -20,9 +24,13 @@ from .messages import (
     SDCPWriteResponseError,
 )
 
+if TYPE_CHECKING:
+    from ingenialink.canopen.register import CanopenRegister
+    from ingenialink.dictionary import CanOpenObject
 
-class SDCPServo(TSNServoBase):
-    """SDCP Servo instance.
+
+class SDCPServoBase(TSNServoBase):
+    """SDCP servo connection and register access, without PDO support.
 
     Args:
         target: IPv6 address of the SDCP device.
@@ -128,3 +136,225 @@ class SDCPServo(TSNServoBase):
         transaction_id = self._transaction_id
         self._transaction_id = (transaction_id + 1) & self._MAX_TRANSACTION_ID
         return transaction_id
+
+
+class SDCPServo(SDCPServoBase, PDOServo):
+    """SDCP Servo instance with PDO support.
+
+    The constructor is inherited from :class:`SDCPServoBase`.
+    """
+
+    # Provisional PDO objects: the CoE ones are assumed until the firmware defines them
+    rpdo_assign_total_uid = "ETG_COMMS_RPDO_ASSIGN_TOTAL"
+    rpdo_assign_first_uid = "ETG_COMMS_RPDO_ASSIGN_1"
+    tpdo_assign_total_uid = "ETG_COMMS_TPDO_ASSIGN_TOTAL"
+    tpdo_assign_first_uid = "ETG_COMMS_TPDO_ASSIGN_1"
+    default_rpdo_map = "ETG_COMMS_RPDO_MAP1"
+    default_tpdo_map = "ETG_COMMS_TPDO_MAP1"
+
+    # Placeholder UIDs until the firmware defines the SDCP PDO registers. They are not
+    # firmware UIDs, so the feature must not be enabled on real drives.
+    _CYCLIC_MODE_UID: ClassVar[str] = "SDCP_PDO_CYCLIC_MODE"
+    _CYCLIC_MODE_ENABLED_VALUE: ClassVar[int] = 1
+    _CYCLIC_MODE_DISABLED_VALUE: ClassVar[int] = 0
+    _PDO_WATCHDOG_UID: ClassVar[str] = "SDCP_PDO_WATCHDOG"
+    _SUB_BYTE_PDO_ITEMS_SUPPORTED: ClassVar[bool] = False
+    _SUB_BYTE_PDO_ITEMS_ERROR: ClassVar[str] = (
+        "The bit order of sub-byte PDO items is not defined for SDCP yet."
+    )
+
+    @property
+    def is_cyclic_mode_enabled(self) -> bool:
+        """Whether the drive has the cyclic mode enabled.
+
+        Returns:
+            True if the cyclic mode is enabled, False otherwise.
+        """
+        value = self.read(self._CYCLIC_MODE_UID, subnode=0)
+        return value == self._CYCLIC_MODE_ENABLED_VALUE
+
+    def enable_cyclic_mode(self) -> None:
+        """Enable the cyclic mode, which blocks PDO mapping changes until it is disabled."""
+        self.write(self._CYCLIC_MODE_UID, self._CYCLIC_MODE_ENABLED_VALUE, subnode=0)
+
+    def disable_cyclic_mode(self) -> None:
+        """Disable the cyclic mode, which allows PDO mapping changes again."""
+        self.write(self._CYCLIC_MODE_UID, self._CYCLIC_MODE_DISABLED_VALUE, subnode=0)
+
+    @override
+    def check_pdo_mapping_can_be_modified(self) -> None:
+        if self.is_cyclic_mode_enabled:
+            raise ILStateError(
+                "The PDO mapping can not be modified while the cyclic mode is enabled."
+            )
+
+    @override
+    def validate_pdo_config(self) -> bool:
+        # SDCP has no safe PDO maps yet, so a safe dictionary cannot be confirmed as configured.
+        # Returning False (not raising) keeps the PDO exception handler from being interrupted.
+        return not self.dictionary.is_safe
+
+    @override
+    def set_pdo_watchdog_time(self, timeout: float) -> None:
+        self.write(
+            self._PDO_WATCHDOG_UID,
+            round(timeout * self.SECONDS_TO_MS_CONVERSION_FACTOR),
+            subnode=0,
+        )
+
+    @override
+    def get_pdo_watchdog_time(self) -> float:
+        value = self.read(self._PDO_WATCHDOG_UID, subnode=0)
+        if not isinstance(value, (int, float)):
+            raise ILError(f"Unexpected PDO watchdog value: {value!r}")
+        return value / self.SECONDS_TO_MS_CONVERSION_FACTOR
+
+    @override
+    def _write_pdo_assignment(
+        self, pdo_maps: Sequence[PDOMap], total_uid: str, first_uid: str
+    ) -> None:
+        self._check_pdo_items_size(pdo_maps)
+        first_entry = cast("CanopenRegister", self.dictionary.get_register(first_uid, axis=0))
+        assign_entries = [
+            register
+            for register in self.dictionary.get_object_by_index(first_entry.idx).registers
+            if register.subidx >= first_entry.subidx
+        ]
+        if len(pdo_maps) > len(assign_entries):
+            raise ILError(
+                f"Cannot assign {len(pdo_maps)} PDO maps: only {len(assign_entries)} "
+                "assign entries are available."
+            )
+        map_indexes = [self._get_map_register_index(pdo_map) for pdo_map in pdo_maps]
+        for pdo_map in pdo_maps:
+            if pdo_map.is_editable and pdo_map.is_dirty:
+                _, entry_registers = self._get_pdo_map_entries(pdo_map)
+                self._check_pdo_map_fits(pdo_map, entry_registers)
+
+        for pdo_map in pdo_maps:
+            if pdo_map.is_editable and pdo_map.is_dirty:
+                pdo_map.write_to_slave()
+        self.write(total_uid, 0, subnode=0)
+        for map_index, assign_entry in zip(map_indexes, assign_entries):
+            self.write(assign_entry, map_index)
+        if pdo_maps:
+            self.write(total_uid, len(pdo_maps), subnode=0)
+
+    @override
+    def _write_pdo_map(
+        self, pdo_map: PDOMap, max_pdo_items_for_padding: Optional[int], padding: bool
+    ) -> None:
+        self._check_pdo_items_size([pdo_map])
+        count_register, entry_registers = self._get_pdo_map_entries(pdo_map)
+        self._check_pdo_map_fits(pdo_map, entry_registers)
+        if padding:
+            max_pdo_items_for_padding = len(entry_registers)
+        if max_pdo_items_for_padding is not None and max_pdo_items_for_padding > len(
+            entry_registers
+        ):
+            raise ILError(
+                f"Cannot pad the PDO map to {max_pdo_items_for_padding} items: "
+                f"only {len(entry_registers)} entries are available."
+            )
+        mappings = [item.register_mapping for item in pdo_map.items]
+        unused_items = max(0, (max_pdo_items_for_padding or 0) - len(mappings))
+        self.write(count_register, 0)
+        for entry, mapping in zip(entry_registers, mappings + [0] * unused_items):
+            self.write(entry, mapping)
+        if mappings:
+            self.write(count_register, len(mappings))
+
+    @override
+    def _read_pdo_register_mappings(
+        self,
+        pdo_map_class: type[PDO_MAP_TYPE],
+        map_obj: "CanOpenObject",
+        subnode: int,
+        buffer_size: Optional[int],
+    ) -> list[int]:
+        # SDCP reads each entry on its own, so subnode and buffer_size do not apply.
+        del pdo_map_class, subnode, buffer_size
+        count_register, entry_registers = self._split_map_object(map_obj)
+        n_items = self.read(count_register)
+        if not isinstance(n_items, int) or not 0 <= n_items <= len(entry_registers):
+            raise ILError(f"Invalid number of items in PDO map 0x{map_obj.idx:04X}: {n_items!r}")
+        mappings: list[int] = []
+        for entry in entry_registers[:n_items]:
+            mapping = self.read(entry)
+            if not isinstance(mapping, int):
+                raise ILError(f"Invalid entry in PDO map 0x{map_obj.idx:04X}: {mapping!r}")
+            mappings.append(mapping)
+        return mappings
+
+    def _split_map_object(
+        self, map_object: "CanOpenObject"
+    ) -> tuple["CanopenRegister", list["CanopenRegister"]]:
+        """Split a PDO map object into its count register and its entry registers.
+
+        Args:
+            map_object: CanOpen object of the PDO map.
+
+        Returns:
+            The count register and the entry registers, in order.
+
+        Raises:
+            ILError: If the map object has no entries.
+        """
+        count_register, *entry_registers = map_object.registers
+        if not entry_registers:
+            raise ILError(f"PDO map 0x{map_object.idx:04X} has no entries.")
+        return count_register, entry_registers
+
+    def _get_map_register_index(self, pdo_map: PDOMap) -> int:
+        """Get the register index of a PDO map.
+
+        Args:
+            pdo_map: PDO map to get the index of.
+
+        Returns:
+            The map_register_index of the PDO map.
+
+        Raises:
+            ValueError: If the map_register_index is not set.
+        """
+        if pdo_map.map_register_index is None:
+            raise ValueError("The map_register_index of the PDOMap must be set.")
+        return pdo_map.map_register_index
+
+    def _get_pdo_map_entries(
+        self, pdo_map: PDOMap
+    ) -> tuple["CanopenRegister", list["CanopenRegister"]]:
+        """Get the count register and the entry registers of a PDO map.
+
+        Args:
+            pdo_map: PDO map to resolve.
+
+        Returns:
+            The count register and the entry registers, in order.
+
+        Raises:
+            ValueError: If the map_register_index is not set.
+        """
+        map_register_index = self._get_map_register_index(pdo_map)
+        map_object = pdo_map.map_object
+        if map_object is None:
+            map_object = self.dictionary.get_object_by_index(map_register_index)
+        return self._split_map_object(map_object)
+
+    def _check_pdo_map_fits(
+        self, pdo_map: PDOMap, entry_registers: list["CanopenRegister"]
+    ) -> None:
+        """Check that the items of a PDO map fit in its entry registers.
+
+        Args:
+            pdo_map: PDO map to check.
+            entry_registers: Entry registers of the PDO map object.
+
+        Raises:
+            ILError: If the map has more items than entries.
+        """
+        if len(pdo_map.items) > len(entry_registers):
+            raise ILError(
+                f"PDO map 0x{pdo_map.map_register_index:04X} has {len(entry_registers)} entries, "
+                f"but {len(pdo_map.items)} items were given."
+            )

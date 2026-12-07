@@ -2,19 +2,19 @@ from typing import Callable, Optional
 
 from ingenialink import Servo
 from ingenialink.ethernet.tsn.sdcp.connection import DEFAULT_SDCP_PORT, SDCPConnection
-from ingenialink.ethernet.tsn.sdcp.servo import SDCPServo
+from ingenialink.ethernet.tsn.sdcp.servo import SDCPServoBase
 
 VIRTUAL_SDCP_INTERFACE = "loopback"
 
 
-class VirtualSDCPServo(SDCPServo):
+class VirtualSDCPServo(SDCPServoBase):
     """Virtual SDCP servo using the IPv6 loopback address."""
 
     def __init__(
         self,
         target: str,
         dictionary_path: str,
-        connection_timeout: float = SDCPServo._CONNECTION_TIMEOUT_S,
+        connection_timeout: float = SDCPServoBase._CONNECTION_TIMEOUT_S,
         servo_status_listener: bool = False,
         disconnect_callback: Optional[Callable[[Servo], None]] = None,
         port: int = DEFAULT_SDCP_PORT,
