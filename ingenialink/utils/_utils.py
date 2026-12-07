@@ -9,6 +9,7 @@ import ingenialogger
 
 from ingenialink.enums.register import ByteOrder, RegDtype
 from ingenialink.exceptions import ILValueError
+
 # Re-export for summit-testing-framework; remove with CIT-1012.
 from ingenialink.utils._weak_lru import weak_lru as weak_lru
 
