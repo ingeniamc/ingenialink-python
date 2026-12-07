@@ -5,7 +5,7 @@ import selectors
 import socket
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
@@ -14,6 +14,7 @@ import ingenialogger
 from typing_extensions import override
 
 from ingenialink.exceptions import ILError, ILPDOExchangeError
+from ingenialink.pdo import PDOServo
 
 if TYPE_CHECKING:
     from ingenialink.tsn.diagnostics import BackendDiagnostics
@@ -27,7 +28,7 @@ except ImportError as error:
 
 logger = ingenialogger.get_logger(__name__)
 
-K = TypeVar("K", bound=Hashable)
+ProcessDataServoT = TypeVar("ProcessDataServoT", bound=PDOServo)
 
 MAX_DATAGRAM_SIZE = 65_535
 
@@ -131,35 +132,37 @@ class NativeTSNOptions:
 
 
 @dataclass(frozen=True)
-class ProcessDataExchangeResult(Generic[K]):
+class ProcessDataExchangeResult(Generic[ProcessDataServoT]):
     """Outcome of one process data exchange cycle.
 
-    ``failed`` contains the keys whose feedback failure is fatal according to the
-    backend policy (D6). A key that is neither in ``feedback`` nor in ``failed`` is only
+    ``failed`` contains the servos whose feedback failure is fatal according to the
+    backend policy (D6). A servo that is neither in ``feedback`` nor in ``failed`` is only
     valid in an asynchronous backend such as the native one, and means that no new
     feedback snapshot was available in this call. Therefore ``failed == ()`` does not
-    imply that every key is in ``feedback``.
+    imply that every servo is in ``feedback``.
 
     Attributes:
         feedback: New and valid feedback obtained in this exchange.
-        failed: Keys whose feedback failure is fatal.
+        failed: Servos whose feedback failure is fatal.
     """
 
-    feedback: Mapping[K, bytes]
-    failed: tuple[K, ...]
+    feedback: Mapping[ProcessDataServoT, bytes]
+    failed: tuple[ProcessDataServoT, ...]
 
 
-class ProcessDataBackend(ABC, Generic[K]):
-    """Transport that exchanges the process data of several drives."""
+class ProcessDataBackend(ABC, Generic[ProcessDataServoT]):
+    """Transport that exchanges the process data of several servos."""
 
     @abstractmethod
     def open(
-        self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
+        self,
+        configs: Mapping[ProcessDataServoT, ProcessDataChannelConfig],
+        initial_commands: Mapping[ProcessDataServoT, bytes],
     ) -> None:
-        """Open the transport for every drive.
+        """Open the transport for every servo.
 
         Args:
-            configs: Endpoint configuration of every drive.
+            configs: Endpoint configuration of every servo.
             initial_commands: Commands to use before the first exchange.
 
         Raises:
@@ -167,7 +170,9 @@ class ProcessDataBackend(ABC, Generic[K]):
         """
 
     @abstractmethod
-    def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
+    def exchange(
+        self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
+    ) -> ProcessDataExchangeResult[ProcessDataServoT]:
         """Send the commands and collect the feedback.
 
         Args:
@@ -176,7 +181,7 @@ class ProcessDataBackend(ABC, Generic[K]):
                 free running may ignore it, see :attr:`is_free_running`.
 
         Returns:
-            The feedback obtained and the keys that failed.
+            The feedback obtained and the servos that failed.
 
         Raises:
             ILPDOExchangeError: If the transport or the worker fails.
@@ -336,7 +341,7 @@ class UDPProcessDataChannel:
             ) from error
 
 
-class BestEffortProcessDataBackend(ProcessDataBackend[K]):
+class BestEffortProcessDataBackend(ProcessDataBackend[ProcessDataServoT]):
     """Exchange process data with one UDP channel per drive, without a real-time guarantee.
 
     Each exchange sends to every drive and waits for their feedback with a single deadline.
@@ -345,11 +350,13 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
     """
 
     def __init__(self) -> None:
-        self._channels: dict[K, UDPProcessDataChannel] = {}
+        self._channels: dict[ProcessDataServoT, UDPProcessDataChannel] = {}
         self._is_open = False
 
     def open(
-        self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
+        self,
+        configs: Mapping[ProcessDataServoT, ProcessDataChannelConfig],
+        initial_commands: Mapping[ProcessDataServoT, bytes],
     ) -> None:
         """Open one channel per drive.
 
@@ -378,7 +385,9 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
             ) from error
         self._is_open = True
 
-    def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
+    def exchange(
+        self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
+    ) -> ProcessDataExchangeResult[ProcessDataServoT]:
         """Send the commands and wait for the feedback of every drive before the deadline.
 
         Args:
@@ -386,7 +395,7 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
             timeout: Time in seconds shared by all the drives to answer.
 
         Returns:
-            The complete feedback with no failures, or no feedback with the failed keys.
+            The complete feedback with no failures, or no feedback with the failed servos.
 
         Raises:
             ILPDOExchangeError: If the backend is not open or the transport fails.
@@ -398,7 +407,7 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
             self._prepare_for_cycle(channel)
             channel.send(commands[key])
 
-        feedback: dict[K, bytes] = {}
+        feedback: dict[ProcessDataServoT, bytes] = {}
         pending = set(self._channels)
         with selectors.DefaultSelector() as selector:
             for key, channel in self._channels.items():
@@ -456,7 +465,7 @@ class _NativeChannel:
     last_diagnostics: "Optional[BackendDiagnostics]" = None
 
 
-class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
+class NativeTSNProcessDataBackend(ProcessDataBackend[ProcessDataServoT]):
     """Exchange process data with one native TSN worker per drive.
 
     Each worker runs its own real-time cycle. ``exchange`` only publishes the current RPDO
@@ -474,7 +483,7 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
         self._receive_timeout_ns = round(receive_timeout_s * 1e9)
         self._tx_offset_ns = round(tx_offset_s * 1e9)
         self._hw_tx_timestamping = hw_tx_timestamping
-        self._channels: dict[K, _NativeChannel] = {}
+        self._channels: dict[ProcessDataServoT, _NativeChannel] = {}
 
     @property
     @override
@@ -483,17 +492,19 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
         return True
 
     def open(
-        self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
+        self,
+        configs: Mapping[ProcessDataServoT, ProcessDataChannelConfig],
+        initial_commands: Mapping[ProcessDataServoT, bytes],
     ) -> None:
         """Start one native worker per drive, all or nothing.
 
         Args:
             configs: Endpoint configuration of every drive.
             initial_commands: RPDO data that each worker sends from the moment it starts. Its
-                keys must match the keys of ``configs``.
+                servos must match the servos of ``configs``.
 
         Raises:
-            ILPDOExchangeError: If the backend is already open, the keys do not match, or a
+            ILPDOExchangeError: If the backend is already open, the servos do not match, or a
                 native worker cannot start. Workers already started are stopped. Errors that
                 are not native are propagated as they are, after stopping the workers.
         """
@@ -504,7 +515,7 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
                 "The initial commands do not match the configured drives of the native TSN "
                 "process data backend"
             )
-        channels: dict[K, _NativeChannel] = {}
+        channels: dict[ProcessDataServoT, _NativeChannel] = {}
         try:
             for key, config in configs.items():
                 backend = self._create_backend(config)
@@ -528,7 +539,9 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
             raise
         self._channels = channels
 
-    def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
+    def exchange(
+        self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
+    ) -> ProcessDataExchangeResult[ProcessDataServoT]:
         """Publish the commands and collect the feedback that is already available.
 
         Args:
@@ -537,10 +550,10 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
                 blocks.
 
         Returns:
-            The new feedback snapshots, and the keys whose feedback timed out in the workers.
+            The new feedback snapshots, and the servos whose feedback timed out in the workers.
 
         Raises:
-            ILPDOExchangeError: If the backend is not open, the keys of ``commands`` do not
+            ILPDOExchangeError: If the backend is not open, the servos of ``commands`` do not
                 match the opened drives, a worker stopped or the transport fails.
         """
         del timeout
@@ -550,8 +563,8 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
             raise ILPDOExchangeError(
                 "The commands do not match the opened drives of the native TSN process data backend"
             )
-        feedback: dict[K, bytes] = {}
-        failed: list[K] = []
+        feedback: dict[ProcessDataServoT, bytes] = {}
+        failed: list[ProcessDataServoT] = []
         for key, channel in self._channels.items():
             try:
                 diagnostics = channel.backend.diagnostics
@@ -596,7 +609,9 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
         if error is not None:
             raise error
 
-    def _stop_channels(self, channels: Mapping[K, _NativeChannel]) -> Optional[ILPDOExchangeError]:
+    def _stop_channels(
+        self, channels: Mapping[ProcessDataServoT, _NativeChannel]
+    ) -> Optional[ILPDOExchangeError]:
         """Stop the workers in reverse order. Every worker is attempted.
 
         A worker that cannot be stopped is abandoned on purpose: the native handle is never
