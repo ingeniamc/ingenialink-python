@@ -613,8 +613,9 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[ProcessDataServoT]):
         Raises:
             ILPDOExchangeError: If a worker cannot be stopped.
         """
-        channels, self._channels = self._channels, {}
-        error = self._stop_channels(channels)
+        channels_to_close = self._channels
+        self._channels = {}
+        error = self._stop_channels(channels_to_close)
         if error is not None:
             raise error
 
