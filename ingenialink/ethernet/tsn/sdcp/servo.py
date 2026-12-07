@@ -256,17 +256,6 @@ class SDCPServo(SDCPServoBase, PDOServo):
             local_port=ports.local,
         )
 
-    def _enable_cyclic_mode_if_supported(self) -> bool:
-        """Enable the cyclic mode when the drive defines the register for it.
-
-        Returns:
-            True if the cyclic mode was enabled, False if the register is not defined.
-        """
-        if self._CYCLIC_MODE_UID is None:
-            return False
-        self.enable_cyclic_mode()
-        return True
-
     @override
     def generate_pdo_outputs(self) -> None:
         self._pdo_output = self._process_rpdo()
