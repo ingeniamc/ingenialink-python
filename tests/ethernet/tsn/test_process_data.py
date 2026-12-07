@@ -356,7 +356,9 @@ class _FakeNativeWorld:
         self.backends: list[_FakeNativeBackend] = []
         self.events: list[tuple[str, int]] = []
         self.failing_start_ports: set[int] = set()
+        self.failing_start_errors: dict[int, BaseException] = {}
         self.failing_exit_ports: set[int] = set()
+        self.failing_diagnostics_ports: set[int] = set()
 
 
 class _FakeNativeBackend:
@@ -380,6 +382,8 @@ class _FakeNativeBackend:
 
     @property
     def diagnostics(self) -> dict[str, Any]:
+        if self.port in self.world.failing_diagnostics_ports:
+            raise RuntimeError("cannot read the diagnostics")
         return dict(self.diagnostic_values)
 
     def running(self, initial_command: bytes) -> "_FakeRunningContext":
@@ -397,12 +401,14 @@ class _FakeRunningContext:
     def __init__(self, backend: _FakeNativeBackend) -> None:
         self.backend = backend
 
-    def __enter__(self) -> "_FakeRunningContext":
+    def __enter__(self) -> "_FakeNativeBackend":
         world = self.backend.world
         if self.backend.port in world.failing_start_ports:
             raise RuntimeError("cannot start the worker")
+        if self.backend.port in world.failing_start_errors:
+            raise world.failing_start_errors[self.backend.port]
         world.events.append(("start", self.backend.port))
-        return self
+        return self.backend
 
     def __exit__(self, *exc_info: object) -> None:
         world = self.backend.world
@@ -517,6 +523,23 @@ def test_native_exchange_fails_when_a_worker_stops(native):
     backend.close()
 
 
+@pytest.mark.parametrize(
+    "commands",
+    [{"a": b"1111"}, {"a": b"1111", "b": b"2222", "c": b"3333"}],
+    ids=["missing-drive", "extra-drive"],
+)
+def test_native_exchange_rejects_commands_that_do_not_match_the_drives(native, commands):
+    """Test that commands for other drives are rejected before any worker is written to."""
+    backend = _native_backend()
+    backend.open({"a": _native_config(1001), "b": _native_config(1002)}, {"a": b"1", "b": b"2"})
+
+    with pytest.raises(ILPDOExchangeError, match="do not match"):
+        backend.exchange(commands, timeout=0.0)
+
+    assert [worker.commands for worker in native.backends] == [[], []]
+    backend.close()
+
+
 def test_native_close_stops_workers_in_reverse_order_even_if_one_fails(native):
     """Test that a failing stop does not prevent the other workers from stopping."""
     native.failing_exit_ports.add(1002)
@@ -529,3 +552,51 @@ def test_native_close_stops_workers_in_reverse_order_even_if_one_fails(native):
     assert native.events[2:] == [("stop", 1002), ("stop", 1001)]
     backend.close()
     assert native.events[2:] == [("stop", 1002), ("stop", 1001)]
+
+
+def test_native_open_rejects_initial_commands_that_do_not_match_the_drives(native):
+    """Test that mismatched initial commands are rejected before any worker starts."""
+    backend = _native_backend()
+
+    with pytest.raises(ILPDOExchangeError, match="do not match"):
+        backend.open({"a": _native_config(1001), "b": _native_config(1002)}, {"a": b"1"})
+
+    assert native.backends == []
+    assert native.events == []
+
+
+def test_native_open_stops_started_workers_on_a_non_native_error(native):
+    """Test that an interrupt during startup still stops the workers already started."""
+    native.failing_start_errors[1002] = KeyboardInterrupt()
+    backend = _native_backend()
+
+    with pytest.raises(KeyboardInterrupt):
+        backend.open({"a": _native_config(1001), "b": _native_config(1002)}, {"a": b"1", "b": b"2"})
+
+    assert native.events == [("start", 1001), ("stop", 1001)]
+
+
+def test_native_open_keeps_the_start_error_when_the_rollback_also_fails(native):
+    """Test that a failed rollback does not hide the error that started it."""
+    start_error = RuntimeError("cannot start the worker")
+    native.failing_start_errors[1002] = start_error
+    native.failing_exit_ports.add(1001)
+    backend = _native_backend()
+
+    with pytest.raises(ILPDOExchangeError) as raised:
+        backend.open({"a": _native_config(1001), "b": _native_config(1002)}, {"a": b"1", "b": b"2"})
+
+    assert raised.value.__cause__ is start_error
+    assert native.events == [("start", 1001), ("stop", 1001)]
+
+
+def test_native_open_stops_a_worker_whose_first_diagnostics_read_fails(native):
+    """Test that a worker started before its diagnostics fail is still stopped on rollback."""
+    native.failing_diagnostics_ports.add(1001)
+    native.failing_exit_ports.add(1001)
+    backend = _native_backend()
+
+    with pytest.raises(ILPDOExchangeError, match="cannot read the diagnostics"):
+        backend.open({"a": _native_config(1001)}, {"a": b"1"})
+
+    assert native.events == [("start", 1001), ("stop", 1001)]

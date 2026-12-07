@@ -605,8 +605,8 @@ class EthernetNetwork(PDONetwork, EthernetNetworkBase[EthernetServo]):
             ILPDOExchangeError: If the feedback of a servo is still missing at the deadline.
         """
         startup_timeout = Timeout(timeout)
-        if self._active_pdo_backend_type is PDOBackend.NATIVE_TSN:
-            self._wait_for_native_first_feedback(startup_timeout, cycle_period_s)
+        if self._pdo_backend is not None and self._pdo_backend.is_free_running:
+            self._wait_for_free_running_first_feedback(startup_timeout, cycle_period_s)
             return
         failed: list[SDCPServo] = list(self._active_pdo_servos)
         while not startup_timeout.has_expired:
@@ -620,13 +620,13 @@ class EthernetNetwork(PDONetwork, EthernetNetworkBase[EthernetServo]):
             f"{', '.join(str(servo.target) for servo in failed)}."
         )
 
-    def _wait_for_native_first_feedback(
+    def _wait_for_free_running_first_feedback(
         self, startup_timeout: Timeout, cycle_period_s: float
     ) -> None:
-        """Poll the native workers until every selected servo has delivered feedback.
+        """Poll a free-running backend until every selected servo has delivered feedback.
 
-        The native workers never block, so the feedback of each servo is accumulated across
-        polls. The feedback is applied and the startup ends only on a poll without failed servos.
+        The backend never blocks, so the feedback of each servo is accumulated across polls.
+        The feedback is applied and the startup ends only on a poll without failed servos.
 
         Args:
             startup_timeout: Deadline of the startup.

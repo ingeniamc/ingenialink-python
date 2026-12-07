@@ -6,12 +6,12 @@ import socket
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Hashable, Mapping
-from contextlib import ExitStack
 from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
 
 import ingenialogger
+from typing_extensions import override
 
 from ingenialink.exceptions import ILError, ILPDOExchangeError
 
@@ -172,7 +172,8 @@ class ProcessDataBackend(ABC, Generic[K]):
 
         Args:
             commands: RPDO data of every drive.
-            timeout: Maximum time in seconds to wait for the feedback.
+            timeout: Maximum time in seconds to wait for the feedback. Backends that are
+                free running may ignore it, see :attr:`is_free_running`.
 
         Returns:
             The feedback obtained and the keys that failed.
@@ -188,6 +189,14 @@ class ProcessDataBackend(ABC, Generic[K]):
         Raises:
             ILPDOExchangeError: If a resource could not be released. Everything is released anyway.
         """
+
+    @property
+    def is_free_running(self) -> bool:
+        """Whether the backend runs its own cycle, so :meth:`exchange` never waits for it.
+
+        The network uses it to decide how to wait for the first feedback after opening.
+        """
+        return False
 
 
 class UDPProcessDataChannel:
@@ -444,7 +453,7 @@ _NATIVE_ERRORS = (ValueError, RuntimeError, MemoryError)
 class _NativeChannel:
     backend: "_native._Backend"
     context: "_native._BackendRunningContext"
-    last_diagnostics: "BackendDiagnostics"
+    last_diagnostics: "Optional[BackendDiagnostics]" = None
 
 
 class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
@@ -467,6 +476,12 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
         self._hw_tx_timestamping = hw_tx_timestamping
         self._channels: dict[K, _NativeChannel] = {}
 
+    @property
+    @override
+    def is_free_running(self) -> bool:
+        """The native workers run their own cycle and never block in :meth:`exchange`."""
+        return True
+
     def open(
         self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
     ) -> None:
@@ -474,32 +489,43 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
 
         Args:
             configs: Endpoint configuration of every drive.
-            initial_commands: RPDO data that each worker sends from the moment it starts.
+            initial_commands: RPDO data that each worker sends from the moment it starts. Its
+                keys must match the keys of ``configs``.
 
         Raises:
-            ILPDOExchangeError: If the backend is already open or a worker cannot start.
-                Workers already started are stopped.
+            ILPDOExchangeError: If the backend is already open, the keys do not match, or a
+                native worker cannot start. Workers already started are stopped. Errors that
+                are not native are propagated as they are, after stopping the workers.
         """
         if self._channels:
             raise ILPDOExchangeError("The native TSN process data backend is already open")
-        stack = ExitStack()
+        if configs.keys() != initial_commands.keys():
+            raise ILPDOExchangeError(
+                "The initial commands do not match the configured drives of the native TSN "
+                "process data backend"
+            )
         channels: dict[K, _NativeChannel] = {}
         try:
             for key, config in configs.items():
                 backend = self._create_backend(config)
                 context = backend.running(initial_commands[key])
-                stack.enter_context(context)
-                channels[key] = _NativeChannel(
-                    backend=backend, context=context, last_diagnostics=backend.diagnostics
+                context.__enter__()
+                # Registered before the diagnostics are read, so a failed read is rolled back.
+                channel = _NativeChannel(backend=backend, context=context)
+                channels[key] = channel
+                channel.last_diagnostics = backend.diagnostics
+        except BaseException as error:
+            rollback_error = self._stop_channels(channels)
+            if rollback_error is not None:
+                logger.error(
+                    "Could not stop the native TSN workers after a failed start: %s",
+                    rollback_error,
                 )
-        except _NATIVE_ERRORS as error:
-            try:
-                stack.close()
-            except _NATIVE_ERRORS:
-                logger.exception("Could not stop the native TSN workers after a failed start.")
-            raise ILPDOExchangeError(
-                f"Could not open the native TSN process data backend: {error}"
-            ) from error
+            if isinstance(error, _NATIVE_ERRORS):
+                raise ILPDOExchangeError(
+                    f"Could not open the native TSN process data backend: {error}"
+                ) from error
+            raise
         self._channels = channels
 
     def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
@@ -514,12 +540,16 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
             The new feedback snapshots, and the keys whose feedback timed out in the workers.
 
         Raises:
-            ILPDOExchangeError: If the backend is not open, a worker stopped or the transport
-                fails.
+            ILPDOExchangeError: If the backend is not open, the keys of ``commands`` do not
+                match the opened drives, a worker stopped or the transport fails.
         """
         del timeout
         if not self._channels:
             raise ILPDOExchangeError("The native TSN process data backend is not open")
+        if commands.keys() != self._channels.keys():
+            raise ILPDOExchangeError(
+                "The commands do not match the opened drives of the native TSN process data backend"
+            )
         feedback: dict[K, bytes] = {}
         failed: list[K] = []
         for key, channel in self._channels.items():
@@ -541,13 +571,15 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
                 ) from error
             if payload is not None:
                 feedback[key] = payload
-            if diagnostics["feedback_timeout_count"] > previous["feedback_timeout_count"]:
+            previous_timeouts = previous["feedback_timeout_count"] if previous is not None else 0
+            previous_missed = previous["missed_cycle_count"] if previous is not None else 0
+            if diagnostics["feedback_timeout_count"] > previous_timeouts:
                 failed.append(key)
-            if diagnostics["missed_cycle_count"] > previous["missed_cycle_count"]:
+            if diagnostics["missed_cycle_count"] > previous_missed:
                 logger.warning(
                     "The native TSN worker for %s missed %d cycle(s).",
                     key,
-                    diagnostics["missed_cycle_count"] - previous["missed_cycle_count"],
+                    diagnostics["missed_cycle_count"] - previous_missed,
                 )
         return ProcessDataExchangeResult(feedback=feedback, failed=tuple(failed))
 
@@ -560,20 +592,35 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
             ILPDOExchangeError: If a worker cannot be stopped.
         """
         channels, self._channels = self._channels, {}
+        error = self._stop_channels(channels)
+        if error is not None:
+            raise error
+
+    def _stop_channels(self, channels: Mapping[K, _NativeChannel]) -> Optional[ILPDOExchangeError]:
+        """Stop the workers in reverse order. Every worker is attempted.
+
+        A worker that cannot be stopped is abandoned on purpose: the native handle is never
+        freed while its thread may still be alive.
+
+        Args:
+            channels: Channels to stop.
+
+        Returns:
+            The first failure, or ``None`` if every worker stopped.
+        """
         first_error: Optional[ILPDOExchangeError] = None
         for key in reversed(list(channels)):
             channel = channels[key]
             try:
                 channel.context.__exit__(None, None, None)
-                final = channel.backend.diagnostics
-            except _NATIVE_ERRORS as error:
+            except Exception as error:
                 last = channel.last_diagnostics
                 logger.error(
                     "The native TSN worker for %s could not be stopped "
                     "(last_error=%s, socket_error_count=%s).",
                     key,
-                    last["last_error"],
-                    last["socket_error_count"],
+                    last["last_error"] if last is not None else "unknown",
+                    last["socket_error_count"] if last is not None else "unknown",
                 )
                 if first_error is None:
                     first_error = ILPDOExchangeError(
@@ -581,14 +628,18 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[K]):
                     )
                     first_error.__cause__ = error
                 continue
+            try:
+                final = channel.backend.diagnostics
+            except Exception:
+                logger.debug("No final diagnostics of the native TSN worker for %s.", key)
+                continue
             logger.debug(
                 "Native TSN worker for %s stopped with %d TX timestamps missing out of %d.",
                 key,
                 final["tx_timestamp_missing_count"],
                 final["tx_timestamp_count"],
             )
-        if first_error is not None:
-            raise first_error
+        return first_error
 
     def _create_backend(self, config: ProcessDataChannelConfig) -> "_native._Backend":
         return _native._Backend(
