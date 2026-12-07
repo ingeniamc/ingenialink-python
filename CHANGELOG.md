@@ -13,6 +13,9 @@
 - `ILWrongWorkingCountError` now inherits from `ILPDOExchangeError`.
 - `EthernetNetwork` now inherits from `PDONetwork`.
 
+### Deprecated
+- `EthercatServo.check_servo_is_in_preoperational_state`, use `check_pdo_mapping_can_be_modified` instead.
+
 ### Fixed
 - Validate RPDO serialization before entering SafeOP and improve slave-state recovery when PDO startup fails.
 - Ethernet `NetStatusListener` not detecting the drive reconnection on Windows when the socket was recreated while the drive was unreachable. The recreated socket now keeps its original source IP.
