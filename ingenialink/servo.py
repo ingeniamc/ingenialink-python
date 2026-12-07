@@ -64,8 +64,8 @@ from ingenialink.utils._utils import (
     convert_bytes_to_dtype,
     convert_dtype_to_bytes,
     deprecated,
-    weak_lru,
 )
+from ingenialink.utils._weak_lru import weak_lru
 from ingenialink.utils.event import create_event
 from ingenialink.utils.timeout import Timeout
 
