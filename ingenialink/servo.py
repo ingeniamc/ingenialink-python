@@ -65,7 +65,7 @@ from ingenialink.utils._utils import (
     convert_dtype_to_bytes,
     deprecated,
 )
-from ingenialink.utils._weak_lru import weak_lru
+from ingenialink.utils._weak_lru import weak_lru, weak_lru_property
 from ingenialink.utils.event import create_event
 from ingenialink.utils.timeout import Timeout
 
@@ -511,8 +511,7 @@ class Servo:
         if disconnect_callback is not None:
             self.disconnect_event.subscribe(disconnect_callback)
 
-    @property
-    @weak_lru()
+    @weak_lru_property()
     def __store_restore_manager(self) -> StoreRestoreManager:
         return StoreRestoreManager(self)
 
