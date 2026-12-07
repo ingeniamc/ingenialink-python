@@ -12,4 +12,4 @@ permissions:
 
 jobs:
   trigger-jenkins:
-    uses: CeleraMotion/summit_drives_workflows/.github/workflows/forward-event-to-jenkins.yml@67b6bea30f992b3f6e167f5709e560b6ee3ef9c1
+    uses: CeleraMotion/summit_drives_workflows/.github/workflows/forward-event-to-jenkins.yml@43332724df7b0b91f6f8adc413d85a50727c0caf
