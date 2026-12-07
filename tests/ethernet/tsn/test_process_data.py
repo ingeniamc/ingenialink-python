@@ -520,6 +520,22 @@ def test_native_exchange_returns_new_feedback_and_reports_feedback_timeouts(nati
     assert result.feedback == {SERVO_A: b"aaa"}
     assert result.failed == (SERVO_B,)
     assert worker_a.commands == [b"3333"]
+    assert worker_b.commands == [b"4444"]
+    backend.close()
+
+
+@pytest.mark.parametrize("timeout", [0.0, 1.0])
+def test_native_exchange_without_new_feedback_is_not_an_error(native, timeout):
+    """Test that a call without new feedback returns an empty result whatever the timeout."""
+    backend = _native_backend()
+    backend.open({SERVO_A: _native_config(1001)}, {SERVO_A: b"1"})
+    worker = native.backends[0]
+
+    result = backend.exchange({SERVO_A: b"2222"}, timeout=timeout)
+
+    assert result.feedback == {}
+    assert result.failed == ()
+    assert worker.commands == [b"2222"]
     backend.close()
 
 

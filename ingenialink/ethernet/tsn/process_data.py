@@ -173,15 +173,19 @@ class ProcessDataBackend(ABC, Generic[ProcessDataServoT]):
     def exchange(
         self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
     ) -> ProcessDataExchangeResult[ProcessDataServoT]:
-        """Send the commands and collect the feedback.
+        """Submit the latest commands and collect the available feedback.
+
+        Blocking backends may run and wait for a process data cycle within this call.
+        Free-running backends update the latest command available to their workers and
+        return the feedback already received, without waiting for another cycle.
 
         Args:
-            commands: RPDO data of every drive.
-            timeout: Maximum time in seconds to wait for the feedback. Backends that are
-                free running may ignore it, see :attr:`is_free_running`.
+            commands: Latest RPDO data of every drive.
+            timeout: Maximum time in seconds to wait for the feedback. Free-running
+                backends may ignore it, see :attr:`is_free_running`.
 
         Returns:
-            The feedback obtained and the servos that failed.
+            The feedback available and the servos that failed.
 
         Raises:
             ILPDOExchangeError: If the transport or the worker fails.
@@ -388,7 +392,7 @@ class BestEffortProcessDataBackend(ProcessDataBackend[ProcessDataServoT]):
     def exchange(
         self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
     ) -> ProcessDataExchangeResult[ProcessDataServoT]:
-        """Send the commands and wait for the feedback of every drive before the deadline.
+        """Send one best-effort RPDO cycle and wait for all TPDO responses.
 
         Args:
             commands: RPDO data of every drive that was opened.
@@ -542,12 +546,17 @@ class NativeTSNProcessDataBackend(ProcessDataBackend[ProcessDataServoT]):
     def exchange(
         self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
     ) -> ProcessDataExchangeResult[ProcessDataServoT]:
-        """Publish the commands and collect the feedback that is already available.
+        """Synchronize commands and feedback with the free-running native workers.
+
+        This method does not perform or wait for a network cycle. Each worker already
+        exchanges process data in the background. The call updates the latest command
+        available to each worker, reads the latest unread feedback snapshot, and checks
+        the worker diagnostics for fatal failures. A missing feedback entry without failed
+        servos is not an error: it means no new snapshot was received since the last read.
 
         Args:
             commands: RPDO data of every drive that was opened.
-            timeout: Not used. The native workers run on their own cycle and this call never
-                blocks.
+            timeout: Not used. This call never waits, so the timeout does not apply.
 
         Returns:
             The new feedback snapshots, and the servos whose feedback timed out in the workers.
