@@ -200,12 +200,12 @@ class ProcessDataBackend(ABC, Generic[ProcessDataServoT]):
         """
 
     @property
+    @abstractmethod
     def is_free_running(self) -> bool:
         """Whether the backend runs its own cycle, so :meth:`exchange` never waits for it.
 
         The network uses it to decide how to wait for the first feedback after opening.
         """
-        return False
 
 
 class UDPProcessDataChannel:
@@ -356,6 +356,12 @@ class BestEffortProcessDataBackend(ProcessDataBackend[ProcessDataServoT]):
     def __init__(self) -> None:
         self._channels: dict[ProcessDataServoT, UDPProcessDataChannel] = {}
         self._is_open = False
+
+    @property
+    @override
+    def is_free_running(self) -> bool:
+        """Best-effort exchange sends and waits for one cycle on each call."""
+        return False
 
     def open(
         self,

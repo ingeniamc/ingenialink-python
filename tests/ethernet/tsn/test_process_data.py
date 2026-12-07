@@ -330,6 +330,11 @@ def test_factory_creates_best_effort_backend_by_default():
     assert isinstance(backend, BestEffortProcessDataBackend)
 
 
+def test_best_effort_backend_is_not_free_running():
+    """Test that the best-effort backend declares that exchange waits for its cycle."""
+    assert BestEffortProcessDataBackend().is_free_running is False
+
+
 def test_factory_rejects_native_backend_when_the_extension_is_missing(monkeypatch):
     """Test that requesting the native backend without the extension fails with no fallback."""
     missing = ImportError("No module named 'ingenialink.tsn._native'")
@@ -459,6 +464,12 @@ def _native_backend() -> NativeTSNProcessDataBackend[PDOServo]:
 def test_factory_creates_native_backend_when_available():
     """Test that the native backend is created when the extension is available."""
     assert isinstance(_native_backend(), NativeTSNProcessDataBackend)
+
+
+@pytest.mark.usefixtures("native")
+def test_native_backend_is_free_running():
+    """Test that the native backend declares that its workers run their own cycle."""
+    assert _native_backend().is_free_running is True
 
 
 def test_factory_rejects_tx_offset_that_leaves_no_room_for_the_guard():
