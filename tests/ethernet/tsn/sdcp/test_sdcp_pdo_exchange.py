@@ -34,7 +34,6 @@ from tests.ethernet.tsn.sdcp.test_sdcp_pdo import (
     RPDO_MAP_1,
     TARGET,
     TPDO_MAP_1,
-    ProvisionalSDCPServo,
     RecordingSDCPConnection,
 )
 from tests.ethernet.tsn.test_process_data import DriveResponder
@@ -225,15 +224,13 @@ def _configure_pdo_maps(servo: SDCPServo) -> SDCPServo:
     return servo
 
 
-def _make_servo(target: str = TARGET) -> ProvisionalSDCPServo:
+def _make_servo(target: str = TARGET) -> SDCPServo:
     """Create a servo with PDO maps and no network membership.
 
     Returns:
         The servo with its PDO maps configured.
     """
-    servo = ProvisionalSDCPServo(
-        target=target, interface=INTERFACE, dictionary_path=TEST_DICT_SDCP_PDO
-    )
+    servo = SDCPServo(target=target, interface=INTERFACE, dictionary_path=TEST_DICT_SDCP_PDO)
     return _configure_pdo_maps(servo)
 
 
@@ -302,9 +299,7 @@ def _disconnected(network: EthernetNetwork) -> list[SDCPServo]:
 
 
 def _without_maps(network: EthernetNetwork) -> list[SDCPServo]:
-    servo = ProvisionalSDCPServo(
-        target=TARGET, interface=INTERFACE, dictionary_path=TEST_DICT_SDCP_PDO
-    )
+    servo = SDCPServo(target=TARGET, interface=INTERFACE, dictionary_path=TEST_DICT_SDCP_PDO)
     return [_connect(network, servo)]
 
 
@@ -438,6 +433,28 @@ def test_start_pdos_does_not_enable_cyclic_mode_when_the_backend_cannot_open(
         network.start_pdos(timeout=1.0, cycle_period_s=0.01)
 
     assert events == ["map_tpdos", "map_rpdos", "open"]
+
+
+def test_start_pdos_releases_only_the_servos_whose_cyclic_mode_was_enabled(
+    network: EthernetNetwork, mocker: MockerFixture
+) -> None:
+    """When a later servo fails to enable its cyclic mode, only the earlier ones are disabled."""
+    events: list[str] = []
+    first = _connect(network, _make_servo())
+    second = _connect(network, _make_servo(SECOND_TARGET))
+    _record_lifecycle(mocker, first, events)
+    mocker.patch.object(second, "enable_cyclic_mode", side_effect=ILError("enable boom"))
+    disable_second = mocker.patch.object(second, "disable_cyclic_mode")
+    mocker.patch.object(
+        network, "_create_process_data_backend", return_value=ScriptedBackend(events)
+    )
+
+    with pytest.raises(ILError, match="enable boom"):
+        network.start_pdos(timeout=1.0, cycle_period_s=0.01)
+
+    assert events[-3:] == ["cyclic_enabled", "cyclic_disabled", "close"]
+    disable_second.assert_not_called()
+    assert network.active_pdo_backend is None
 
 
 def test_start_pdos_logs_when_the_backend_cannot_be_closed_after_a_startup_error(
@@ -580,7 +597,7 @@ def test_disconnect_from_node_is_refused_while_its_pdos_are_active(
     mocker.patch("ingenialink.ethernet.network.identify_sdcp_node", return_value=discovery)
     mocker.patch(
         "ingenialink.ethernet.tsn.sdcp.node.SDCPServo",
-        side_effect=lambda **kwargs: ProvisionalSDCPServo(**kwargs),
+        side_effect=lambda **kwargs: SDCPServo(**kwargs),
     )
     node = network.scan_sdcp_nodes()[0]
     servo = _configure_pdo_maps(network.connect_to_node(node, dictionary=TEST_DICT_SDCP_PDO))

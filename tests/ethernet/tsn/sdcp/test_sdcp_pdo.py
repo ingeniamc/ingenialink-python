@@ -553,7 +553,7 @@ def test_process_data_ports_default_to_the_sdcp_realtime_port() -> None:
 @pytest.mark.usefixtures("connection")
 def test_process_data_ports_setter_takes_priority_over_the_class_values() -> None:
     """Ports set with the setter are returned instead of the class defaults."""
-    servo = _create_servo(ProvisionalSDCPServo)
+    servo = _create_servo(SDCPServo)
 
     servo.process_data_ports = SDCPProcessDataPorts(remote=7000, local=7001)
 
@@ -588,7 +588,7 @@ def test_process_data_ports_setter_rejects_out_of_range_ports(
     ports: SDCPProcessDataPorts, match: str
 ) -> None:
     """Ports outside their range are rejected and the previous ports stay in use."""
-    servo = _create_servo(ProvisionalSDCPServo)
+    servo = _create_servo(SDCPServo)
 
     with pytest.raises(ValueError, match=match):
         servo.process_data_ports = ports
@@ -600,7 +600,7 @@ def test_build_process_data_config_uses_target_scope_and_map_sizes(
     connection: RecordingSDCPConnection,
 ) -> None:
     """The channel config uses the target, the interface scope and the size of the PDO maps."""
-    servo = _create_servo(ProvisionalSDCPServo)
+    servo = _create_servo(SDCPServo)
     rpdo = _rpdo_map(servo, "DRV_STATE_CONTROL", "CL_POS_SET_POINT_VALUE")
     tpdo = _tpdo_map(servo, "DRV_STATE_STATUS", "CL_POS_FBK_VALUE")
     servo.set_pdo_map_to_slave([rpdo], [tpdo])
@@ -617,32 +617,6 @@ def test_build_process_data_config_uses_target_scope_and_map_sizes(
         feedback_size=6,
         local_port=0,
     )
-    assert connection.accesses == []
-
-
-@pytest.mark.parametrize(
-    ("servo_cls", "expected_result", "expects_write"),
-    [
-        pytest.param(SDCPServo, False, False, id="register-not-defined"),
-        pytest.param(ProvisionalSDCPServo, True, True, id="register-defined"),
-    ],
-)
-def test_enable_cyclic_mode_if_supported(
-    connection: RecordingSDCPConnection,
-    servo_cls: type[SDCPServo],
-    expected_result: bool,
-    expects_write: bool,
-) -> None:
-    """The cyclic mode is only enabled when the drive defines its register."""
-    servo = _create_servo(servo_cls)
-
-    with patch.object(servo, "write") as write:
-        assert servo._enable_cyclic_mode_if_supported() is expected_result
-
-    if expects_write:
-        write.assert_called_once_with("TEST_CYCLIC_MODE", 1, subnode=0)
-    else:
-        write.assert_not_called()
     assert connection.accesses == []
 
 

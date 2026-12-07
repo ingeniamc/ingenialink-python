@@ -516,8 +516,8 @@ class EthernetNetwork(PDONetwork, EthernetNetworkBase[EthernetServo]):
             self._active_pdo_backend_type = backend
             self._active_pdo_servos = selection
             for servo in selection:
-                if servo._enable_cyclic_mode_if_supported():
-                    self._cyclic_mode_servos.append(servo)
+                servo.enable_cyclic_mode()
+                self._cyclic_mode_servos.append(servo)
             self._pdo_exchange_active = True
             self._wait_for_first_feedback(timeout, period_s)
         except Exception:
