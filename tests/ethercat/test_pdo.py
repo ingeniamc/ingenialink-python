@@ -18,7 +18,15 @@ from ingenialink.ethercat.register import EthercatRegister
 from ingenialink.ethercat.servo import EthercatServo
 from ingenialink.ethercat.slave_group import EthercatSlaveGroup
 from ingenialink.exceptions import ILEcatStateError, ILError
-from ingenialink.pdo import BIT_ENDIAN, PDOMap, RPDOMap, RPDOMapItem, TPDOMap, TPDOMapItem
+from ingenialink.pdo import (
+    BIT_ENDIAN,
+    MAP_REGISTER_BYTES,
+    PDOMap,
+    RPDOMap,
+    RPDOMapItem,
+    TPDOMap,
+    TPDOMapItem,
+)
 from ingenialink.register import Register
 from ingenialink.servo import DictionaryFactory
 from ingenialink.utils._utils import convert_dtype_to_bytes, dtype_length_bits
@@ -547,7 +555,24 @@ def test_pdo_map_from_value(open_dictionary):
         assert original.size_bits == rebuild.size_bits
 
 
+@pytest.mark.parametrize(
+    "mappings",
+    [[], [0x60400010], [0x60400010, 0x60410020]],
+)
+def test_parse_pdo_value_returns_register_mappings(mappings):
+    value = bytes([len(mappings), 0]) + b"".join(
+        mapping.to_bytes(MAP_REGISTER_BYTES, BIT_ENDIAN) for mapping in mappings
+    )
+
+    assert TPDOMap.parse_pdo_value(value) == mappings
+
+
+def test_parse_pdo_value_reads_mappings_little_endian():
+    assert TPDOMap.parse_pdo_value(bytes([1, 0, 0x10, 0x00, 0x40, 0x60])) == [0x60400010]
+
+
 def start_stop_pdos(net):
+
     net._ecat_master.read_state()
     for servo in net.servos:
         assert servo.slave.state_check(pysoem.PREOP_STATE) == pysoem.PREOP_STATE

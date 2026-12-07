@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, Callable, Final, Literal, Optional, TypeVar, Union
+from typing import TYPE_CHECKING, Callable, ClassVar, Final, Literal, Optional, TypeVar, Union
 
 import bitarray
 from typing_extensions import override
@@ -643,6 +643,27 @@ class PDOMap:
         )
 
     @classmethod
+    def parse_pdo_value(cls, value: bytes) -> list[int]:
+        """Parse the register mappings from the full pdo value (accessed via complete access).
+
+        Args:
+            value: Value of the pdo mapping in bytes.
+
+        Returns:
+            Register mappings of the items, in order.
+        """
+        # First element of 8 bits, indicates the number of elements in the mapping.
+        n_elements = value[0]
+
+        # Second byte is padding. Mappings start from the third byte.
+        return [
+            int.from_bytes(
+                value[2 + i * MAP_REGISTER_BYTES : 2 + (i + 1) * MAP_REGISTER_BYTES], BIT_ENDIAN
+            )
+            for i in range(n_elements)
+        ]
+
+    @classmethod
     def from_pdo_value(
         cls: type[PDO_MAP_TYPE],
         value: bytes,
@@ -661,16 +682,7 @@ class PDOMap:
         Returns:
             PDOMap instance.
         """
-        # First element of 8 bits, indicates the number of elements in the mapping.
-        n_elements = value[0]
-
-        # Second byte is padding. Mappings start from the third byte.
-        mappings = [
-            int.from_bytes(
-                value[2 + i * MAP_REGISTER_BYTES : 2 + (i + 1) * MAP_REGISTER_BYTES], BIT_ENDIAN
-            )
-            for i in range(n_elements)
-        ]
+        mappings = cls.parse_pdo_value(value)
         return cls.from_register_mappings(mappings, map_obj, dictionary, is_dirty)
 
     @classmethod
@@ -877,6 +889,8 @@ class PDOServo(Servo, ABC):
     """
 
     SECONDS_TO_MS_CONVERSION_FACTOR = 1000
+    _SUB_BYTE_PDO_ITEMS_SUPPORTED: ClassVar[bool] = True
+    _SUB_BYTE_PDO_ITEMS_ERROR: ClassVar[str] = "Sub-byte PDO items are not supported."
 
     @property
     @abstractmethod
@@ -1026,6 +1040,26 @@ class PDOServo(Servo, ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def _read_pdo_register_mappings(
+        self,
+        pdo_map_class: type[PDO_MAP_TYPE],
+        map_obj: "CanOpenObject",
+        subnode: int,
+        buffer_size: Optional[int],
+    ) -> list[int]:
+        """Read and decode the register mappings of a PDO map from the slave.
+
+        Args:
+            pdo_map_class: Class of the PDO map to create (RPDOMap or TPDOMap).
+            map_obj: Object of the PDO map, already resolved.
+            subnode: Subnode of the PDO map.
+            buffer_size: Size of the buffer to read the PDO map.
+
+        Returns:
+            Register mappings of the items, in order.
+        """
+        raise NotImplementedError
+
     def _read_pdo_map_from_slave(
         self,
         pdo_map_class: type[PDO_MAP_TYPE],
@@ -1044,7 +1078,31 @@ class PDOServo(Servo, ABC):
         Returns:
             The PDO map read from the slave.
         """
-        raise NotImplementedError
+        if isinstance(map_obj, str):
+            map_obj = self.dictionary.get_object(map_obj, subnode)
+        mappings = self._read_pdo_register_mappings(pdo_map_class, map_obj, subnode, buffer_size)
+        return pdo_map_class.from_register_mappings(
+            mappings, map_obj, self.dictionary, is_dirty=False
+        )
+
+    def _check_pdo_items_size(self, pdo_maps: Sequence[PDOMap]) -> None:
+        """Check that the items of the PDO maps are byte-sized, unless sub-byte items are supported.
+
+        Args:
+            pdo_maps: PDO maps to check.
+
+        Raises:
+            ILError: If an item is not byte-sized and sub-byte items are not supported.
+        """
+        if self._SUB_BYTE_PDO_ITEMS_SUPPORTED:
+            return
+        for pdo_map in pdo_maps:
+            for item in pdo_map.items:
+                if item.size_bits % 8:
+                    raise ILError(
+                        f"PDO item {item.register.identifier} is {item.size_bits} bits long. "
+                        f"{self._SUB_BYTE_PDO_ITEMS_ERROR}"
+                    )
 
     def read_rpdo_map_from_slave(
         self,

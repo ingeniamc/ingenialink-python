@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Final, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Final, Optional, cast
 
 from typing_extensions import override
 
@@ -168,12 +168,16 @@ class SDCPServo(SDCPServoBase, PDOServo):
     default_rpdo_map = "ETG_COMMS_RPDO_MAP1"
     default_tpdo_map = "ETG_COMMS_TPDO_MAP1"
 
-    # Provisional registers: None until the firmware defines them
-    _CYCLIC_MODE_UID: ClassVar[Optional[str]] = None
+    # Placeholder UIDs until the firmware defines the SDCP PDO registers. They are not
+    # firmware UIDs, so the feature must not be enabled on real drives.
+    _CYCLIC_MODE_UID: ClassVar[str] = "SDCP_PDO_CYCLIC_MODE"
     _CYCLIC_MODE_ENABLED_VALUE: ClassVar[int] = 1
     _CYCLIC_MODE_DISABLED_VALUE: ClassVar[int] = 0
-    _PDO_WATCHDOG_UID: ClassVar[Optional[str]] = None
+    _PDO_WATCHDOG_UID: ClassVar[str] = "SDCP_PDO_WATCHDOG"
     _SUB_BYTE_PDO_ITEMS_SUPPORTED: ClassVar[bool] = False
+    _SUB_BYTE_PDO_ITEMS_ERROR: ClassVar[str] = (
+        "The bit order of sub-byte PDO items is not defined for SDCP yet."
+    )
 
     # UDP port defined by the SDCP Realtime Profile for the device endpoint.
     _PROCESS_DATA_REMOTE_PORT: Final[int] = 22335
@@ -299,60 +303,20 @@ class SDCPServo(SDCPServoBase, PDOServo):
 
         Returns:
             True if the cyclic mode is enabled, False otherwise.
-
-        Raises:
-            NotImplementedError: If the cyclic mode register is not defined.
         """
-        value = self.read(self._get_cyclic_mode_uid(), subnode=0)
+        value = self.read(self._CYCLIC_MODE_UID, subnode=0)
         return value == self._CYCLIC_MODE_ENABLED_VALUE
 
     def enable_cyclic_mode(self) -> None:
-        """Enable the cyclic mode, which blocks PDO mapping changes until it is disabled.
-
-        Raises:
-            NotImplementedError: If the cyclic mode register is not defined.
-        """
-        self.write(self._get_cyclic_mode_uid(), self._CYCLIC_MODE_ENABLED_VALUE, subnode=0)
+        """Enable the cyclic mode, which blocks PDO mapping changes until it is disabled."""
+        self.write(self._CYCLIC_MODE_UID, self._CYCLIC_MODE_ENABLED_VALUE, subnode=0)
 
     def disable_cyclic_mode(self) -> None:
-        """Disable the cyclic mode, which allows PDO mapping changes again.
-
-        Raises:
-            NotImplementedError: If the cyclic mode register is not defined.
-        """
-        self.write(self._get_cyclic_mode_uid(), self._CYCLIC_MODE_DISABLED_VALUE, subnode=0)
-
-    def _get_cyclic_mode_uid(self) -> str:
-        """Return the UID of the cyclic mode register.
-
-        Returns:
-            UID of the cyclic mode register.
-
-        Raises:
-            NotImplementedError: If the cyclic mode register is not defined.
-        """
-        if self._CYCLIC_MODE_UID is None:
-            raise NotImplementedError("The SDCP register of the cyclic mode is not defined yet.")
-        return self._CYCLIC_MODE_UID
-
-    def _get_pdo_watchdog_uid(self) -> str:
-        """Return the UID of the PDO watchdog register.
-
-        Returns:
-            UID of the PDO watchdog register.
-
-        Raises:
-            NotImplementedError: If the PDO watchdog register is not defined.
-        """
-        if self._PDO_WATCHDOG_UID is None:
-            raise NotImplementedError("The SDCP register of the PDO watchdog is not defined yet.")
-        return self._PDO_WATCHDOG_UID
+        """Disable the cyclic mode, which allows PDO mapping changes again."""
+        self.write(self._CYCLIC_MODE_UID, self._CYCLIC_MODE_DISABLED_VALUE, subnode=0)
 
     @override
     def check_pdo_mapping_can_be_modified(self) -> None:
-        # Without a cyclic mode register, the drive cannot block PDO mapping changes.
-        if self._CYCLIC_MODE_UID is None:
-            return
         if self.is_cyclic_mode_enabled:
             raise ILStateError(
                 "The PDO mapping can not be modified while the cyclic mode is enabled."
@@ -367,14 +331,14 @@ class SDCPServo(SDCPServoBase, PDOServo):
     @override
     def set_pdo_watchdog_time(self, timeout: float) -> None:
         self.write(
-            self._get_pdo_watchdog_uid(),
+            self._PDO_WATCHDOG_UID,
             round(timeout * self.SECONDS_TO_MS_CONVERSION_FACTOR),
             subnode=0,
         )
 
     @override
     def get_pdo_watchdog_time(self) -> float:
-        value = self.read(self._get_pdo_watchdog_uid(), subnode=0)
+        value = self.read(self._PDO_WATCHDOG_UID, subnode=0)
         if not isinstance(value, (int, float)):
             raise ILError(f"Unexpected PDO watchdog value: {value!r}")
         return value / self.SECONDS_TO_MS_CONVERSION_FACTOR
@@ -435,16 +399,15 @@ class SDCPServo(SDCPServoBase, PDOServo):
             self.write(count_register, len(mappings))
 
     @override
-    def _read_pdo_map_from_slave(
+    def _read_pdo_register_mappings(
         self,
         pdo_map_class: type[PDO_MAP_TYPE],
-        map_obj: Union[str, "CanOpenObject"],
+        map_obj: "CanOpenObject",
         subnode: int,
         buffer_size: Optional[int],
-    ) -> PDO_MAP_TYPE:
-        # SDCP reads each entry on its own, so buffer_size does not apply.
-        if isinstance(map_obj, str):
-            map_obj = self.dictionary.get_object(map_obj, subnode)
+    ) -> list[int]:
+        # SDCP reads each entry on its own, so subnode and buffer_size do not apply.
+        del pdo_map_class, subnode, buffer_size
         count_register, entry_registers = self._split_map_object(map_obj)
         n_items = self.read(count_register)
         if not isinstance(n_items, int) or not 0 <= n_items <= len(entry_registers):
@@ -455,9 +418,7 @@ class SDCPServo(SDCPServoBase, PDOServo):
             if not isinstance(mapping, int):
                 raise ILError(f"Invalid entry in PDO map 0x{map_obj.idx:04X}: {mapping!r}")
             mappings.append(mapping)
-        return pdo_map_class.from_register_mappings(
-            mappings, map_obj, self.dictionary, is_dirty=False
-        )
+        return mappings
 
     def _split_map_object(
         self, map_object: "CanOpenObject"
@@ -531,22 +492,3 @@ class SDCPServo(SDCPServoBase, PDOServo):
                 f"PDO map 0x{pdo_map.map_register_index:04X} has {len(entry_registers)} entries, "
                 f"but {len(pdo_map.items)} items were given."
             )
-
-    def _check_pdo_items_size(self, pdo_maps: Sequence[PDOMap]) -> None:
-        """Check that the items of the PDO maps are byte-sized, unless sub-byte items are supported.
-
-        Args:
-            pdo_maps: PDO maps to check.
-
-        Raises:
-            ILError: If an item is not byte-sized and sub-byte items are not supported.
-        """
-        if self._SUB_BYTE_PDO_ITEMS_SUPPORTED:
-            return
-        for pdo_map in pdo_maps:
-            for item in pdo_map.items:
-                if item.size_bits % 8:
-                    raise ILError(
-                        f"PDO item {item.register.identifier} is {item.size_bits} bits long. "
-                        "The bit order of sub-byte PDO items is not defined for SDCP yet."
-                    )
