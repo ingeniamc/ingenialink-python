@@ -2,14 +2,16 @@ import functools
 import logging
 import struct
 import warnings
-import weakref
-from typing import Any, Callable, Optional, TypeVar, Union, cast
+from typing import Any, Callable, Optional, Union
 from xml.etree import ElementTree
 
 import ingenialogger
 
 from ingenialink.enums.register import ByteOrder, RegDtype
 from ingenialink.exceptions import ILValueError
+
+# Re-export for summit-testing-framework; remove with CIT-1012.
+from ingenialink.utils._weak_lru import weak_lru as weak_lru
 
 logger = ingenialogger.get_logger(__name__)
 
@@ -78,38 +80,6 @@ def deprecated(
         return wrapped_method
 
     return wrap
-
-
-_T = TypeVar("_T")
-
-
-def weak_lru(
-    maxsize: int = 128, typed: bool = False
-) -> Callable[[Callable[..., _T]], Callable[..., _T]]:
-    """Decorator that allows safe use of lru_cache in class methods.
-
-    Args:
-        maxsize: maximum size. Defaults to 128.
-        typed: typed. Defaults to False.
-
-    Returns:
-        wrapped method.
-    """
-
-    def decorator(func: Callable[..., _T]) -> Callable[..., _T]:
-        ref = weakref.ref
-
-        @functools.lru_cache(maxsize, typed)
-        def _func(_self: Any, /, *args: Any, **kwargs: Any) -> _T:
-            return func(_self(), *args, **kwargs)
-
-        @functools.wraps(func)
-        def wrapper(self: Any, /, *args: Any, **kwargs: Any) -> _T:
-            return _func(ref(self), *args, **kwargs)
-
-        return cast("Callable[..., _T]", wrapper)
-
-    return decorator
 
 
 class DisableLogger:
