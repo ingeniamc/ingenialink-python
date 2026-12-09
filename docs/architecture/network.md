@@ -12,6 +12,9 @@ classDiagram
   class EthernetNetworkBase {
     <<abstract>>
   }
+  class PDONetwork {
+    <<abstract>>
+  }
   class EthercatNetworkBase {
     <<abstract>>
   }
@@ -35,6 +38,7 @@ classDiagram
   Network <|-- VirtualSDCPNetwork
 
   EthernetNetworkBase <|-- EthernetNetwork
+  PDONetwork <|-- EthernetNetwork
   EthernetNetworkBase <|-- VirtualEthernetNetwork
   VirtualEthernetNetwork *-- VirtualNetworkBase
 

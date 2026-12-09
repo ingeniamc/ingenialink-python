@@ -1,0 +1,467 @@
+"""Process data transport and backends for cyclic PDO exchange over UDP/IPv6."""
+
+import ipaddress
+import selectors
+import socket
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Hashable, Mapping
+from dataclasses import dataclass
+from enum import Enum
+from typing import Any, Generic, Optional, TypeVar
+
+import ingenialogger
+
+from ingenialink.exceptions import ILError, ILPDOExchangeError
+
+logger = ingenialogger.get_logger(__name__)
+
+K = TypeVar("K", bound=Hashable)
+
+MAX_DATAGRAM_SIZE = 65_535
+
+
+@dataclass(frozen=True)
+class ProcessDataChannelConfig:
+    """Endpoint configuration of a process data channel.
+
+    Args:
+        remote_address: IPv6 address of the drive.
+        remote_port: UDP port of the drive.
+        interface_index: Index of the network interface used to reach the drive.
+        command_size: Size in bytes of the commands (RPDO data) sent to the drive.
+        feedback_size: Size in bytes of the feedback (TPDO data) received from the drive.
+        local_address: IPv6 address the host socket is bound to.
+        local_port: UDP port the host socket is bound to. ``0`` selects an ephemeral port.
+
+    Raises:
+        ValueError: If any address, port or size is invalid.
+    """
+
+    remote_address: str
+    remote_port: int
+    interface_index: int
+    command_size: int
+    feedback_size: int
+    local_address: str = "::"
+    local_port: int = 0
+
+    def __post_init__(self) -> None:
+        """Validate the endpoint and the sizes.
+
+        Raises:
+            ValueError: If an address, port or size is invalid.
+        """
+        for field_name, address in (
+            ("remote_address", self.remote_address),
+            ("local_address", self.local_address),
+        ):
+            try:
+                parsed_address = ipaddress.IPv6Address(address)
+            except ValueError as error:
+                raise ValueError(
+                    f"{field_name} is not a valid IPv6 address: {address!r}"
+                ) from error
+            if parsed_address.is_link_local and self.interface_index == 0:
+                raise ValueError(f"{field_name} is link-local and needs a non-zero interface_index")
+
+        if not 1 <= self.remote_port <= 65_535:
+            raise ValueError(f"remote_port must be between 1 and 65535, got {self.remote_port}")
+        if not 0 <= self.local_port <= 65_535:
+            raise ValueError(f"local_port must be between 0 and 65535, got {self.local_port}")
+        for field_name, size in (
+            ("command_size", self.command_size),
+            ("feedback_size", self.feedback_size),
+        ):
+            if size <= 0:
+                raise ValueError(f"{field_name} must be positive, got {size}")
+
+
+class PDOBackend(Enum):
+    """Transport used to exchange the cyclic process data with the drives."""
+
+    BEST_EFFORT = "best_effort"
+    NATIVE_TSN = "native_tsn"
+
+
+@dataclass(frozen=True)
+class NativeTSNOptions:
+    """Tuning options for the native TSN PDO backend.
+
+    Args:
+        cycle_period_s: Cycle period in seconds. ``None`` uses the refresh rate of the manager.
+        receive_timeout_s: Time in seconds to wait for feedback. ``None`` uses the cycle period.
+        tx_offset_s: Offset in seconds from the start of the cycle to the transmission.
+        hw_tx_timestamping: Whether to use hardware transmit timestamping.
+
+    Raises:
+        ValueError: If a time option is not positive, or ``tx_offset_s`` is negative.
+    """
+
+    cycle_period_s: Optional[float] = None
+    receive_timeout_s: Optional[float] = None
+    tx_offset_s: float = 0.0
+    hw_tx_timestamping: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate the time options.
+
+        Raises:
+            ValueError: If a time option is not positive or ``tx_offset_s`` is negative.
+        """
+        for field_name, value in (
+            ("cycle_period_s", self.cycle_period_s),
+            ("receive_timeout_s", self.receive_timeout_s),
+        ):
+            if value is not None and value <= 0:
+                raise ValueError(f"{field_name} must be positive, got {value}")
+        if self.tx_offset_s < 0:
+            raise ValueError(f"tx_offset_s must not be negative, got {self.tx_offset_s}")
+
+
+@dataclass(frozen=True)
+class ProcessDataExchangeResult(Generic[K]):
+    """Outcome of one process data exchange cycle.
+
+    ``failed`` contains the keys whose feedback failure is fatal according to the
+    backend policy (D6). A key that is neither in ``feedback`` nor in ``failed`` is only
+    valid in an asynchronous backend such as the native one, and means that no new
+    feedback snapshot was available in this call. Therefore ``failed == ()`` does not
+    imply that every key is in ``feedback``.
+
+    Attributes:
+        feedback: New and valid feedback obtained in this exchange.
+        failed: Keys whose feedback failure is fatal.
+    """
+
+    feedback: Mapping[K, bytes]
+    failed: tuple[K, ...]
+
+
+class ProcessDataBackend(ABC, Generic[K]):
+    """Transport that exchanges the process data of several drives."""
+
+    @abstractmethod
+    def open(
+        self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
+    ) -> None:
+        """Open the transport for every drive.
+
+        Args:
+            configs: Endpoint configuration of every drive.
+            initial_commands: Commands to use before the first exchange.
+
+        Raises:
+            ILPDOExchangeError: If the transport cannot be opened. Anything opened is released.
+        """
+
+    @abstractmethod
+    def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
+        """Send the commands and collect the feedback.
+
+        Args:
+            commands: RPDO data of every drive.
+            timeout: Maximum time in seconds to wait for the feedback.
+
+        Returns:
+            The feedback obtained and the keys that failed.
+
+        Raises:
+            ILPDOExchangeError: If the transport or the worker fails.
+        """
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release the transport. It is idempotent.
+
+        Raises:
+            ILPDOExchangeError: If a resource could not be released. Everything is released anyway.
+        """
+
+
+class UDPProcessDataChannel:
+    """UDP/IPv6 socket of a single drive used for process data.
+
+    Args:
+        config: Endpoint configuration of the drive.
+    """
+
+    def __init__(self, config: ProcessDataChannelConfig) -> None:
+        self._config = config
+        self._socket: Optional[socket.socket] = None
+
+    @property
+    def endpoint(self) -> str:
+        """Remote endpoint of the drive, for messages."""
+        return f"[{self._config.remote_address}]:{self._config.remote_port}"
+
+    @property
+    def socket(self) -> socket.socket:
+        """Socket of the channel.
+
+        Raises:
+            ILPDOExchangeError: If the channel is not open.
+        """
+        if self._socket is None:
+            raise ILPDOExchangeError(f"The process data channel to {self.endpoint} is not open")
+        return self._socket
+
+    def open(self) -> None:
+        """Create the non-blocking socket and bind it to the local endpoint.
+
+        Raises:
+            ILPDOExchangeError: If the socket cannot be opened. The socket is closed.
+        """
+        config = self._config
+        sock: Optional[socket.socket] = None
+        try:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            local_scope = 0 if config.local_address == "::" else config.interface_index
+            sock.bind((config.local_address, config.local_port, 0, local_scope))
+            sock.connect((config.remote_address, config.remote_port, 0, config.interface_index))
+        except OSError as error:
+            if sock is not None:
+                sock.close()
+            raise ILPDOExchangeError(
+                f"Could not open the process data channel to {self.endpoint}: {error}"
+            ) from error
+        self._socket = sock
+
+    def send(self, command: bytes) -> None:
+        """Send one command to the drive.
+
+        Args:
+            command: RPDO data. Its size must match ``command_size``.
+
+        Raises:
+            ValueError: If the command size is not the configured one.
+            ILPDOExchangeError: If the datagram cannot be sent completely.
+        """
+        if len(command) != self._config.command_size:
+            raise ValueError(
+                f"Expected a command of {self._config.command_size} bytes, got {len(command)}"
+            )
+        try:
+            sent = self.socket.send(command)
+        except OSError as error:
+            raise ILPDOExchangeError(
+                f"Could not send process data to {self.endpoint}: {error}"
+            ) from error
+        if sent != len(command):
+            raise ILPDOExchangeError(
+                f"Partial process data send to {self.endpoint}: {sent} of {len(command)} bytes"
+            )
+
+    def receive_feedback(self) -> Optional[bytes]:
+        """Read one feedback datagram without blocking.
+
+        Returns:
+            The feedback, or ``None`` if nothing is pending or the size is not the expected one.
+
+        Raises:
+            ILPDOExchangeError: If the socket reports an error, such as an ICMP port unreachable.
+        """
+        try:
+            payload = self.socket.recv(MAX_DATAGRAM_SIZE)
+        except BlockingIOError:
+            return None
+        except OSError as error:
+            raise ILPDOExchangeError(
+                f"Could not receive process data from {self.endpoint}: {error}"
+            ) from error
+        if len(payload) != self._config.feedback_size:
+            logger.debug(
+                f"Discarded a {len(payload)} bytes datagram from {self.endpoint}; "
+                f"expected {self._config.feedback_size} bytes"
+            )
+            return None
+        return payload
+
+    def discard_pending(self) -> int:
+        """Drop every datagram waiting in the receive queue without blocking.
+
+        Returns:
+            Number of discarded datagrams.
+
+        Raises:
+            ILPDOExchangeError: If the socket reports an error.
+        """
+        discarded = 0
+        while True:
+            try:
+                self.socket.recv(MAX_DATAGRAM_SIZE)
+            except BlockingIOError:
+                return discarded
+            except OSError as error:
+                raise ILPDOExchangeError(
+                    f"Could not receive process data from {self.endpoint}: {error}"
+                ) from error
+            discarded += 1
+
+    def close(self) -> None:
+        """Close the socket. It is idempotent.
+
+        Raises:
+            ILPDOExchangeError: If the socket cannot be closed.
+        """
+        if self._socket is None:
+            return
+        sock, self._socket = self._socket, None
+        try:
+            sock.close()
+        except OSError as error:
+            raise ILPDOExchangeError(
+                f"Could not close the process data channel to {self.endpoint}: {error}"
+            ) from error
+
+
+class BestEffortProcessDataBackend(ProcessDataBackend[K]):
+    """Exchange process data with one UDP channel per drive, without a real-time guarantee.
+
+    Each exchange sends to every drive and waits for their feedback with a single deadline.
+    The feedback is only returned when every drive answered, so a group is always applied
+    atomically.
+    """
+
+    def __init__(self) -> None:
+        self._channels: dict[K, UDPProcessDataChannel] = {}
+        self._is_open = False
+
+    def open(
+        self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
+    ) -> None:
+        """Open one channel per drive.
+
+        The initial commands are not used: the first commands are sent by the first exchange.
+
+        Args:
+            configs: Endpoint configuration of every drive.
+            initial_commands: Not used by this backend.
+
+        Raises:
+            ILPDOExchangeError: If the backend is already open or a channel cannot be opened.
+                Channels already opened are released.
+        """
+        del initial_commands
+        if self._is_open:
+            raise ILPDOExchangeError("The best-effort process data backend is already open")
+        try:
+            for key, config in configs.items():
+                channel = UDPProcessDataChannel(config)
+                channel.open()
+                self._channels[key] = channel
+        except ILPDOExchangeError as error:
+            self._close_channels()
+            raise ILPDOExchangeError(
+                f"Could not open the best-effort process data backend: {error}"
+            ) from error
+        self._is_open = True
+
+    def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
+        """Send the commands and wait for the feedback of every drive before the deadline.
+
+        Args:
+            commands: RPDO data of every drive that was opened.
+            timeout: Time in seconds shared by all the drives to answer.
+
+        Returns:
+            The complete feedback with no failures, or no feedback with the failed keys.
+
+        Raises:
+            ILPDOExchangeError: If the backend is not open or the transport fails.
+        """
+        if not self._is_open:
+            raise ILPDOExchangeError("The best-effort process data backend is not open")
+        deadline = time.monotonic() + timeout
+        for key, channel in self._channels.items():
+            self._prepare_for_cycle(channel)
+            channel.send(commands[key])
+
+        feedback: dict[K, bytes] = {}
+        pending = set(self._channels)
+        with selectors.DefaultSelector() as selector:
+            for key, channel in self._channels.items():
+                selector.register(channel.socket, selectors.EVENT_READ, data=key)
+            while pending and (remaining := deadline - time.monotonic()) > 0:
+                for event, _ in selector.select(remaining):
+                    key = event.data
+                    if key not in pending:
+                        continue
+                    payload = self._channels[key].receive_feedback()
+                    if payload is None:
+                        continue
+                    feedback[key] = payload
+                    pending.discard(key)
+                    selector.unregister(event.fileobj)
+
+        if pending:
+            return ProcessDataExchangeResult(feedback={}, failed=tuple(pending))
+        return ProcessDataExchangeResult(feedback=feedback, failed=())
+
+    def close(self) -> None:
+        """Close every channel in reverse order. It is idempotent."""
+        self._is_open = False
+        error = self._close_channels()
+        if error is not None:
+            raise error
+
+    def _prepare_for_cycle(self, channel: UDPProcessDataChannel) -> None:
+        # Feedback is answered once per RPDO, so stale datagrams are dropped before sending.
+        # This is the only place that implements the freshness rule.
+        channel.discard_pending()
+
+    def _close_channels(self) -> Optional[ILPDOExchangeError]:
+        first_error: Optional[ILPDOExchangeError] = None
+        for key in reversed(list(self._channels)):
+            channel = self._channels.pop(key)
+            try:
+                channel.close()
+            except ILPDOExchangeError as error:
+                if first_error is None:
+                    first_error = error
+        return first_error
+
+
+def is_native_tsn_backend_available() -> bool:
+    """Return whether the native TSN PDO backend can be used on this platform.
+
+    Returns:
+        ``False`` until the native adapter is available.
+    """
+    return False
+
+
+def create_process_data_backend(
+    backend: PDOBackend,
+    cycle_period_s: float,
+    options: Optional[NativeTSNOptions],
+) -> ProcessDataBackend[Any]:
+    """Create the process data backend selected by the caller.
+
+    Args:
+        backend: Backend to create.
+        cycle_period_s: Cycle period of the manager, used by the native backend when the
+            options do not define one.
+        options: Native TSN options. Only accepted with :attr:`PDOBackend.NATIVE_TSN`.
+
+    Returns:
+        A new backend that is not open yet.
+
+    Raises:
+        ValueError: If the options do not match the selected backend or are inconsistent.
+        ILError: If the native TSN backend is not available on this platform.
+    """
+    if backend is PDOBackend.BEST_EFFORT:
+        if options is not None:
+            raise ValueError("NativeTSNOptions can only be used with PDOBackend.NATIVE_TSN")
+        return BestEffortProcessDataBackend()
+
+    if options is not None:
+        cycle = options.cycle_period_s if options.cycle_period_s is not None else cycle_period_s
+        receive_timeout = (
+            options.receive_timeout_s if options.receive_timeout_s is not None else cycle
+        )
+        if receive_timeout > cycle:
+            raise ValueError("receive_timeout_s must not be greater than cycle_period_s")
+    raise ILError("The native TSN PDO backend is not available on this platform.")

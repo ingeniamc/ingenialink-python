@@ -6,10 +6,12 @@ import socket
 import time
 from abc import abstractmethod
 from collections import OrderedDict
+from collections.abc import Sequence
 from ftplib import FTP
-from threading import Thread
+from functools import partial
+from threading import Lock, Thread
 from time import sleep
-from typing import Callable, Generic, Optional, Union
+from typing import Any, Callable, Generic, Optional, Union
 
 import ingenialogger
 from multiping import multi_ping
@@ -22,6 +24,12 @@ from ingenialink.ethernet.servo import EthernetServo, EthernetServoBase
 from ingenialink.ethernet.tsn.ipv6_discovery import (
     discover_ipv6_devices,
 )
+from ingenialink.ethernet.tsn.process_data import (
+    NativeTSNOptions,
+    PDOBackend,
+    ProcessDataBackend,
+    create_process_data_backend,
+)
 from ingenialink.ethernet.tsn.sdcp.connection import (
     DEFAULT_SDCP_TIMEOUT_S,
 )
@@ -30,7 +38,7 @@ from ingenialink.ethernet.tsn.sdcp.identification import (
 )
 from ingenialink.ethernet.tsn.sdcp.node import SDCPNode
 from ingenialink.ethernet.tsn.sdcp.servo import SDCPServo
-from ingenialink.exceptions import ILError, ILFirmwareLoadError
+from ingenialink.exceptions import ILError, ILFirmwareLoadError, ILPDOExchangeError, ILStateError
 from ingenialink.network import (
     NetDevEvt,
     NetProt,
@@ -40,7 +48,9 @@ from ingenialink.network import (
     ServoTarget,
     SlaveInfo,
 )
+from ingenialink.pdo_network_manager import PDONetwork, PDONetworkManager
 from ingenialink.servo import Servo
+from ingenialink.utils.timeout import Timeout
 from ingenialink.utils.udp import UDP
 
 logger = ingenialogger.get_logger(__name__)
@@ -75,6 +85,7 @@ class NetStatusListener(Thread, Generic[ServoT]):
         self.__network = network
         self.__refresh_time = refresh_time
         self.__stop = False
+        self._process_lock = Lock()
 
     def process(self) -> None:
         """Process network status for all servos.
@@ -99,13 +110,27 @@ class NetStatusListener(Thread, Generic[ServoT]):
                 self.__network._transition_servo_state(servo, NetDevEvt.ADDED)
 
     def run(self) -> None:
-        """Check the network status."""
+        """Check the network status.
+
+        The status is not checked while the network exchanges process data, because
+        the cyclic traffic and the status checks must not share the drive.
+        """
         while not self.__stop:
             try:
-                self.process()
+                with self._process_lock:
+                    network = self.__network
+                    if not (
+                        isinstance(network, PDONetwork) and network._is_pdo_exchange_in_progress()
+                    ):
+                        self.process()
             except Exception as e:
                 logger.exception(f"Exception occurred while processing network status: {e}")
             time.sleep(self.__refresh_time)
+
+    def wait_until_idle(self) -> None:
+        """Block until the current status check, if any, has finished."""
+        with self._process_lock:
+            pass
 
     def stop(self) -> None:
         """Stop the listener."""
@@ -229,6 +254,11 @@ class EthernetNetworkBase(Generic[EthernetServoT], Network[Servo]):
             self.__listener_net_status.join()
         self.__listener_net_status = None
 
+    def _wait_for_status_listener_idle(self) -> None:
+        """Wait until the status listener is not checking the servos."""
+        if self.__listener_net_status is not None:
+            self.__listener_net_status.wait_until_idle()
+
     def get_servo_state(self, servo_id: ServoTarget) -> NetState:
         """Get the state of a servo that's a part of network.
 
@@ -253,7 +283,7 @@ class EthernetNetworkBase(Generic[EthernetServoT], Network[Servo]):
         return NetProt.ETH
 
 
-class EthernetNetwork(EthernetNetworkBase[EthernetServo]):
+class EthernetNetwork(PDONetwork, EthernetNetworkBase[EthernetServo]):
     """Network for all Ethernet communications.
 
     Args:
@@ -264,6 +294,11 @@ class EthernetNetwork(EthernetNetworkBase[EthernetServo]):
     The interface is required for SDCP because link-local IPv6 subnets can
     exist on multiple network interfaces. The interface identifies the network
     link used for SDCP communication.
+
+    SDCP servos exchange their process data best-effort, from the PDO thread of
+    the network. The PDO exchange is started with :func:`activate_pdos`, which must
+    be called through the PDO manager, so that the network status listener is
+    kept off the drives while the exchange is active.
     """
 
     def __init__(
@@ -279,6 +314,336 @@ class EthernetNetwork(EthernetNetworkBase[EthernetServo]):
             self.__subnet = None
         self.__interface = interface
         self._sdcp_nodes: dict[str, SDCPNode] = {}
+        self._pdo_backend: Optional[ProcessDataBackend[SDCPServo]] = None
+        self._active_pdo_backend_type: Optional[PDOBackend] = None
+        self._active_pdo_servos: list[SDCPServo] = []
+        self._cyclic_mode_servos: list[SDCPServo] = []
+        self._pdo_exchange_active = False
+
+    @property
+    def active_pdo_backend(self) -> Optional[PDOBackend]:
+        """Backend of the active PDO exchange, or None if no exchange is active."""
+        return self._active_pdo_backend_type
+
+    @property
+    @override
+    def pdo_servos(self) -> list[SDCPServo]:
+        """Servos of the active PDO exchange, or all connected SDCP servos when there is none."""
+        if self._active_pdo_servos:
+            return list(self._active_pdo_servos)
+        return [servo for servo in self.servos if isinstance(servo, SDCPServo)]
+
+    @override
+    def _is_pdo_exchange_in_progress(self) -> bool:
+        return super()._is_pdo_exchange_in_progress() or self._pdo_backend is not None
+
+    def _resolve_pdo_selection(self, servos: Optional[Sequence[SDCPServo]]) -> list[SDCPServo]:
+        """Validate the servos taking part in the PDO exchange.
+
+        Args:
+            servos: Servos to validate. If None, the connected SDCP servos that have
+                both RPDO and TPDO maps are selected.
+
+        Returns:
+            The selected servos.
+
+        Raises:
+            ValueError: If a servo is duplicated, is not an SDCP servo, does not belong to
+                this network, is not connected, or has no RPDO or TPDO maps.
+        """
+        if servos is None:
+            return [
+                servo
+                for servo in self.servos
+                if isinstance(servo, SDCPServo)
+                and self.get_servo_state(servo) == NetState.CONNECTED
+                and servo._rpdo_maps
+                and servo._tpdo_maps
+            ]
+        selection = list(servos)
+        if len({id(servo) for servo in selection}) != len(selection):
+            raise ValueError("The PDO servo selection contains duplicated servos.")
+        for servo in selection:
+            if not isinstance(servo, SDCPServo):
+                raise ValueError(
+                    f"The PDO servo selection only accepts SDCP servos, got {servo!r}."
+                )
+            if servo not in self.servos:
+                raise ValueError(f"The servo at {servo.target} does not belong to this network.")
+            if self.get_servo_state(servo) != NetState.CONNECTED:
+                raise ValueError(f"The servo at {servo.target} is not connected.")
+            if not servo._rpdo_maps or not servo._tpdo_maps:
+                raise ValueError(
+                    f"The servo at {servo.target} has no RPDO or TPDO maps configured."
+                )
+        return selection
+
+    @override
+    def activate_pdos(
+        self,
+        refresh_rate: Optional[float] = None,
+        watchdog_timeout: Optional[float] = None,
+        *,
+        servos: Optional[Sequence[SDCPServo]] = None,
+        backend: PDOBackend = PDOBackend.BEST_EFFORT,
+        native_options: Optional[NativeTSNOptions] = None,
+    ) -> None:
+        """Start the PDO exchange of SDCP servos and notify the status to the observers.
+
+        Args:
+            refresh_rate: Determines how often (seconds) the PDO values will be updated.
+            watchdog_timeout: The PDO watchdog time. If not provided it will be set proportional
+                to the refresh rate.
+            servos: Connected SDCP servos with RPDO and TPDO maps taking part in the exchange.
+                If omitted, all such servos are used.
+            backend: Transport used to exchange the process data.
+            native_options: Options of the native TSN backend. Only accepted with
+                :attr:`PDOBackend.NATIVE_TSN`.
+
+        Raises:
+            ValueError: If the servo selection is invalid or the options do not match the backend.
+            ILError: If the native TSN backend is not available on this platform.
+        """
+        selection = self._resolve_pdo_selection(servos)
+        if not selection:
+            logger.warning("There are no PDOs assigned to any connected SDCP servo.")
+            return
+        cycle_period_s = (
+            refresh_rate
+            if refresh_rate is not None
+            else PDONetworkManager.ProcessDataThread.DEFAULT_PDO_REFRESH_TIME
+        )
+        # Validate the backend in the caller's thread so that a wrong configuration never starts
+        # the PDO thread.
+        self._create_process_data_backend(backend, cycle_period_s, native_options)
+        self._activate_pdos_with(
+            refresh_rate,
+            watchdog_timeout,
+            servos=selection,
+            pdo_starter=partial(
+                self.start_pdos,
+                servos=selection,
+                backend=backend,
+                native_options=native_options,
+                cycle_period_s=cycle_period_s,
+            ),
+        )
+
+    def _create_process_data_backend(
+        self,
+        backend: PDOBackend,
+        cycle_period_s: float,
+        native_options: Optional[NativeTSNOptions],
+    ) -> ProcessDataBackend[Any]:
+        """Create a process data backend that is not open yet.
+
+        Args:
+            backend: Backend to create.
+            cycle_period_s: Cycle period of the PDO exchange.
+            native_options: Options of the native TSN backend.
+
+        Returns:
+            The backend.
+
+        Raises:
+            ValueError: If the options do not match the backend.
+            ILError: If the native TSN backend is not available on this platform.
+        """
+        return create_process_data_backend(backend, cycle_period_s, native_options)
+
+    @override
+    def _prepare_pdo_thread(self) -> None:
+        """Wait for any running status check before the PDO thread writes the watchdog."""
+        self._wait_for_status_listener_idle()
+
+    @override
+    def start_pdos(
+        self,
+        timeout: float = 2.0,
+        *,
+        servos: Optional[Sequence[SDCPServo]] = None,
+        backend: PDOBackend = PDOBackend.BEST_EFFORT,
+        native_options: Optional[NativeTSNOptions] = None,
+        cycle_period_s: Optional[float] = None,
+    ) -> None:
+        """Map the PDOs of the selected SDCP servos and start the cyclic exchange.
+
+        The exchange only starts once every selected servo has returned valid feedback.
+        If it fails, the resources are released and the original error is raised.
+
+        This method is meant to be called through :func:`activate_pdos`, which keeps the
+        network status listener off the drives while the exchange starts.
+
+        Args:
+            timeout: Time in seconds to wait for the first valid feedback of every servo.
+            servos: Connected SDCP servos with RPDO and TPDO maps taking part in the exchange.
+                If omitted, all such servos are used.
+            backend: Transport used to exchange the process data.
+            native_options: Options of the native TSN backend.
+            cycle_period_s: Cycle period in seconds. If omitted, the default refresh time is used.
+
+        Raises:
+            ILError: If the exchange is already active or the backend is not available.
+            ILPDOExchangeError: If the servos do not return valid feedback during startup.
+            ILStateError: If a servo keeps a cyclic mode enabled from a previous session.
+            ValueError: If the servo selection or the options are invalid.
+        """
+        if self._pdo_exchange_active:
+            raise ILError("SDCP PDOs are already active.")
+        selection = self._resolve_pdo_selection(servos)
+        if not selection:
+            logger.warning("There are no PDOs assigned to any selected connected SDCP servo.")
+            return
+        period_s = (
+            cycle_period_s
+            if cycle_period_s is not None
+            else PDONetworkManager.ProcessDataThread.DEFAULT_PDO_REFRESH_TIME
+        )
+        self._wait_for_status_listener_idle()
+        try:
+            for servo in selection:
+                servo.map_tpdos()
+                servo.map_rpdos()
+                servo.validate_rpdo_output_data()
+            configs = {servo: servo._build_process_data_config() for servo in selection}
+            initial_commands: dict[SDCPServo, bytes] = {}
+            for servo in selection:
+                servo.generate_pdo_outputs()
+                initial_commands[servo] = servo._get_pdo_output()
+            pdo_backend = self._create_process_data_backend(backend, period_s, native_options)
+            pdo_backend.open(configs, initial_commands)
+            self._pdo_backend = pdo_backend
+            self._active_pdo_backend_type = backend
+            self._active_pdo_servos = selection
+            for servo in selection:
+                servo.enable_cyclic_mode()
+                self._cyclic_mode_servos.append(servo)
+            self._pdo_exchange_active = True
+            self._wait_for_first_feedback(timeout, period_s)
+        except Exception:
+            try:
+                self._release_pdo_resources()
+            except Exception:
+                logger.exception("Could not release the SDCP PDO resources after a startup error.")
+            raise
+
+    @override
+    def stop_pdos(self) -> None:
+        """Stop the cyclic exchange and release the resources of the selected servos.
+
+        Raises:
+            ILError: If the cyclic mode of a servo or the backend could not be released.
+        """
+        self._pdo_exchange_active = False
+        self._release_pdo_resources()
+
+    @override
+    def send_receive_processdata(self, timeout: float) -> None:
+        """Send one RPDO per servo and apply the TPDO feedback of the whole group.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the feedback of every servo.
+
+        Raises:
+            ILPDOExchangeError: If a servo does not return valid feedback.
+        """
+        failed = self._exchange_once(timeout)
+        if failed:
+            backend_name = (
+                self._active_pdo_backend_type.value
+                if self._active_pdo_backend_type is not None
+                else "unknown"
+            )
+            raise ILPDOExchangeError(
+                f"No valid TPDO received from: {', '.join(str(s.target) for s in failed)} "
+                f"(backend: {backend_name})."
+            )
+
+    def _exchange_once(self, timeout: float) -> list[SDCPServo]:
+        """Run one exchange cycle.
+
+        Args:
+            timeout: Maximum time in seconds to wait for the feedback.
+
+        Returns:
+            The servos whose feedback failed. Nothing is applied to the servos in that case.
+
+        Raises:
+            ILPDOExchangeError: If the exchange is not active or the backend fails.
+        """
+        if not self._pdo_exchange_active or self._pdo_backend is None:
+            raise ILPDOExchangeError("The SDCP PDO exchange is not active.")
+        servos = self._active_pdo_servos
+        for servo in servos:
+            servo.generate_pdo_outputs()
+        result = self._pdo_backend.exchange(
+            {servo: servo._get_pdo_output() for servo in servos}, timeout
+        )
+        if result.failed:
+            return list(result.failed)
+        for servo in servos:
+            if servo in result.feedback:
+                servo._set_pdo_input(result.feedback[servo])
+                servo.process_pdo_inputs()
+        return []
+
+    def _wait_for_first_feedback(self, timeout: float, cycle_period_s: float) -> None:
+        """Exchange until every selected servo returns valid feedback or the time is over.
+
+        Args:
+            timeout: Time in seconds to wait for the first valid feedback of every servo.
+            cycle_period_s: Cycle period in seconds. Each attempt waits at most one cycle.
+
+        Raises:
+            ILPDOExchangeError: If the feedback of a servo is still missing at the deadline.
+        """
+        startup_timeout = Timeout(timeout)
+        failed: list[SDCPServo] = list(self._active_pdo_servos)
+        while not startup_timeout.has_expired:
+            failed = self._exchange_once(min(startup_timeout.remaining_time_s, cycle_period_s))
+            if not failed:
+                return
+        raise ILPDOExchangeError(
+            "No valid TPDO received before the startup timeout from: "
+            f"{', '.join(str(servo.target) for servo in failed)}."
+        )
+
+    def _release_pdo_resources(self) -> None:
+        """Disable the cyclic mode, close the backend and clear the PDO state.
+
+        Every step runs even if a previous one failed. The backend is cleared last, so that
+        the status listener stays off the drives until the release has finished.
+
+        Raises:
+            ILError: If a cyclic mode or the backend could not be released.
+        """
+        self._pdo_exchange_active = False
+        errors: list[Exception] = []
+        for servo in reversed(self._cyclic_mode_servos):
+            self._run_release_step(servo.disable_cyclic_mode, errors)
+        self._cyclic_mode_servos = []
+        if self._pdo_backend is not None:
+            self._run_release_step(self._pdo_backend.close, errors)
+        for servo in self._active_pdo_servos:
+            servo._clear_pdo_buffers()
+        self._active_pdo_servos = []
+        self._active_pdo_backend_type = None
+        self._pdo_backend = None
+        if errors:
+            raise ILError(f"Could not release the SDCP PDO resources: {errors[0]}") from errors[0]
+
+    @staticmethod
+    def _run_release_step(step: Callable[[], None], errors: list[Exception]) -> None:
+        """Run one release step and store its error, so that the next steps still run.
+
+        Args:
+            step: Release step to run.
+            errors: List where the error of the step is stored.
+        """
+        try:
+            step()
+        except Exception as error:
+            errors.append(error)
 
     @staticmethod
     def load_firmware(
@@ -606,12 +971,15 @@ class EthernetNetwork(EthernetNetworkBase[EthernetServo]):
         Raises:
             ValueError: If the node is not managed by the network or is not
                 connected through it.
+            ILStateError: If the servo takes part in an active PDO exchange.
         """
         self._validate_sdcp_node(node)
 
         servo = node.servo
         if servo is None or servo not in self.servos:
             raise ValueError("The SDCP node is not connected through this network")
+        if servo in self._active_pdo_servos:
+            raise ILStateError("Stop the PDO exchange before disconnecting the SDCP node.")
 
         servo.stop_status_listener()
         node.disconnect()

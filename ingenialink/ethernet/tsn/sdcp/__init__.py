@@ -27,7 +27,7 @@ from ingenialink.ethernet.tsn.sdcp.messages import (
     SDCPWriteResponseError,
 )
 from ingenialink.ethernet.tsn.sdcp.node import SDCPNode
-from ingenialink.ethernet.tsn.sdcp.servo import SDCPServo
+from ingenialink.ethernet.tsn.sdcp.servo import SDCPProcessDataPorts, SDCPServo
 
 __all__ = [
     "SDCPConnection",
@@ -41,6 +41,7 @@ __all__ = [
     "SDCPMessage",
     "SDCPNode",
     "SDCPNodeDiscovery",
+    "SDCPProcessDataPorts",
     "SDCPProfileFlags",
     "SDCPReadRequest",
     "SDCPReadResponse",

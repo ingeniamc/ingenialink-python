@@ -31,7 +31,13 @@ from ingenialink.constants import (
 )
 from ingenialink.dictionary import CanOpenObject, Interface
 from ingenialink.ethercat.register import EthercatRegister
-from ingenialink.exceptions import ILEcatStateError, ILError, ILIOError, ILRegisterAccessError
+from ingenialink.exceptions import (
+    ILEcatStateError,
+    ILError,
+    ILIOError,
+    ILRegisterAccessError,
+    ILValueError,
+)
 from ingenialink.pdo import MAP_REGISTER_BYTES, PDO_MAP_TYPE, PDOMap, PDOServo, RPDOMap, TPDOMap
 
 logger = ingenialogger.get_logger(__name__)
@@ -248,11 +254,6 @@ class EthercatServo(EthercatServoBase):
         return bool(
             self.slave.state_check(current_state, ECAT_STATE_CHANGE_TIMEOUT_US) == current_state
         )
-
-    def validate_rpdo_output_data(self) -> None:
-        """Validate that all RPDO maps can be serialized for process-data output."""
-        for rpdo_map in self._rpdo_maps.values():
-            rpdo_map.get_item_bytes()
 
     @property  # type: ignore[misc]
     def dictionary(self) -> EthercatDictionary:  # type: ignore[override]
@@ -499,10 +500,16 @@ class EthercatServo(EthercatServoBase):
         Args:
             timeout: Time in seconds.
 
+        Raises:
+            ILValueError: If the timeout is out of the range supported by the drive.
+
         """
-        self.slave.set_watchdog(
-            self.ETHERCAT_PDO_WATCHDOG, self.SECONDS_TO_MS_CONVERSION_FACTOR * timeout
-        )
+        try:
+            self.slave.set_watchdog(
+                self.ETHERCAT_PDO_WATCHDOG, self.SECONDS_TO_MS_CONVERSION_FACTOR * timeout
+            )
+        except AttributeError as e:
+            raise ILValueError(f"The PDO watchdog time {timeout} s is out of range.") from e
 
     @override
     def get_pdo_watchdog_time(self) -> float:

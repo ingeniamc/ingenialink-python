@@ -1,20 +1,22 @@
 """Servo access over the SDCP protocol."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Callable, ClassVar, Optional, cast
+from typing import TYPE_CHECKING, Any, Callable, ClassVar, Final, Optional, cast
 
 from typing_extensions import override
 
 from ingenialink.constants import SDCP_MAX_WRITE_SIZE
 from ingenialink.dictionary import Interface
 from ingenialink.ethernet.register import SDCPRegister
+from ingenialink.ethernet.tsn.process_data import ProcessDataChannelConfig
 from ingenialink.ethernet.tsn.servo import TSNServoBase
-from ingenialink.exceptions import ILError, ILIOError, ILStateError
+from ingenialink.exceptions import ILError, ILIOError, ILPDOExchangeError, ILStateError
 from ingenialink.pdo import PDO_MAP_TYPE, PDOMap, PDOServo
 from ingenialink.servo import Servo
 
-from .connection import DEFAULT_SDCP_PORT, SDCPConnection
+from .connection import DEFAULT_SDCP_PORT, SDCPConnection, resolve_ipv6_scope_id
 from .messages import (
     SDCPReadRequest,
     SDCPReadResponse,
@@ -27,6 +29,19 @@ from .messages import (
 if TYPE_CHECKING:
     from ingenialink.canopen.register import CanopenRegister
     from ingenialink.dictionary import CanOpenObject
+
+
+@dataclass(frozen=True)
+class SDCPProcessDataPorts:
+    """UDP ports of the cyclic process data channel of an SDCP servo.
+
+    Args:
+        remote: UDP port of the drive.
+        local: UDP port the host binds to. ``0`` selects an ephemeral port.
+    """
+
+    remote: int
+    local: int = 0
 
 
 class SDCPServoBase(TSNServoBase):
@@ -64,6 +79,7 @@ class SDCPServoBase(TSNServoBase):
         super().__init__(
             target, dictionary_path, servo_status_listener, disconnect_callback=disconnect_callback
         )
+        self._interface = interface
         self._connection = self._create_connection(target, interface, connection_timeout)
         self._transaction_id = self._INITIAL_TRANSACTION_ID
         self._request_lock = Lock()
@@ -141,7 +157,7 @@ class SDCPServoBase(TSNServoBase):
 class SDCPServo(SDCPServoBase, PDOServo):
     """SDCP Servo instance with PDO support.
 
-    The constructor is inherited from :class:`SDCPServoBase`.
+    The constructor takes the same arguments as :class:`SDCPServoBase`.
     """
 
     # Provisional PDO objects: the CoE ones are assumed until the firmware defines them
@@ -162,6 +178,113 @@ class SDCPServo(SDCPServoBase, PDOServo):
     _SUB_BYTE_PDO_ITEMS_ERROR: ClassVar[str] = (
         "The bit order of sub-byte PDO items is not defined for SDCP yet."
     )
+
+    # UDP port defined by the SDCP Realtime Profile for the device endpoint.
+    _PROCESS_DATA_REMOTE_PORT: Final[int] = 22335
+    _PROCESS_DATA_LOCAL_PORT: ClassVar[int] = 0
+
+    def __init__(
+        self,
+        target: str,
+        interface: str,
+        dictionary_path: str,
+        connection_timeout: float = SDCPServoBase._CONNECTION_TIMEOUT_S,
+        servo_status_listener: bool = False,
+        disconnect_callback: Optional[Callable[[Servo], None]] = None,
+    ) -> None:
+        super().__init__(
+            target,
+            interface,
+            dictionary_path,
+            connection_timeout,
+            servo_status_listener,
+            disconnect_callback,
+        )
+        self._process_data_ports_override: Optional[SDCPProcessDataPorts] = None
+        self._pdo_output: bytes = b""
+        self._pdo_input: Optional[bytes] = None
+
+    @property
+    def process_data_ports(self) -> SDCPProcessDataPorts:
+        """UDP ports of the cyclic process data channel.
+
+        Returns the ports set with the setter or, if none were set, the defaults of the SDCP
+        Realtime Profile. The setter overrides them for this instance only.
+
+        Returns:
+            The process data ports.
+        """
+        if self._process_data_ports_override is not None:
+            return self._process_data_ports_override
+        return SDCPProcessDataPorts(self._PROCESS_DATA_REMOTE_PORT, self._PROCESS_DATA_LOCAL_PORT)
+
+    @process_data_ports.setter
+    def process_data_ports(self, ports: SDCPProcessDataPorts) -> None:
+        """Set the UDP ports of the cyclic process data channel.
+
+        Args:
+            ports: The process data ports.
+
+        Raises:
+            ValueError: If a port is outside the 0-65535 range, or the remote port is 0.
+        """
+        if not 1 <= ports.remote <= 65_535:
+            raise ValueError(f"remote port must be between 1 and 65535, got {ports.remote}")
+        if not 0 <= ports.local <= 65_535:
+            raise ValueError(f"local port must be between 0 and 65535, got {ports.local}")
+        self._process_data_ports_override = ports
+
+    def _build_process_data_config(self) -> ProcessDataChannelConfig:
+        """Build the configuration of the cyclic process data channel.
+
+        Returns:
+            Configuration of the process data channel.
+
+        Raises:
+            ILError: If the target is not an IPv6 address string.
+        """
+        ports = self.process_data_ports
+        address = self.target
+        if not isinstance(address, str):
+            raise ILError(f"SDCP servos need an IPv6 address target, got {address!r}")
+        return ProcessDataChannelConfig(
+            remote_address=address,
+            remote_port=ports.remote,
+            interface_index=resolve_ipv6_scope_id(address, self._interface),
+            command_size=self.rpdo_data_length_bytes,
+            feedback_size=self.tpdo_data_length_bytes,
+            local_port=ports.local,
+        )
+
+    @override
+    def generate_pdo_outputs(self) -> None:
+        self._pdo_output = self._process_rpdo()
+
+    def _get_pdo_output(self) -> bytes:
+        """Return the last generated RPDO data to send to the drive."""
+        return self._pdo_output
+
+    def _set_pdo_input(self, data: bytes) -> None:
+        """Store the TPDO data received from the drive until it is processed."""
+        self._pdo_input = data
+
+    def _clear_pdo_buffers(self) -> None:
+        """Discard the RPDO and TPDO data buffers."""
+        self._pdo_output = b""
+        self._pdo_input = None
+
+    @override
+    def process_pdo_inputs(self) -> None:
+        input_data = self._pdo_input
+        if input_data is None or len(input_data) != self.tpdo_data_length_bytes:
+            received = None if input_data is None else len(input_data)
+            raise ILPDOExchangeError(
+                f"Expected {self.tpdo_data_length_bytes} bytes of TPDO data, received {received}."
+            )
+        try:
+            self._process_tpdo(input_data)
+        finally:
+            self._pdo_input = None
 
     @property
     def is_cyclic_mode_enabled(self) -> bool:

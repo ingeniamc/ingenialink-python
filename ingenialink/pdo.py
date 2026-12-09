@@ -962,6 +962,29 @@ class PDOServo(Servo, ABC):
         """
         return self._tpdo_maps.values()
 
+    @property
+    def rpdo_data_length_bytes(self) -> int:
+        """Total size in bytes of the RPDO process data.
+
+        Returns:
+            Sum of the data length of all the RPDO maps.
+        """
+        return sum(rpdo_map.data_length_bytes for rpdo_map in self._rpdo_maps.values())
+
+    @property
+    def tpdo_data_length_bytes(self) -> int:
+        """Total size in bytes of the TPDO process data.
+
+        Returns:
+            Sum of the data length of all the TPDO maps.
+        """
+        return sum(tpdo_map.data_length_bytes for tpdo_map in self._tpdo_maps.values())
+
+    def validate_rpdo_output_data(self) -> None:
+        """Validate that all RPDO maps can be serialized for process-data output."""
+        for rpdo_map in self._rpdo_maps.values():
+            rpdo_map.get_item_bytes()
+
     @property  # type: ignore[misc]
     def dictionary(self) -> CanopenDictionary:  # type: ignore[override]
         """Canopen dictionary."""
@@ -1294,6 +1317,7 @@ class PDOServo(Servo, ABC):
             timeout: Time in seconds.
 
         Raises:
+            ILValueError: If the timeout is out of the range supported by the servo.
             NotImplementedError: If the protocol does not support a PDO watchdog.
         """
         raise NotImplementedError
@@ -1323,14 +1347,14 @@ class PDOServo(Servo, ABC):
     def process_pdo_inputs(self) -> None:
         """Process the PDO inputs.
 
-        It should call _process_rpdo method to obtain the bytes to be sent to the slave.
+        It should call _process_tpdo method using the received bytes as argument.
         """
         raise NotImplementedError
 
     def generate_pdo_outputs(self) -> None:
         """Process the PDO outputs.
 
-        It should call _process_tpdo method using the received bytes as argument.
+        It should call _process_rpdo method to obtain the bytes to be sent to the slave.
         """
         raise NotImplementedError
 
