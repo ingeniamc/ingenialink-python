@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import Mock
 
 import pytest
+from summit_testing_framework.pytest_selection.selectors import ProductSelector
 from summit_testing_framework.setups import (
     MultiRackServiceConfigSpecifier,
     RackServiceConfigSpecifier,
@@ -21,6 +22,7 @@ from twisted.cred.portal import Portal
 from twisted.internet import reactor
 from twisted.protocols.ftp import FTPFactory, FTPRealm
 
+from ingenialink.dictionary import Interface
 from ingenialink.ethernet.network import (
     EthernetNetwork,
     NetDevEvt,
@@ -250,9 +252,13 @@ def test_scan_slaves_no_subnet():
     assert len(net.scan_slaves()) == 0
 
 
-# Rerun once after 5 seconds if the test fails.
-# https://novantamotion.atlassian.net/browse/CAP-924
-@pytest.mark.flaky(reruns=1, reruns_delay=5)
+@pytest.mark.flaky_for(
+    selector=ProductSelector(interfaces=frozenset({Interface.ETH})),
+    reason=(
+        "Communication with CAP CAN via Ethernet causes many Timeouts. "
+        "See https://novantamotion.atlassian.net/browse/CAP-924."
+    ),
+)
 @pytest.mark.ethernet
 def test_scan_slaves(servo):
     drive_ip = servo.ip_address
