@@ -136,7 +136,7 @@ pytest-timeout = "==2.4.0"
 pytest-rerunfailures = "==16.0.1"
 twisted = "==25.5.0"
 summit-testing-framework = { version = "0.3.1.post1367+develop.d1924c3" }
-virtual_drive = {version = "0.1.2.post166+develop.6423f60"}
+virtual_drive = {version = "0.1.2.post185+develop.a13a73c"}
 xmlschema = ">=3.0.0"
 
 # -----------------------------------------------------------------------
