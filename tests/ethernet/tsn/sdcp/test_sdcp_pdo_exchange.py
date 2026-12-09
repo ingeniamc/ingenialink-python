@@ -53,22 +53,25 @@ class ScriptedBackend(ProcessDataBackend[SDCPServo]):
         self,
         events: list[str],
         *,
-        default_answer: bool = True,
+        default_answer: Union[bool, ProcessDataExchangeResult[SDCPServo]] = True,
         script: Sequence[ScriptedAnswer] = (),
         open_error: Union[ILPDOExchangeError, None] = None,
         close_error: Union[ILError, None] = None,
         close_delay: float = 0.0,
+        free_running: bool = False,
     ) -> None:
         """Store the behaviour of the backend.
 
         Args:
             events: Shared list where the calls to the backend are recorded.
             default_answer: Answer used once the script is empty. True means that every
-                drive answered, False means that every drive failed.
+                drive answered, False means that every drive failed, and a result is
+                returned as is.
             script: Answers of the first exchanges, in order.
             open_error: Error raised by open.
             close_error: Error raised by close, after the delay.
             close_delay: Time in seconds that close takes.
+            free_running: Value reported by :attr:`is_free_running`.
         """
         self.events = events
         self.default_answer = default_answer
@@ -76,8 +79,14 @@ class ScriptedBackend(ProcessDataBackend[SDCPServo]):
         self.open_error = open_error
         self.close_error = close_error
         self.close_delay = close_delay
+        self._free_running = free_running
         self.configs: dict[SDCPServo, ProcessDataChannelConfig] = {}
         self.exchange_timeouts: list[float] = []
+
+    @property
+    def is_free_running(self) -> bool:
+        """Whether the double reports itself as a free-running backend."""
+        return self._free_running
 
     @property
     def exchange_count(self) -> int:
@@ -328,9 +337,13 @@ def test_activate_pdos_uses_the_best_effort_backend_by_default(
 
 
 def test_activate_pdos_rejects_the_native_backend_without_extension(
-    network: EthernetNetwork,
+    network: EthernetNetwork, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The native TSN backend is not available in this build, so activation fails cleanly."""
+    """Without the native extension, activation fails cleanly."""
+    monkeypatch.setattr(
+        "ingenialink.ethernet.tsn.process_data._NATIVE_IMPORT_ERROR",
+        ImportError("native extension missing"),
+    )
     _connect(network, _make_servo())
 
     with pytest.raises(ILError):
@@ -397,6 +410,33 @@ def test_start_pdos_retries_exchanges_until_feedback_arrives(
         assert all(timeout <= 0.01 for timeout in backend.exchange_timeouts)
     finally:
         network.stop_pdos()
+
+
+def test_best_effort_startup_applies_the_first_feedback(
+    network: EthernetNetwork, mocker: MockerFixture
+) -> None:
+    """The first complete best-effort feedback is applied once, and the startup ends with it."""
+    events: list[str] = []
+    servo = _connect(network, _make_servo())
+    _record_lifecycle(mocker, servo, events)
+    set_input = mocker.patch.object(servo, "_set_pdo_input")
+    process_inputs = mocker.patch.object(servo, "process_pdo_inputs")
+    payload = _feedback_payload(servo, 1)
+    backend = ScriptedBackend(
+        events, script=[ProcessDataExchangeResult(feedback={servo: payload}, failed=())]
+    )
+    mocker.patch.object(network, "_create_process_data_backend", return_value=backend)
+
+    network.start_pdos(backend=PDOBackend.BEST_EFFORT, timeout=1.0, cycle_period_s=0.01)
+    try:
+        assert backend.exchange_count == 1
+        assert backend.exchange_timeouts == [0.01]
+        set_input.assert_called_once_with(payload)
+        process_inputs.assert_called_once_with()
+    finally:
+        network.stop_pdos()
+
+    assert events[-1] == "close"
 
 
 @pytest.mark.parametrize("message", ["send failed", "backend not open"])
@@ -474,6 +514,170 @@ def test_start_pdos_logs_when_the_backend_cannot_be_closed_after_a_startup_error
         network.start_pdos(timeout=0.05, cycle_period_s=0.01)
 
     assert "Could not release the SDCP PDO resources after a startup error" in caplog.text
+
+
+def _feedback_payload(servo: SDCPServo, marker: int) -> bytes:
+    """Build a TPDO payload with the servo's feedback size, starting with the marker byte.
+
+    Returns:
+        The payload, of the same length as the feedback that the servo expects.
+    """
+    return bytes([marker]) + bytes(servo._build_process_data_config().feedback_size - 1)
+
+
+def test_native_startup_accumulates_feedback_across_polls(
+    network: EthernetNetwork, mocker: MockerFixture
+) -> None:
+    """Feedback of earlier polls is kept, and applied once a poll without failures arrives."""
+    first = _connect(network, _make_servo(TARGET))
+    second = _connect(network, _make_servo(SECOND_TARGET))
+    first_inputs = mocker.patch.object(first, "process_pdo_inputs")
+    second_inputs = mocker.patch.object(second, "process_pdo_inputs")
+    first_set = mocker.patch.object(first, "_set_pdo_input")
+    second_set = mocker.patch.object(second, "_set_pdo_input")
+    first_payload = _feedback_payload(first, 1)
+    second_payload = _feedback_payload(second, 2)
+    backend = ScriptedBackend(
+        [],
+        free_running=True,
+        script=[
+            ProcessDataExchangeResult(feedback={first: first_payload}, failed=(second,)),
+            ProcessDataExchangeResult(feedback={second: second_payload}, failed=(first,)),
+            ProcessDataExchangeResult(feedback={}, failed=()),
+        ],
+    )
+    mocker.patch.object(network, "_create_process_data_backend", return_value=backend)
+
+    network.start_pdos(backend=PDOBackend.NATIVE_TSN, timeout=1.0, cycle_period_s=0.01)
+    try:
+        assert backend.exchange_count == 3
+        first_set.assert_called_once_with(first_payload)
+        second_set.assert_called_once_with(second_payload)
+        first_inputs.assert_called_once_with()
+        second_inputs.assert_called_once_with()
+    finally:
+        network.stop_pdos()
+
+
+def test_native_startup_does_not_finish_after_an_empty_successful_poll(
+    network: EthernetNetwork, mocker: MockerFixture
+) -> None:
+    """An empty poll without failures means no new snapshot yet, not the end of the startup."""
+    servo = _connect(network, _make_servo())
+    inputs = mocker.patch.object(servo, "process_pdo_inputs")
+    set_input = mocker.patch.object(servo, "_set_pdo_input")
+    payload = _feedback_payload(servo, 1)
+    backend = ScriptedBackend(
+        [],
+        free_running=True,
+        script=[
+            ProcessDataExchangeResult(feedback={}, failed=()),
+            ProcessDataExchangeResult(feedback={servo: payload}, failed=()),
+        ],
+    )
+    mocker.patch.object(network, "_create_process_data_backend", return_value=backend)
+    pause = mocker.patch("ingenialink.ethernet.network.sleep")
+
+    network.start_pdos(backend=PDOBackend.NATIVE_TSN, timeout=1.0, cycle_period_s=0.01)
+    try:
+        assert backend.exchange_timeouts == [0, 0]
+        assert pause.call_count == 1
+        set_input.assert_called_once_with(payload)
+        inputs.assert_called_once_with()
+    finally:
+        network.stop_pdos()
+
+
+def test_native_startup_polls_without_blocking_and_pauses_one_cycle_between_polls(
+    network: EthernetNetwork, mocker: MockerFixture
+) -> None:
+    """The native workers are polled with no wait, and the startup pauses between the polls."""
+    _connect(network, _make_servo())
+    backend = ScriptedBackend([], free_running=True, script=[False, False], default_answer=True)
+    mocker.patch.object(network, "_create_process_data_backend", return_value=backend)
+    pause = mocker.patch("ingenialink.ethernet.network.sleep")
+
+    network.start_pdos(backend=PDOBackend.NATIVE_TSN, timeout=1.0, cycle_period_s=0.01)
+    try:
+        assert backend.exchange_timeouts == [0, 0, 0]
+        assert pause.call_count == 2
+        assert all(call.args[0] <= 0.01 for call in pause.call_args_list)
+    finally:
+        network.stop_pdos()
+
+
+def test_native_startup_aborts_on_the_first_backend_error(
+    network: EthernetNetwork, mocker: MockerFixture
+) -> None:
+    """A backend error during the native polling stops the startup and releases the resources."""
+    events: list[str] = []
+    servo = _connect(network, _make_servo())
+    _record_lifecycle(mocker, servo, events)
+    error = ILPDOExchangeError("send failed")
+    backend = ScriptedBackend(events, free_running=True, script=[False, error])
+    mocker.patch.object(network, "_create_process_data_backend", return_value=backend)
+
+    with pytest.raises(ILPDOExchangeError) as raised:
+        network.start_pdos(backend=PDOBackend.NATIVE_TSN, timeout=1.0, cycle_period_s=0.01)
+
+    assert raised.value is error
+    assert backend.exchange_count == 2
+    assert events[-2:] == ["cyclic_disabled", "close"]
+
+
+def test_native_startup_timeout_lists_only_the_servos_still_missing(
+    network: EthernetNetwork, mocker: MockerFixture
+) -> None:
+    """The timeout names only the servos that never answered, not the ones that did."""
+    first = _connect(network, _make_servo(TARGET))
+    second = _connect(network, _make_servo(SECOND_TARGET))
+    backend = ScriptedBackend(
+        [],
+        free_running=True,
+        script=[ProcessDataExchangeResult(feedback={first: b"\x01"}, failed=(second,))],
+        default_answer=ProcessDataExchangeResult(feedback={}, failed=(second,)),
+    )
+    mocker.patch.object(network, "_create_process_data_backend", return_value=backend)
+
+    with pytest.raises(
+        ILPDOExchangeError,
+        match=re.escape("No valid TPDO received before the startup timeout from: fe80::2."),
+    ):
+        network.start_pdos(backend=PDOBackend.NATIVE_TSN, timeout=0.05, cycle_period_s=0.01)
+
+    assert network.active_pdo_backend is None
+
+
+def test_free_running_backend_is_polled_without_blocking_whatever_its_pdo_type(
+    network: EthernetNetwork, mocker: MockerFixture
+) -> None:
+    """A free-running backend selects the polling startup, even when it is not NATIVE_TSN."""
+    first = _connect(network, _make_servo(TARGET))
+    second = _connect(network, _make_servo(SECOND_TARGET))
+    first_set = mocker.patch.object(first, "_set_pdo_input")
+    second_set = mocker.patch.object(second, "_set_pdo_input")
+    mocker.patch.object(first, "process_pdo_inputs")
+    mocker.patch.object(second, "process_pdo_inputs")
+    first_payload = _feedback_payload(first, 1)
+    second_payload = _feedback_payload(second, 2)
+    backend = ScriptedBackend(
+        [],
+        free_running=True,
+        script=[
+            ProcessDataExchangeResult(feedback={first: first_payload}, failed=(second,)),
+            ProcessDataExchangeResult(feedback={second: second_payload}, failed=()),
+        ],
+    )
+    mocker.patch.object(network, "_create_process_data_backend", return_value=backend)
+    mocker.patch("ingenialink.ethernet.network.sleep")
+
+    network.start_pdos(backend=PDOBackend.BEST_EFFORT, timeout=1.0, cycle_period_s=0.01)
+    try:
+        assert backend.exchange_timeouts == [0, 0]
+        first_set.assert_called_once_with(first_payload)
+        second_set.assert_called_once_with(second_payload)
+    finally:
+        network.stop_pdos()
 
 
 def test_send_receive_processdata_reports_servos_without_valid_feedback(

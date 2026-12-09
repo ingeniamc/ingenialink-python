@@ -5,18 +5,30 @@ import selectors
 import socket
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Hashable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Generic, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Optional, TypeVar
 
 import ingenialogger
+from typing_extensions import override
 
 from ingenialink.exceptions import ILError, ILPDOExchangeError
+from ingenialink.pdo import PDOServo
+
+if TYPE_CHECKING:
+    from ingenialink.tsn.diagnostics import BackendDiagnostics
+
+try:
+    from ingenialink.tsn import _native
+
+    _NATIVE_IMPORT_ERROR: "ImportError | None" = None
+except ImportError as error:
+    _NATIVE_IMPORT_ERROR = error
 
 logger = ingenialogger.get_logger(__name__)
 
-K = TypeVar("K", bound=Hashable)
+ProcessDataServoT = TypeVar("ProcessDataServoT", bound=PDOServo)
 
 MAX_DATAGRAM_SIZE = 65_535
 
@@ -120,35 +132,37 @@ class NativeTSNOptions:
 
 
 @dataclass(frozen=True)
-class ProcessDataExchangeResult(Generic[K]):
+class ProcessDataExchangeResult(Generic[ProcessDataServoT]):
     """Outcome of one process data exchange cycle.
 
-    ``failed`` contains the keys whose feedback failure is fatal according to the
-    backend policy (D6). A key that is neither in ``feedback`` nor in ``failed`` is only
+    ``failed`` contains the servos whose feedback failure is fatal according to the
+    backend policy (D6). A servo that is neither in ``feedback`` nor in ``failed`` is only
     valid in an asynchronous backend such as the native one, and means that no new
     feedback snapshot was available in this call. Therefore ``failed == ()`` does not
-    imply that every key is in ``feedback``.
+    imply that every servo is in ``feedback``.
 
     Attributes:
         feedback: New and valid feedback obtained in this exchange.
-        failed: Keys whose feedback failure is fatal.
+        failed: Servos whose feedback failure is fatal.
     """
 
-    feedback: Mapping[K, bytes]
-    failed: tuple[K, ...]
+    feedback: Mapping[ProcessDataServoT, bytes]
+    failed: tuple[ProcessDataServoT, ...]
 
 
-class ProcessDataBackend(ABC, Generic[K]):
-    """Transport that exchanges the process data of several drives."""
+class ProcessDataBackend(ABC, Generic[ProcessDataServoT]):
+    """Transport that exchanges the process data of several servos."""
 
     @abstractmethod
     def open(
-        self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
+        self,
+        configs: Mapping[ProcessDataServoT, ProcessDataChannelConfig],
+        initial_commands: Mapping[ProcessDataServoT, bytes],
     ) -> None:
-        """Open the transport for every drive.
+        """Open the transport for every servo.
 
         Args:
-            configs: Endpoint configuration of every drive.
+            configs: Endpoint configuration of every servo.
             initial_commands: Commands to use before the first exchange.
 
         Raises:
@@ -156,15 +170,22 @@ class ProcessDataBackend(ABC, Generic[K]):
         """
 
     @abstractmethod
-    def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
-        """Send the commands and collect the feedback.
+    def exchange(
+        self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
+    ) -> ProcessDataExchangeResult[ProcessDataServoT]:
+        """Submit the latest commands and collect the available feedback.
+
+        Blocking backends may run and wait for a process data cycle within this call.
+        Free-running backends update the latest command available to their workers and
+        return the feedback already received, without waiting for another cycle.
 
         Args:
-            commands: RPDO data of every drive.
-            timeout: Maximum time in seconds to wait for the feedback.
+            commands: Latest RPDO data of every drive.
+            timeout: Maximum time in seconds to wait for the feedback. Free-running
+                backends may ignore it, see :attr:`is_free_running`.
 
         Returns:
-            The feedback obtained and the keys that failed.
+            The feedback available and the servos that failed.
 
         Raises:
             ILPDOExchangeError: If the transport or the worker fails.
@@ -176,6 +197,14 @@ class ProcessDataBackend(ABC, Generic[K]):
 
         Raises:
             ILPDOExchangeError: If a resource could not be released. Everything is released anyway.
+        """
+
+    @property
+    @abstractmethod
+    def is_free_running(self) -> bool:
+        """Whether the backend runs its own cycle, so :meth:`exchange` never waits for it.
+
+        The network uses it to decide how to wait for the first feedback after opening.
         """
 
 
@@ -316,7 +345,7 @@ class UDPProcessDataChannel:
             ) from error
 
 
-class BestEffortProcessDataBackend(ProcessDataBackend[K]):
+class BestEffortProcessDataBackend(ProcessDataBackend[ProcessDataServoT]):
     """Exchange process data with one UDP channel per drive, without a real-time guarantee.
 
     Each exchange sends to every drive and waits for their feedback with a single deadline.
@@ -325,11 +354,19 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
     """
 
     def __init__(self) -> None:
-        self._channels: dict[K, UDPProcessDataChannel] = {}
+        self._channels: dict[ProcessDataServoT, UDPProcessDataChannel] = {}
         self._is_open = False
 
+    @property
+    @override
+    def is_free_running(self) -> bool:
+        """Best-effort exchange sends and waits for one cycle on each call."""
+        return False
+
     def open(
-        self, configs: Mapping[K, ProcessDataChannelConfig], initial_commands: Mapping[K, bytes]
+        self,
+        configs: Mapping[ProcessDataServoT, ProcessDataChannelConfig],
+        initial_commands: Mapping[ProcessDataServoT, bytes],
     ) -> None:
         """Open one channel per drive.
 
@@ -358,15 +395,17 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
             ) from error
         self._is_open = True
 
-    def exchange(self, commands: Mapping[K, bytes], timeout: float) -> ProcessDataExchangeResult[K]:
-        """Send the commands and wait for the feedback of every drive before the deadline.
+    def exchange(
+        self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
+    ) -> ProcessDataExchangeResult[ProcessDataServoT]:
+        """Send one best-effort RPDO cycle and wait for all TPDO responses.
 
         Args:
             commands: RPDO data of every drive that was opened.
             timeout: Time in seconds shared by all the drives to answer.
 
         Returns:
-            The complete feedback with no failures, or no feedback with the failed keys.
+            The complete feedback with no failures, or no feedback with the failed servos.
 
         Raises:
             ILPDOExchangeError: If the backend is not open or the transport fails.
@@ -378,7 +417,7 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
             self._prepare_for_cycle(channel)
             channel.send(commands[key])
 
-        feedback: dict[K, bytes] = {}
+        feedback: dict[ProcessDataServoT, bytes] = {}
         pending = set(self._channels)
         with selectors.DefaultSelector() as selector:
             for key, channel in self._channels.items():
@@ -423,13 +462,242 @@ class BestEffortProcessDataBackend(ProcessDataBackend[K]):
         return first_error
 
 
+# Guard time that the native worker reserves before each transmission, see TX_GUARD_NS in
+# ingenialink/tsn/tsn_backend.c. The transmission offset must leave room for it in the cycle.
+_TX_GUARD_NS = 300_000
+_NATIVE_ERRORS = (ValueError, RuntimeError, MemoryError)
+
+
+@dataclass
+class _NativeChannel:
+    backend: "_native._Backend"
+    context: "_native._BackendRunningContext"
+    last_diagnostics: "Optional[BackendDiagnostics]" = None
+
+
+class NativeTSNProcessDataBackend(ProcessDataBackend[ProcessDataServoT]):
+    """Exchange process data with one native TSN worker per drive.
+
+    Each worker runs its own real-time cycle. ``exchange`` only publishes the current RPDO
+    and collects the feedback that is already available, so it never blocks.
+    """
+
+    def __init__(
+        self,
+        cycle_period_s: float,
+        receive_timeout_s: float,
+        tx_offset_s: float,
+        hw_tx_timestamping: bool,
+    ) -> None:
+        self._cycle_period_ns = round(cycle_period_s * 1e9)
+        self._receive_timeout_ns = round(receive_timeout_s * 1e9)
+        self._tx_offset_ns = round(tx_offset_s * 1e9)
+        self._hw_tx_timestamping = hw_tx_timestamping
+        self._channels: dict[ProcessDataServoT, _NativeChannel] = {}
+
+    @property
+    @override
+    def is_free_running(self) -> bool:
+        """The native workers run their own cycle and never block in :meth:`exchange`."""
+        return True
+
+    def open(
+        self,
+        configs: Mapping[ProcessDataServoT, ProcessDataChannelConfig],
+        initial_commands: Mapping[ProcessDataServoT, bytes],
+    ) -> None:
+        """Start one native worker per drive, all or nothing.
+
+        Args:
+            configs: Endpoint configuration of every drive.
+            initial_commands: RPDO data that each worker sends from the moment it starts. Its
+                servos must match the servos of ``configs``.
+
+        Raises:
+            ILPDOExchangeError: If the backend is already open, the servos do not match, or a
+                native worker cannot start. Workers already started are stopped. Errors that
+                are not native are propagated as they are, after stopping the workers.
+        """
+        if self._channels:
+            raise ILPDOExchangeError("The native TSN process data backend is already open")
+        if configs.keys() != initial_commands.keys():
+            raise ILPDOExchangeError(
+                "The initial commands do not match the configured drives of the native TSN "
+                "process data backend"
+            )
+        channels: dict[ProcessDataServoT, _NativeChannel] = {}
+        try:
+            for key, config in configs.items():
+                backend = self._create_backend(config)
+                context = backend.running(initial_commands[key])
+                context.__enter__()
+                # Registered before the diagnostics are read, so a failed read is rolled back.
+                channel = _NativeChannel(backend=backend, context=context)
+                channels[key] = channel
+                channel.last_diagnostics = backend.diagnostics
+        except BaseException as error:
+            rollback_error = self._stop_channels(channels)
+            if rollback_error is not None:
+                logger.error(
+                    "Could not stop the native TSN workers after a failed start: %s",
+                    rollback_error,
+                )
+            if isinstance(error, _NATIVE_ERRORS):
+                raise ILPDOExchangeError(
+                    f"Could not open the native TSN process data backend: {error}"
+                ) from error
+            raise
+        self._channels = channels
+
+    def exchange(
+        self, commands: Mapping[ProcessDataServoT, bytes], timeout: float
+    ) -> ProcessDataExchangeResult[ProcessDataServoT]:
+        """Synchronize commands and feedback with the free-running native workers.
+
+        This method does not perform or wait for a network cycle. Each worker already
+        exchanges process data in the background. The call updates the latest command
+        available to each worker, reads the latest unread feedback snapshot, and checks
+        the worker diagnostics for fatal failures. A missing feedback entry without failed
+        servos is not an error: it means no new snapshot was received since the last read.
+
+        Args:
+            commands: RPDO data of every drive that was opened.
+            timeout: Not used. This call never waits, so the timeout does not apply.
+
+        Returns:
+            The new feedback snapshots, and the servos whose feedback timed out in the workers.
+
+        Raises:
+            ILPDOExchangeError: If the backend is not open, the servos of ``commands`` do not
+                match the opened drives, a worker stopped or the transport fails.
+        """
+        del timeout
+        if not self._channels:
+            raise ILPDOExchangeError("The native TSN process data backend is not open")
+        if commands.keys() != self._channels.keys():
+            raise ILPDOExchangeError(
+                "The commands do not match the opened drives of the native TSN process data backend"
+            )
+        feedback: dict[ProcessDataServoT, bytes] = {}
+        failed: list[ProcessDataServoT] = []
+        for key, channel in self._channels.items():
+            try:
+                diagnostics = channel.backend.diagnostics
+                previous = channel.last_diagnostics
+                channel.last_diagnostics = diagnostics
+                if diagnostics["state"] != _native.STATE_RUNNING:
+                    raise ILPDOExchangeError(
+                        f"The native TSN worker for {key} is not running "
+                        f"(last_error={diagnostics['last_error']}, "
+                        f"socket_error_count={diagnostics['socket_error_count']})."
+                    )
+                channel.backend.write_command(commands[key])
+                payload = channel.backend.read_feedback()
+            except _NATIVE_ERRORS as error:
+                raise ILPDOExchangeError(
+                    f"The native TSN process data exchange with {key} failed: {error}"
+                ) from error
+            if payload is not None:
+                feedback[key] = payload
+            previous_timeouts = previous["feedback_timeout_count"] if previous is not None else 0
+            previous_missed = previous["missed_cycle_count"] if previous is not None else 0
+            if diagnostics["feedback_timeout_count"] > previous_timeouts:
+                failed.append(key)
+            if diagnostics["missed_cycle_count"] > previous_missed:
+                logger.warning(
+                    "The native TSN worker for %s missed %d cycle(s).",
+                    key,
+                    diagnostics["missed_cycle_count"] - previous_missed,
+                )
+        return ProcessDataExchangeResult(feedback=feedback, failed=tuple(failed))
+
+    def close(self) -> None:
+        """Stop every worker in reverse order. It is idempotent.
+
+        Every worker is stopped even if another one fails. The first failure is reported.
+
+        Raises:
+            ILPDOExchangeError: If a worker cannot be stopped.
+        """
+        channels_to_close = self._channels
+        self._channels = {}
+        error = self._stop_channels(channels_to_close)
+        if error is not None:
+            raise error
+
+    def _stop_channels(
+        self, channels: Mapping[ProcessDataServoT, _NativeChannel]
+    ) -> Optional[ILPDOExchangeError]:
+        """Stop the workers in reverse order. Every worker is attempted.
+
+        A worker that cannot be stopped is abandoned on purpose: the native handle is never
+        freed while its thread may still be alive.
+
+        Args:
+            channels: Channels to stop.
+
+        Returns:
+            The first failure, or ``None`` if every worker stopped.
+        """
+        first_error: Optional[ILPDOExchangeError] = None
+        for key in reversed(list(channels)):
+            channel = channels[key]
+            try:
+                channel.context.__exit__(None, None, None)
+            except Exception as error:
+                last = channel.last_diagnostics
+                logger.error(
+                    "The native TSN worker for %s could not be stopped "
+                    "(last_error=%s, socket_error_count=%s).",
+                    key,
+                    last["last_error"] if last is not None else "unknown",
+                    last["socket_error_count"] if last is not None else "unknown",
+                )
+                if first_error is None:
+                    first_error = ILPDOExchangeError(
+                        f"Could not stop the native TSN worker for {key}: {error}"
+                    )
+                    first_error.__cause__ = error
+                continue
+            try:
+                final = channel.backend.diagnostics
+            except Exception:
+                logger.debug("No final diagnostics of the native TSN worker for %s.", key)
+                continue
+            logger.debug(
+                "Native TSN worker for %s stopped with %d TX timestamps missing out of %d.",
+                key,
+                final["tx_timestamp_missing_count"],
+                final["tx_timestamp_count"],
+            )
+        return first_error
+
+    def _create_backend(self, config: ProcessDataChannelConfig) -> "_native._Backend":
+        return _native._Backend(
+            command_size=config.command_size,
+            feedback_size=config.feedback_size,
+            cycle_period_ns=self._cycle_period_ns,
+            local_address=config.local_address,
+            local_port=config.local_port,
+            remote_address=config.remote_address,
+            remote_port=config.remote_port,
+            interface_index=config.interface_index,
+            receive_timeout_ns=self._receive_timeout_ns,
+            tx_offset_ns=self._tx_offset_ns,
+            hw_tx_timestamping=self._hw_tx_timestamping,
+        )
+
+
 def is_native_tsn_backend_available() -> bool:
     """Return whether the native TSN PDO backend can be used on this platform.
 
+    This only checks that the native extension can be imported. The interface, the
+    privileges and the PTP setup are verified when the backend starts.
+
     Returns:
-        ``False`` until the native adapter is available.
+        ``True`` if the native extension is available.
     """
-    return False
+    return _NATIVE_IMPORT_ERROR is None
 
 
 def create_process_data_backend(
@@ -457,11 +725,29 @@ def create_process_data_backend(
             raise ValueError("NativeTSNOptions can only be used with PDOBackend.NATIVE_TSN")
         return BestEffortProcessDataBackend()
 
-    if options is not None:
-        cycle = options.cycle_period_s if options.cycle_period_s is not None else cycle_period_s
-        receive_timeout = (
-            options.receive_timeout_s if options.receive_timeout_s is not None else cycle
+    native_options = options if options is not None else NativeTSNOptions()
+    cycle = (
+        native_options.cycle_period_s
+        if native_options.cycle_period_s is not None
+        else cycle_period_s
+    )
+    receive_timeout = (
+        native_options.receive_timeout_s if native_options.receive_timeout_s is not None else cycle
+    )
+    if receive_timeout > cycle:
+        raise ValueError("receive_timeout_s must not be greater than cycle_period_s")
+    if round(native_options.tx_offset_s * 1e9) + _TX_GUARD_NS >= round(cycle * 1e9):
+        raise ValueError(
+            f"tx_offset_s ({native_options.tx_offset_s}) plus the guard time of "
+            f"{_TX_GUARD_NS * 1e-9} s must be shorter than the cycle period ({cycle} s)"
         )
-        if receive_timeout > cycle:
-            raise ValueError("receive_timeout_s must not be greater than cycle_period_s")
-    raise ILError("The native TSN PDO backend is not available on this platform.")
+    if not is_native_tsn_backend_available():
+        raise ILError(
+            "The native TSN PDO backend is not available on this platform."
+        ) from _NATIVE_IMPORT_ERROR
+    return NativeTSNProcessDataBackend(
+        cycle_period_s=cycle,
+        receive_timeout_s=receive_timeout,
+        tx_offset_s=native_options.tx_offset_s,
+        hw_tx_timestamping=native_options.hw_tx_timestamping,
+    )

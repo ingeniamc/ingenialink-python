@@ -3,23 +3,34 @@ import socket
 import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import Any
+from functools import partial
+from types import SimpleNamespace
+from typing import Any, Optional
+from unittest.mock import Mock
 
 import pytest
 
+from ingenialink.ethernet.tsn import process_data
 from ingenialink.ethernet.tsn.process_data import (
     BestEffortProcessDataBackend,
     NativeTSNOptions,
+    NativeTSNProcessDataBackend,
     PDOBackend,
     ProcessDataChannelConfig,
     UDPProcessDataChannel,
     create_process_data_backend,
 )
 from ingenialink.exceptions import ILError, ILPDOExchangeError
+from ingenialink.pdo import PDOServo
 
 LOOPBACK = "::1"
 COMMAND_SIZE = 4
 FEEDBACK_SIZE = 3
+SERVO_A = Mock(spec=PDOServo, name="servo_a")
+SERVO_B = Mock(spec=PDOServo, name="servo_b")
+SERVO_C = Mock(spec=PDOServo, name="servo_c")
+GOOD_SERVO = Mock(spec=PDOServo, name="good_servo")
+BAD_SERVO = Mock(spec=PDOServo, name="bad_servo")
 
 
 class DriveResponder(threading.Thread):
@@ -233,13 +244,13 @@ def test_failed_bind_leaves_channel_closed(make_drive):
 
 
 @pytest.fixture
-def backend() -> Iterator[BestEffortProcessDataBackend[str]]:
+def backend() -> Iterator[BestEffortProcessDataBackend[PDOServo]]:
     """Best-effort backend that is closed after the test.
 
     Yields:
         A backend instance to use in the test.
     """
-    instance: BestEffortProcessDataBackend[str] = BestEffortProcessDataBackend()
+    instance: BestEffortProcessDataBackend[PDOServo] = BestEffortProcessDataBackend()
     yield instance
     instance.close()
 
@@ -249,11 +260,11 @@ def test_exchange_returns_feedback_of_every_drive(make_drive, start_responder, b
     drive_a, drive_b = make_drive(), make_drive()
     responder_a = start_responder(drive_a, b"aaa")
     start_responder(drive_b, b"bbb")
-    backend.open({"a": _config(drive_a), "b": _config(drive_b)}, {})
+    backend.open({SERVO_A: _config(drive_a), SERVO_B: _config(drive_b)}, {})
 
-    result = backend.exchange({"a": b"1111", "b": b"2222"}, timeout=2.0)
+    result = backend.exchange({SERVO_A: b"1111", SERVO_B: b"2222"}, timeout=2.0)
 
-    assert result.feedback == {"a": b"aaa", "b": b"bbb"}
+    assert result.feedback == {SERVO_A: b"aaa", SERVO_B: b"bbb"}
     assert result.failed == ()
     assert responder_a.commands == [b"1111"]
 
@@ -262,24 +273,24 @@ def test_silent_drive_fails_the_whole_group_without_feedback(make_drive, start_r
     """Test that one silent drive leaves the group without feedback and reports it as failed."""
     drive_a, drive_b = make_drive(), make_drive()
     start_responder(drive_a, b"aaa")
-    backend.open({"a": _config(drive_a), "b": _config(drive_b)}, {})
+    backend.open({SERVO_A: _config(drive_a), SERVO_B: _config(drive_b)}, {})
 
-    result = backend.exchange({"a": b"1111", "b": b"2222"}, timeout=0.1)
+    result = backend.exchange({SERVO_A: b"1111", SERVO_B: b"2222"}, timeout=0.1)
 
     assert result.feedback == {}
-    assert result.failed == ("b",)
+    assert result.failed == (SERVO_B,)
 
 
 def test_silent_drives_share_one_deadline(make_drive, backend):
     """Test that the wait for several silent drives is bounded by a single timeout."""
-    backend.open({"a": _config(make_drive()), "b": _config(make_drive())}, {})
+    backend.open({SERVO_A: _config(make_drive()), SERVO_B: _config(make_drive())}, {})
     timeout = 0.3
 
     started = time.monotonic()
-    result = backend.exchange({"a": b"1111", "b": b"2222"}, timeout=timeout)
+    result = backend.exchange({SERVO_A: b"1111", SERVO_B: b"2222"}, timeout=timeout)
     elapsed = time.monotonic() - started
 
-    assert set(result.failed) == {"a", "b"}
+    assert set(result.failed) == {SERVO_A, SERVO_B}
     assert elapsed < 1.5 * timeout
 
 
@@ -287,14 +298,14 @@ def test_stale_datagrams_are_not_returned_as_feedback(make_drive, start_responde
     """Test that feedback queued before the cycle is discarded and only the fresh one is used."""
     drive = make_drive()
     local_port = _free_port()
-    backend.open({"a": _config(drive, local_port=local_port)}, {})
+    backend.open({SERVO_A: _config(drive, local_port=local_port)}, {})
     drive.sendto(b"old", (LOOPBACK, local_port))
     time.sleep(0.05)
     start_responder(drive, b"new")
 
-    result = backend.exchange({"a": b"1111"}, timeout=2.0)
+    result = backend.exchange({SERVO_A: b"1111"}, timeout=2.0)
 
-    assert result.feedback == {"a": b"new"}
+    assert result.feedback == {SERVO_A: b"new"}
 
 
 def test_failed_open_releases_channels_already_opened(make_drive, backend):
@@ -304,12 +315,12 @@ def test_failed_open_releases_channels_already_opened(make_drive, backend):
     bad = _config(make_drive(), local_address="2001:db8::1")
 
     with pytest.raises(ILPDOExchangeError):
-        backend.open({"good": good, "bad": bad}, {})
+        backend.open({GOOD_SERVO: good, BAD_SERVO: bad}, {})
 
     with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
         probe.bind(("::", good_port, 0, 0))
     with pytest.raises(ILPDOExchangeError):
-        backend.exchange({"good": b"1111"}, timeout=0.01)
+        backend.exchange({GOOD_SERVO: b"1111"}, timeout=0.01)
 
 
 def test_factory_creates_best_effort_backend_by_default():
@@ -319,12 +330,21 @@ def test_factory_creates_best_effort_backend_by_default():
     assert isinstance(backend, BestEffortProcessDataBackend)
 
 
-def test_factory_rejects_native_backend_on_this_platform():
-    """Test that requesting the native backend fails with a clear error and no fallback."""
+def test_best_effort_backend_is_not_free_running():
+    """Test that the best-effort backend declares that exchange waits for its cycle."""
+    assert BestEffortProcessDataBackend().is_free_running is False
+
+
+def test_factory_rejects_native_backend_when_the_extension_is_missing(monkeypatch):
+    """Test that requesting the native backend without the extension fails with no fallback."""
+    missing = ImportError("No module named 'ingenialink.tsn._native'")
+    monkeypatch.setattr(process_data, "_NATIVE_IMPORT_ERROR", missing)
+
     with pytest.raises(ILError) as error:
         create_process_data_backend(PDOBackend.NATIVE_TSN, 0.01, None)
 
     assert str(error.value) == "The native TSN PDO backend is not available on this platform."
+    assert error.value.__cause__ is missing
 
 
 def test_factory_rejects_native_options_with_best_effort():
@@ -339,3 +359,298 @@ def test_factory_rejects_receive_timeout_longer_than_cycle():
 
     with pytest.raises(ValueError):
         create_process_data_backend(PDOBackend.NATIVE_TSN, 0.01, options)
+
+
+class _FakeNativeWorld:
+    """Records the calls made to the fake native extension."""
+
+    def __init__(self) -> None:
+        self.backends: list[_FakeNativeBackend] = []
+        self.events: list[tuple[str, int]] = []
+        self.failing_start_ports: set[int] = set()
+        self.failing_start_errors: dict[int, BaseException] = {}
+        self.failing_exit_ports: set[int] = set()
+        self.failing_diagnostics_ports: set[int] = set()
+
+
+class _FakeNativeBackend:
+    def __init__(self, world: _FakeNativeWorld, **kwargs: Any) -> None:
+        self.world = world
+        self.kwargs = kwargs
+        self.port: int = kwargs["remote_port"]
+        self.initial_command: Optional[bytes] = None
+        self.commands: list[bytes] = []
+        self.feedback: list[bytes] = []
+        self.diagnostic_values: dict[str, Any] = {
+            "state": FAKE_STATE_RUNNING,
+            "last_error": 0,
+            "socket_error_count": 0,
+            "feedback_timeout_count": 0,
+            "missed_cycle_count": 0,
+            "tx_timestamp_count": 0,
+            "tx_timestamp_missing_count": 0,
+        }
+        world.backends.append(self)
+
+    @property
+    def diagnostics(self) -> dict[str, Any]:
+        if self.port in self.world.failing_diagnostics_ports:
+            raise RuntimeError("cannot read the diagnostics")
+        return dict(self.diagnostic_values)
+
+    def running(self, initial_command: bytes) -> "_FakeRunningContext":
+        self.initial_command = initial_command
+        return _FakeRunningContext(self)
+
+    def write_command(self, command: bytes) -> None:
+        self.commands.append(command)
+
+    def read_feedback(self) -> Optional[bytes]:
+        return self.feedback.pop(0) if self.feedback else None
+
+
+class _FakeRunningContext:
+    def __init__(self, backend: _FakeNativeBackend) -> None:
+        self.backend = backend
+
+    def __enter__(self) -> "_FakeNativeBackend":
+        world = self.backend.world
+        if self.backend.port in world.failing_start_ports:
+            raise RuntimeError("cannot start the worker")
+        if self.backend.port in world.failing_start_errors:
+            raise world.failing_start_errors[self.backend.port]
+        world.events.append(("start", self.backend.port))
+        return self.backend
+
+    def __exit__(self, *exc_info: object) -> None:
+        world = self.backend.world
+        world.events.append(("stop", self.backend.port))
+        if self.backend.port in world.failing_exit_ports:
+            raise RuntimeError("cannot stop the worker")
+
+
+FAKE_STATE_RUNNING = 2
+
+
+@pytest.fixture
+def native(monkeypatch) -> _FakeNativeWorld:
+    world = _FakeNativeWorld()
+    fake_module = SimpleNamespace(
+        STATE_RUNNING=FAKE_STATE_RUNNING,
+        _Backend=partial(_FakeNativeBackend, world),
+    )
+    monkeypatch.setattr(process_data, "_native", fake_module, raising=False)
+    monkeypatch.setattr(process_data, "_NATIVE_IMPORT_ERROR", None)
+    return world
+
+
+def _native_config(remote_port: int) -> ProcessDataChannelConfig:
+    return ProcessDataChannelConfig(
+        remote_address=LOOPBACK,
+        remote_port=remote_port,
+        interface_index=0,
+        command_size=COMMAND_SIZE,
+        feedback_size=FEEDBACK_SIZE,
+    )
+
+
+def _native_backend() -> NativeTSNProcessDataBackend[PDOServo]:
+    backend = create_process_data_backend(PDOBackend.NATIVE_TSN, 0.01, None)
+    assert isinstance(backend, NativeTSNProcessDataBackend)
+    return backend
+
+
+@pytest.mark.usefixtures("native")
+def test_factory_creates_native_backend_when_available():
+    """Test that the native backend is created when the extension is available."""
+    assert isinstance(_native_backend(), NativeTSNProcessDataBackend)
+
+
+@pytest.mark.usefixtures("native")
+def test_native_backend_is_free_running():
+    """Test that the native backend declares that its workers run their own cycle."""
+    assert _native_backend().is_free_running is True
+
+
+def test_factory_rejects_tx_offset_that_leaves_no_room_for_the_guard():
+    """Test that a transmission offset that leaves no room for the guard time is rejected.
+
+    The check runs before the availability check, so it does not need the extension.
+    """
+    options = NativeTSNOptions(cycle_period_s=0.001, tx_offset_s=0.0007)
+
+    with pytest.raises(ValueError):
+        create_process_data_backend(PDOBackend.NATIVE_TSN, 0.01, options)
+
+
+def test_native_workers_receive_the_cycle_timing_and_initial_command(native):
+    """Test that each worker gets its timing in nanoseconds and its initial RPDO data."""
+    options = NativeTSNOptions(cycle_period_s=0.01, tx_offset_s=0.002, hw_tx_timestamping=True)
+    backend = create_process_data_backend(PDOBackend.NATIVE_TSN, 0.02, options)
+
+    backend.open({SERVO_A: _native_config(1001)}, {SERVO_A: b"1111"})
+
+    worker = native.backends[0]
+    assert worker.kwargs["cycle_period_ns"] == 10_000_000
+    assert worker.kwargs["receive_timeout_ns"] == 10_000_000
+    assert worker.kwargs["tx_offset_ns"] == 2_000_000
+    assert worker.kwargs["hw_tx_timestamping"] is True
+    assert worker.initial_command == b"1111"
+    backend.close()
+
+
+def test_native_open_stops_the_workers_already_started_when_one_fails(native):
+    """Test that a failed start leaves no worker running and reports the failure."""
+    native.failing_start_ports.add(1002)
+    backend = _native_backend()
+
+    with pytest.raises(ILPDOExchangeError):
+        backend.open(
+            {SERVO_A: _native_config(1001), SERVO_B: _native_config(1002)},
+            {SERVO_A: b"1", SERVO_B: b"2"},
+        )
+
+    assert native.events == [("start", 1001), ("stop", 1001)]
+    with pytest.raises(ILPDOExchangeError):
+        backend.exchange({SERVO_A: b"1111"}, timeout=0.0)
+
+
+def test_native_exchange_returns_new_feedback_and_reports_feedback_timeouts(native):
+    """Test that exchange returns only available feedback and flags the timed-out drive."""
+    backend = _native_backend()
+    backend.open(
+        {SERVO_A: _native_config(1001), SERVO_B: _native_config(1002)},
+        {SERVO_A: b"1", SERVO_B: b"2"},
+    )
+    worker_a, worker_b = native.backends
+    worker_a.feedback.append(b"aaa")
+    worker_b.diagnostic_values["feedback_timeout_count"] = 1
+
+    result = backend.exchange({SERVO_A: b"3333", SERVO_B: b"4444"}, timeout=0.0)
+
+    assert result.feedback == {SERVO_A: b"aaa"}
+    assert result.failed == (SERVO_B,)
+    assert worker_a.commands == [b"3333"]
+    assert worker_b.commands == [b"4444"]
+    backend.close()
+
+
+@pytest.mark.parametrize("timeout", [0.0, 1.0])
+def test_native_exchange_without_new_feedback_is_not_an_error(native, timeout):
+    """Test that a call without new feedback returns an empty result whatever the timeout."""
+    backend = _native_backend()
+    backend.open({SERVO_A: _native_config(1001)}, {SERVO_A: b"1"})
+    worker = native.backends[0]
+
+    result = backend.exchange({SERVO_A: b"2222"}, timeout=timeout)
+
+    assert result.feedback == {}
+    assert result.failed == ()
+    assert worker.commands == [b"2222"]
+    backend.close()
+
+
+def test_native_exchange_fails_when_a_worker_stops(native):
+    """Test that a worker that left the running state fails the exchange with its error."""
+    backend = _native_backend()
+    backend.open({SERVO_A: _native_config(1001)}, {SERVO_A: b"1"})
+    worker = native.backends[0]
+    worker.diagnostic_values["state"] = 0
+    worker.diagnostic_values["last_error"] = 17
+
+    with pytest.raises(ILPDOExchangeError, match=r"last_error=17"):
+        backend.exchange({SERVO_A: b"1111"}, timeout=0.0)
+    backend.close()
+
+
+@pytest.mark.parametrize(
+    "commands",
+    [{SERVO_A: b"1111"}, {SERVO_A: b"1111", SERVO_B: b"2222", SERVO_C: b"3333"}],
+    ids=["missing-drive", "extra-drive"],
+)
+def test_native_exchange_rejects_commands_that_do_not_match_the_drives(native, commands):
+    """Test that commands for other drives are rejected before any worker is written to."""
+    backend = _native_backend()
+    backend.open(
+        {SERVO_A: _native_config(1001), SERVO_B: _native_config(1002)},
+        {SERVO_A: b"1", SERVO_B: b"2"},
+    )
+
+    with pytest.raises(ILPDOExchangeError, match="do not match"):
+        backend.exchange(commands, timeout=0.0)
+
+    assert [worker.commands for worker in native.backends] == [[], []]
+    backend.close()
+
+
+def test_native_close_stops_workers_in_reverse_order_even_if_one_fails(native):
+    """Test that a failing stop does not prevent the other workers from stopping."""
+    native.failing_exit_ports.add(1002)
+    backend = _native_backend()
+    backend.open(
+        {SERVO_A: _native_config(1001), SERVO_B: _native_config(1002)},
+        {SERVO_A: b"1", SERVO_B: b"2"},
+    )
+
+    with pytest.raises(ILPDOExchangeError, match="servo_b"):
+        backend.close()
+
+    assert native.events[2:] == [("stop", 1002), ("stop", 1001)]
+    backend.close()
+    assert native.events[2:] == [("stop", 1002), ("stop", 1001)]
+
+
+def test_native_open_rejects_initial_commands_that_do_not_match_the_drives(native):
+    """Test that mismatched initial commands are rejected before any worker starts."""
+    backend = _native_backend()
+
+    with pytest.raises(ILPDOExchangeError, match="do not match"):
+        backend.open(
+            {SERVO_A: _native_config(1001), SERVO_B: _native_config(1002)}, {SERVO_A: b"1"}
+        )
+
+    assert native.backends == []
+    assert native.events == []
+
+
+def test_native_open_stops_started_workers_on_a_non_native_error(native):
+    """Test that an interrupt during startup still stops the workers already started."""
+    native.failing_start_errors[1002] = KeyboardInterrupt()
+    backend = _native_backend()
+
+    with pytest.raises(KeyboardInterrupt):
+        backend.open(
+            {SERVO_A: _native_config(1001), SERVO_B: _native_config(1002)},
+            {SERVO_A: b"1", SERVO_B: b"2"},
+        )
+
+    assert native.events == [("start", 1001), ("stop", 1001)]
+
+
+def test_native_open_keeps_the_start_error_when_the_rollback_also_fails(native):
+    """Test that a failed rollback does not hide the error that started it."""
+    start_error = RuntimeError("cannot start the worker")
+    native.failing_start_errors[1002] = start_error
+    native.failing_exit_ports.add(1001)
+    backend = _native_backend()
+
+    with pytest.raises(ILPDOExchangeError) as raised:
+        backend.open(
+            {SERVO_A: _native_config(1001), SERVO_B: _native_config(1002)},
+            {SERVO_A: b"1", SERVO_B: b"2"},
+        )
+
+    assert raised.value.__cause__ is start_error
+    assert native.events == [("start", 1001), ("stop", 1001)]
+
+
+def test_native_open_stops_a_worker_whose_first_diagnostics_read_fails(native):
+    """Test that a worker started before its diagnostics fail is still stopped on rollback."""
+    native.failing_diagnostics_ports.add(1001)
+    native.failing_exit_ports.add(1001)
+    backend = _native_backend()
+
+    with pytest.raises(ILPDOExchangeError, match="cannot read the diagnostics"):
+        backend.open({SERVO_A: _native_config(1001)}, {SERVO_A: b"1"})
+
+    assert native.events == [("start", 1001), ("stop", 1001)]
