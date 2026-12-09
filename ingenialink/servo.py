@@ -1070,11 +1070,11 @@ class Servo:
             ILTimeoutError: If status word does not change in the given time.
 
         """
-        start_time = int(round(time.time() * 1000))
+        start_time = int(round(time.monotonic() * 1000))
         actual_status_word = self.read(self.STATUS_WORD_REGISTERS, subnode=subnode)
 
         while actual_status_word == status_word:
-            current_time = int(round(time.time() * 1000))
+            current_time = int(round(time.monotonic() * 1000))
             time_diff = current_time - start_time
             if time_diff > timeout:
                 raise ILTimeoutError
@@ -1095,11 +1095,11 @@ class Servo:
             ILTimeoutError: If state does not change in the given time.
 
         """
-        start_time = int(round(time.time() * 1000))
+        start_time = int(round(time.monotonic() * 1000))
         actual_state = self.get_state(subnode)
 
         while actual_state == state:
-            current_time = int(round(time.time() * 1000))
+            current_time = int(round(time.monotonic() * 1000))
             time_diff = current_time - start_time
             if time_diff > timeout:
                 raise ILTimeoutError

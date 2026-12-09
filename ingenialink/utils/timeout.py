@@ -4,12 +4,18 @@ from typing import Optional
 
 
 class Timeout:
-    """Context manager to handle timeouts."""
+    """Clock helper on ``time.monotonic()``; does not enforce a scope.
+
+    Example:
+        with Timeout(2) as timeout:
+            while not ready() and not timeout.has_expired:
+                poll()
+    """
 
     def __init__(self, timeout: float) -> None:
-        """Initialize the Timeout context manager."""
+        """Initialize the Timeout clock helper."""
         self.__timeout = timeout
-        self.__initial_time = time.time()
+        self.__initial_time = time.monotonic()
 
     def __enter__(self) -> "Timeout":
         """Enter the context manager and start the timer.
@@ -31,7 +37,7 @@ class Timeout:
     @property
     def elapsed_time_s(self) -> float:
         """The elapsed time since the context manager was entered."""
-        return time.time() - self.__initial_time
+        return time.monotonic() - self.__initial_time
 
     @property
     def remaining_time_s(self) -> float:

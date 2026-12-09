@@ -110,6 +110,17 @@ def test_timeout():
         assert timeout.has_expired
 
 
+def test_timeout_ignores_wall_clock_changes(monkeypatch):
+    wall_clock = [1_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: wall_clock[0])
+
+    timeout = Timeout(10)
+    wall_clock[0] -= 3600  # wall clock stepped back by an hour
+
+    assert timeout.elapsed_time_s < 1
+    assert not timeout.has_expired
+
+
 def test_create_event():
     """Test the create_event factory function and pub/sub functionality."""
     observers, publisher = create_event(str)

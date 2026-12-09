@@ -141,8 +141,11 @@ class EoENetwork(EthernetNetwork):
     def __wait_eoe_starts(self) -> None:
         """Wait until the EoE service starts the EoE or the timeout was reached."""
         status = self._get_status_eoe_service()
-        time_start = time.time()
-        while not status & self.STATUS_EOE_BIT and time.time() - time_start < self.WAIT_EOE_TIMEOUT:
+        time_start = time.monotonic()
+        while (
+            not status & self.STATUS_EOE_BIT
+            and time.monotonic() - time_start < self.WAIT_EOE_TIMEOUT
+        ):
             time.sleep(0.1)
             status = self._get_status_eoe_service()
         if not status & self.STATUS_EOE_BIT:
