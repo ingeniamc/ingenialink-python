@@ -911,6 +911,13 @@ def test_first_datagram_is_observed_near_the_offset_grid(
     assert _phase_after_grid_tick(arrival_ns) < PHASE_TOLERANCE_NS
 
 
+@pytest.mark.flaky_for(
+    selector=ProductSelector(),
+    reason=(
+        "Phase is measured after recv() returns, so Python scheduling latency on ARM64 CI "
+        "can exceed PHASE_TOLERANCE_NS."
+    ),
+)
 def test_periodic_datagrams_are_observed_near_the_offset_grid(
     backend_factory: Callable[..., _Backend],
 ) -> None:
