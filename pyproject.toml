@@ -89,7 +89,7 @@ ingenialink = ["py.typed"]
 optional = true
 [tool.poetry.group.dev.dependencies]
 poethepoet = "==0.49.0"
-setuptools = "==75.9.1"
+setuptools = "==84.1.0"
 auditwheel = { version = "==6.8.2", markers = "sys_platform == 'linux'" }
 patchelf = { version = "==0.19.1.0", markers = "sys_platform == 'linux'" }
 
