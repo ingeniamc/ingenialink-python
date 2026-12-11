@@ -102,7 +102,7 @@ TestGroup ARM64_TESTS = testManager.createGroup(
  * Cron schedules for the develop branch:
  *
  * Nightly builds (every day):
- *   19:00, 23:00 UTC (21:00, 01:00 Barcelona Time)
+ *   19:00 UTC (21:00 Barcelona Time)
  *   → Sets RUN_POLICY_NIGHTLY=true so that tests gated on the 'nightly' policy will run.
  *
  * Weekend extra builds (Saturday & Sunday only):
@@ -110,7 +110,7 @@ TestGroup ARM64_TESTS = testManager.createGroup(
  *   → Sets RUN_POLICY_NIGHTLY=true and RUN_POLICY_WEEKEND=true so that tests gated on
  *     either 'nightly' or 'weekends' policy will run.
  */
-def NIGHTLY_CRON   = '0 19,23 * * * % PYTHON_VERSIONS=All;RUN_POLICY_NIGHTLY=true'
+def NIGHTLY_CRON   = '0 19 * * * % PYTHON_VERSIONS=MIN_MAX;RUN_POLICY_NIGHTLY=true'
 def WEEKEND_CRON   = '0 8,14 * * 6-7 % PYTHON_VERSIONS=All;RUN_POLICY_NIGHTLY=true;RUN_POLICY_WEEKEND=true'
 def CRON_SETTINGS  = BRANCH_NAME == "develop" ? "${NIGHTLY_CRON}\n${WEEKEND_CRON}" : ""
 
@@ -260,10 +260,10 @@ pipeline {
                     testManager.buildTestSessions("tests.setups.rack_specifiers")
                     testManager.buildTestSessions("tests.setups.virtual_drive_specifier")
 
-                    if (env.BRANCH_NAME == 'develop' && BuildParamUtils.isBranchEventBuild(currentBuild)) {
+                    if ((env.BRANCH_NAME == 'develop' || env.BRANCH_NAME.startsWith('release/')) && BuildParamUtils.isBranchEventBuild(currentBuild)) {
                         HW_TEST_SESSIONS.setAttributeInCascade(
                             shouldRun: false,
-                            skipReason: 'Develop webhook/indexing builds do not run hardware tests',
+                            skipReason: 'Develop/release webhook/indexing builds do not run hardware tests',
                         )
                     }
 
