@@ -2736,14 +2736,14 @@ testing = ["process-tests", "pytest-xdist", "virtualenv"]
 
 [[package]]
 name = "pytest-env"
-version = "1.8.5"
+version = "1.11.1"
 description = "Set environment variables for pytest sessions."
 optional = false
 python-versions = ">=3.11"
 groups = ["tests"]
 files = [
-    {file = "pytest_env-1.8.5-py3-none-any.whl", hash = "sha256:0e3b3a4c84d3303904005e3b62eab51e197c36735f5862bed229c0ac6f1fd739"},
-    {file = "pytest_env-1.8.5.tar.gz", hash = "sha256:992c37efdc1bde2f0783975080ac4cdcea85f36df9d6fe3a835edd01a7e06584"},
+    {file = "pytest_env-1.11.1-py3-none-any.whl", hash = "sha256:398e505db53d938ece71b5662b6b8bc561d2b30aec767e0750c82c80c353144b"},
+    {file = "pytest_env-1.11.1.tar.gz", hash = "sha256:265186129e8dca177d4a0a61807431f8f838316058912dad84fa1bdc60e8bebb"},
 ]
 
 [package.dependencies]
@@ -4338,4 +4338,4 @@ testing = ["coverage[toml]", "zope.event", "zope.testing"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.11"
-content-hash = "4fbaf7c52a8e89de9e5ad9186530e2a5baeffa18220ceb436ef15dd89b761860"
+content-hash = "61256da5555be5f1f6242b4d938abff0e4a20e37e4f2937ce328395a70e1a6df"
