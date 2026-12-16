@@ -1088,9 +1088,9 @@ class EthercatNetwork(PDONetwork, EthercatNetworkBase[EthercatServo]):
                     f"The firmware file could not be loaded correctly after {self.__MAX_FOE_TRIES}"
                     f" attempts. Errors:\n{combined_errors}"
                 )
-            start_time = time.time()
+            start_time = time.monotonic()
             recovered = False
-            while time.time() < (start_time + self.__FOE_RECOVERY_TIMEOUT_S) and not recovered:
+            while time.monotonic() < (start_time + self.__FOE_RECOVERY_TIMEOUT_S) and not recovered:
                 self.__init_nodes()
                 self._request_slave_change(slave, SlaveState.PREOP_STATE)
                 recovered = (

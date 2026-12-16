@@ -35,12 +35,14 @@ class Poller(Thread):
         self.__acq_time: list[float] = []
         self.__acq_data: list[Union[list[float], list[int]]] = []
         self.__time_start: Optional[float] = None
+        self.__mono_start = 0.0
         self._reset_acq()
 
     def run(self) -> None:
         """Start the poller."""
         self.__running = True
         self.__time_start = time.time()
+        self.__mono_start = time.monotonic()
         while self.__running:
             time_start = time.perf_counter()
             self._acquire_callback_poller_data()
@@ -157,10 +159,7 @@ class Poller(Thread):
 
     def _acquire_callback_poller_data(self) -> None:
         """Acquire callback for poller data."""
-        time_diff = time.time()
-
-        # Obtain current time
-        t = time_diff - self.timestamp_origin
+        t = time.monotonic() - self.__mono_start
 
         self.__lock.acquire()
         # Acquire all configured channels
